@@ -1635,8 +1635,8 @@ impl G<'_, '_> {
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
                 self.get(n); self.lc(1); self.op(0x53); self.u(o::BR_IF, 0);
-                let ip = self.int_plan(b, None);
-                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, Some(n)); self.end(); self.again(&base) }
+                let ip = self.int_plan(b, None, None);
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, Some(n), None); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 self.body(b);
                 self.backedge(b, None);
@@ -1655,8 +1655,8 @@ impl G<'_, '_> {
                 self.hoist(b, Some(c), m);
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
-                let ip = self.int_plan(b, Some(c));
-                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, Some(c), None); self.end(); self.again(&base) }
+                let ip = self.int_plan(b, Some(c), None);
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, Some(c), None, None); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.op(o::I_EQZ); self.u(o::BR_IF, 1) }
                 self.body(b);
@@ -1670,21 +1670,25 @@ impl G<'_, '_> {
             }
             S::ForEach(v, c, b) => {
                 let n = self.lf();
+                let np = self.promote_with(b, Some(c), Some(v));
                 let m = self.block_mask(b) | bit(v);
                 self.kill(m);
                 self.fc(0); self.set(n);
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
+                let ip = self.int_plan(b, Some(c), Some(v));
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, None, Some((v, n, c))); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 self.get(n); self.num(c); self.op(o::F_LT); self.op(o::I_EQZ); self.u(o::BR_IF, 1);
                 self.inc_foreach(v, n);
-                self.block(b, false);
+                self.body(b);
                 self.backedge(b, Some(c));
                 self.u(o::BR, 0);
                 self.end();
                 self.end();
                 self.rejoin(&base);
                 self.exit();
+                self.demote(np);
                 self.ff(n);
             }
             S::Call(p, a) => self.plain_call(p, a),
@@ -1730,13 +1734,16 @@ impl G<'_, '_> {
 
     // ---- 変数のローカル昇格 ----
 
-    fn promote(&mut self, b: Block, cond: Option<Eid>) -> usize {
+    fn promote(&mut self, b: Block, cond: Option<Eid>) -> usize { self.promote_with(b, cond, None) }
+    /// each: 毎回書かれる変数 (for each)
+    fn promote_with(&mut self, b: Block, cond: Option<Eid>, each: Option<u32>) -> usize {
         let start = self.prom.len();
         let mut w: Vec<(u32, f64, bool, bool)> = Vec::new(); // var, 利得, 書く, リストの構造が変わる
         let mut calls: Vec<(u32, f64)> = Vec::new();
         let mut all_flush = 0.0;
         if let Some(c) = cond { self.count_ex(c, 1.0, &mut w, &mut calls, &mut all_flush) }
         self.count(b, 1.0, &mut w, &mut calls, &mut all_flush);
+        if let Some(v) = each { bump(&mut w, v, 1.0, true, false) }
         for (v, mut gain, wr, resized) in w {
             if self.prom_of(v).is_some() { continue }
             let x = &self.ir.vars[v as usize];

@@ -9,7 +9,8 @@ type Iv = (i64, i64);
 
 /// 整数で持っている変数: (変数, ローカル, 今の区間, ループの中で書くか)
 #[derive(Clone)]
-pub struct IntVar { var: u32, pub local: u32, now: Iv, wr: bool }
+pub struct IntVar { var: u32, pub local: u32, now: Iv, wr: bool, /// 周回の先頭での下限
+    lo: i64 }
 #[derive(Clone, Default)]
 pub struct IntMode { pub vars: Vec<IntVar> }
 
@@ -168,21 +169,27 @@ impl G<'_, '_> {
             }
         })
     }
-    /// ループで整数にする変数と範囲 (下限, 幅のビット数)。得にならなければ None
-    pub(super) fn int_plan(&mut self, b: Block, c: Option<Eid>) -> Option<(IntMode, i64, u32)> {
+    /// ループで整数にする変数と範囲 (幅のビット数)。得にならなければ None。each: for each が書く変数
+    pub(super) fn int_plan(&mut self, b: Block, c: Option<Eid>, each: Option<u32>) -> Option<(IntMode, u32)> {
         let mut size = 0;
         if self.int_on() || self.nocache > 0 || !self.int_ok(b, &mut size) || size > self.idup { return None }
         let mask_of = |g: &Self, v: u32| { let mut w = false; let mut st = vec![b]; while let Some(b) = st.pop() { for i in b.a..b.a + b.n { let s = g.ir.st[i as usize]; if let S::Set(x, _) = s { w |= x == v } st.extend(stmt_blocks(s).iter().filter(|b| b.n > 0)) } } w };
         let cand: Vec<IntVar> = self.prom.iter().filter(|p| { let x = &self.ir.vars[p.var as usize]; !x.list && !x.cloud })
-            .map(|p| IntVar { var: p.var, local: 0, now: (0, 0), wr: mask_of(self, p.var) }).collect();
+            .map(|p| IntVar { var: p.var, local: 0, now: (0, 0), wr: Some(p.var) == each || mask_of(self, p.var), lo: 0 }).collect();
         if cand.is_empty() { return None }
-        let mut best: Option<(IntMode, i64, u32, i32)> = None;
+        let mut best: Option<(IntMode, u32, i32)> = None;
+        // 割る数に使う変数は 0 を除く
+        let mut div = Vec::new();
+        let mut st: Vec<Eid> = c.into_iter().collect();
+        let mut bs = vec![b];
+        while let Some(b) = bs.pop() { for i in b.a..b.a + b.n { let s = self.ir.st[i as usize]; stmt_exprs(self.ir, s, &mut |e| st.push(e)); bs.extend(stmt_blocks(s).iter().filter(|b| b.n > 0)) } }
+        while let Some(e) = st.pop() { if let E::Bin(Bin::Mod, _, y) = self.ex(e) { if let E::Var(v) = self.ex(y) { div.push(v) } } each_child(self.ir, e, &mut |c| st.push(c)) }
         // 負も許す範囲、0以上だけ、小さめの順に試す
         for (lo, bits) in [(-(1i64 << 31), 32), (0, 31), (0, 26)] {
             let mut vars = cand.clone();
             let mut score = 0;
             loop {
-                for v in &mut vars { v.now = (lo, lo + (1 << bits) - 1) }
+                for v in &mut vars { v.lo = if div.contains(&v.var) { lo.max(1) } else { lo }; v.now = (v.lo, v.lo + (1 << bits) - 1); if Some(v.var) == each { v.now = (1, 1 << 31) } }
                 self.im = IntMode { vars: vars.clone() };
                 score = 0;
                 if vars.is_empty() { break }
@@ -190,15 +197,14 @@ impl G<'_, '_> {
                 match self.int_walk(b, &mut score) { Ok(()) => break, Err(v) => vars.retain(|x| x.var != v) }
             }
             // 使われないものは持ち込まない
-            let used = |v: u32| self.uses(b, c, v);
-            vars.retain(|x| used(x.var));
-            if vars.iter().any(|x| x.wr) || score > 6 { if score > 0 && best.as_ref().map_or(true, |b| score > b.3) { best = Some((IntMode { vars }, lo, bits, score)) } }
+            vars.retain(|x| self.uses(b, c, x.var));
+            if vars.iter().any(|x| x.wr) || score > 6 { if score > 0 && best.as_ref().map_or(true, |b| score > b.2) { best = Some((IntMode { vars }, bits, score)) } }
         }
         self.im = IntMode::default();
-        let (mut m, lo, bits, _) = best?;
-        for v in &mut m.vars { v.now = (lo, lo + (1 << bits) - 1); v.local = self.ll() }
+        let (mut m, bits, _) = best?;
+        for v in &mut m.vars { v.now = (v.lo, v.lo + (1 << bits) - 1); if Some(v.var) == each { v.now = (1, 1 << 31) } v.local = self.ll() }
         self.idup -= size;
-        Some((m, lo, bits))
+        Some((m, bits))
     }
     fn uses(&self, b: Block, c: Option<Eid>, v: u32) -> bool {
         let mut st: Vec<Eid> = c.into_iter().collect();
@@ -209,34 +215,49 @@ impl G<'_, '_> {
     }
     /// 整数版のループを出す。直前に開いた $done, $slow のブロックの中で呼ぶ。
     /// head: 周回を続けるか (0なら終わり) を積む。tail: 周回の終わりの処理。どちらも Some のものだけ呼ぶ
-    pub(super) fn int_loop(&mut self, (m, lo, bits): (IntMode, i64, u32), b: Block, c: Option<Eid>, count: Option<u32>) {
+    /// each: for each の (変数, 数え終えた回数のローカル f64, 回数の式)
+    pub(super) fn int_loop(&mut self, (m, bits): (IntMode, u32), b: Block, c: Option<Eid>, count: Option<u32>, each: Option<(u32, u32, Eid)>) {
+        let own = each.map(|x| x.0);
         for v in &m.vars {
+            if Some(v.var) == own { continue }
             let p = self.prom_of(v.var).unwrap();
             let f = self.prom[p].local;
             // 整数でない・大きすぎる・-0・数値でない (NaN の仲間) なら小数版へ
             self.get(f); self.op(0xFC); self.op(6); self.tee(v.local); self.to_f(); self.op(o::I64_BITS); self.get(f); self.op(o::I64_BITS); self.op(l::NE); self.u(o::BR_IF, 0);
-            if !v.wr { self.get(v.local); self.lc(lo); self.op(l::SUB); self.lc((1 << bits) - 1); self.op(l::GT_U); self.u(o::BR_IF, 0) }
+            if !v.wr { self.get(v.local); self.lc(v.lo); self.op(l::SUB); self.lc((1 << bits) - 1); self.op(l::GT_U); self.u(o::BR_IF, 0) }
         }
+        let k = each.map(|x| { let k = self.ll(); self.get(x.1); self.op(0xFC); self.op(6); self.set(k); k });
         self.im = m.clone();
         self.open(o::BLOCK, VOID); // $exit
         self.open(o::BLOCK, VOID); // $spill
         self.open(o::LOOP, VOID);
-        let w: Vec<u32> = m.vars.iter().filter(|v| v.wr).map(|v| v.local).collect();
-        for (i, &v) in w.iter().enumerate() { self.get(v); if lo != 0 { self.lc(-lo); self.op(l::ADD) } if i > 0 { self.op(l::OR) } }
+        let w: Vec<(u32, i64)> = m.vars.iter().filter(|v| v.wr && Some(v.var) != own).map(|v| (v.local, v.lo)).chain(k.map(|k| (k, 0))).collect();
+        for (i, &(v, lo)) in w.iter().enumerate() { self.get(v); if lo != 0 { self.lc(-lo); self.op(l::ADD) } if i > 0 { self.op(l::OR) } }
         if !w.is_empty() { self.lc(bits as i64); self.op(0x88); self.op(l::EQZ); self.op(o::I_EQZ); self.u(o::BR_IF, 1) }
         if let Some(c) = c { if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.op(o::I_EQZ); self.u(o::BR_IF, 2) } }
+        if let (Some((v, n, e)), Some(k)) = (each, k) {
+            if self.iv(e).is_some() { self.get(k); self.ie(e); self.op(l::LT) } else { self.get(k); self.to_f(); self.num(e); self.op(o::F_LT) }
+            self.op(o::I_EQZ); self.u(o::BR_IF, 2);
+            // 整数にする得がなかった変数なら小数のまま書く
+            let own = self.int_of(v).map(|i| self.im.vars[i].local);
+            if own.is_none() { self.get(k); self.to_f(); self.set(n); self.inc_foreach(v, n) }
+            self.get(k); self.lc(1); self.op(l::ADD); self.set(k);
+            if let Some(l) = own { self.get(k); self.set(l); self.kill(bit(v)) }
+        }
         self.body(b);
         self.backedge(b, c);
         match count { Some(n) => { self.get(n); self.lc(-1); self.op(l::ADD); self.tee(n); self.op(l::EQZ); self.op(o::I_EQZ); self.u(o::BR_IF, 0); self.u(o::BR, 2) } None => self.u(o::BR, 0) }
         self.end();
         self.end();
         self.im = IntMode::default();
-        let back = |g: &mut Self| for v in m.vars.iter().filter(|v| v.wr) { let p = g.prom_of(v.var).unwrap(); let (f, t) = (g.prom[p].local, g.prom[p].through); g.get(v.local); g.to_f(); g.set(f); if t { let a = g.addr(v.var); g.get(f); g.fstore(a) } };
+        // for each の変数は、1周もしなければ元の値のまま
+        let back = |g: &mut Self| { if let (Some(x), Some(k)) = (each, k) { g.get(k); g.to_f(); g.set(x.1) } for v in m.vars.iter().filter(|v| v.wr) { let p = g.prom_of(v.var).unwrap(); let (f, t) = (g.prom[p].local, g.prom[p].through); let one = Some(v.var) == own; g.get(v.local); g.to_f(); if one { g.get(f); g.get(k.unwrap()); g.lc(0); g.op(l::NE); g.op(o::SELECT) } g.set(f); if t { let a = g.addr(v.var); g.get(f); g.fstore(a) } } };
         back(self);
         self.u(o::BR, 1);
         self.end();
         back(self);
         self.u(o::BR, 1);
+        if let Some(k) = k { self.free_l.push(k) }
         for v in &m.vars { self.free_l.push(v.local) }
     }
 }
