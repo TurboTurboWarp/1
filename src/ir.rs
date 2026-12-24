@@ -100,6 +100,7 @@ pub enum HatKind { Flag, Key(String), Click, StageClick, Backdrop(String), Broad
 pub struct Hat { pub target: u32, pub func: u32, pub kind: HatKind, pub pred: Option<Eid> }
 
 pub struct Ir<'a> {
+    pub monitors: Option<J<'a>>,
     pub targets: Vec<Target<'a>>, pub procs: Vec<Proc<'a>>, pub vars: Vec<Var<'a>>, pub broadcasts: Vec<(Cow<'a, str>, String)>,
     pub ex: Vec<E>, pub st: Vec<S>, pub args: Vec<Eid>, pub funcs: Vec<Func>, pub hats: Vec<Hat>,
     /// 演算式ごと: 結果が (変数の型によらず) NaN になり得る
@@ -205,6 +206,18 @@ pub fn normalize_all(ir: &mut Ir) {
             }
         }
         if v.cloud { v.ty = ANY; v.frac = true }
+    }
+    // スライダー付きのモニターからは数値が書き込まれる
+    let shown: Vec<usize> = ir.st.iter().filter_map(|s| match *s { S::Rt(r, a) if is!(r, "show_var") => if let E::Const(v) = ir.ex[at(a, 0) as usize] { Some(f(v) as usize) } else { None }, _ => None }).collect();
+    for m in ir.monitors.into_iter().flat_map(|m| m.iter()) {
+        if m.get("mode").map_or(true, |x| x.str() != "slider") { continue }
+        let Some(id) = m.get("id").map(|x| x.str()) else { continue };
+        let whole = m.get("isDiscrete").map_or(true, |x| x.bool());
+        for (i, v) in ir.vars.iter_mut().enumerate() {
+            if v.list || v.id != id || !(m.get("visible").map_or(false, |x| x.bool()) || shown.contains(&i)) { continue }
+            v.ty |= NUM;
+            v.frac |= !whole;
+        }
     }
 }
 /// リストの一部を数値化しながら (型, 小数の有無, 特別な文字列の有無, random/any の有無) を調べる
@@ -694,6 +707,7 @@ pub fn add_var<'a>(ir: &mut Ir<'a>, t: u32, id: Cow<'a, str>, name: Cow<'a, str>
 pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
     let root = json.root();
     let mut ir = Ir {
+        monitors: root.get("monitors"),
         targets: Vec::new(), procs: Vec::new(), nan: Vec::new(), vars: Vec::new(), broadcasts: Vec::new(), ex: Vec::new(), st: Vec::new(), args: Vec::new(),
         funcs: Vec::new(), hats: Vec::new(), num_names: false, var_ex: Vec::new(), has_return: false,
     };

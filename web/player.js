@@ -18,7 +18,7 @@ export class Player {
         p.ask = opt.ask || (() => {});
         const c = p.core = await Core.load(module, files.get('project.json'), {...p.host(), ...opt.host});
         const {costumes, sounds, width, height} = c.info;
-        p.width = width; p.height = height;
+        p.width = width; p.height = height; p.pointer = [0, 0];
         const r = p.renderer = new Renderer(canvas, width, height);
         const cache = new Map();
         await Promise.all(costumes.map(async (info, i) => {
@@ -94,6 +94,8 @@ export class Player {
     step () { this.guard(() => this.rt.step()); }
     draw () { const at = this.rt.draw_list(); this.renderer.draw(this.core.f32, at, this.rt.draw_count()); }
     key (name, down) { this.rt.on_key(...this.core.send(name), down ? 1 : 0); }
-    mouse (x, y, down) { const w = this.width / 2, h = this.height / 2; this.rt.on_mouse(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)), down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }
+    mouse (x, y, down) { this.pointer = [x, y]; const w = this.width / 2, h = this.height / 2; this.rt.on_mouse(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)), down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }
+    /** 音とWebGLの資源を手放す */
+    dispose () { this.stop(); this.audio?.close(); this.renderer.gl.getExtension('WEBGL_lose_context')?.loseContext(); }
     answer (text) { this.rt.on_answer(...this.core.send(text)); }
 }

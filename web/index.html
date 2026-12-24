@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TurboTurboWarp</title>
+<link rel="icon" href="data:,">
+<style>
+:root { --bg: #f4f5f7; --panel: #fff; --ink: #1d2330; --sub: #626b7d; --line: #d5d9e1; --go: #1f8a4c; --stop: #c43d3d; --focus: #2f6fde; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14171d; --panel: #1e222b; --ink: #e8eaf0; --sub: #9aa3b5; --line: #353b48; --go: #46b877; --stop: #e06c6c; --focus: #7aa7ff; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, "Hiragino Sans", sans-serif; min-height: 100vh; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 16px; }
+form, .bar, #title { width: 100%; max-width: 960px; }
+form { display: flex; gap: 8px; flex-wrap: wrap; }
+input[type=text] { flex: 1 1 220px; min-width: 0; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px 10px; }
+button, .file { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 7px 14px; cursor: pointer; white-space: nowrap; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible, .file:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
+.file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.bar { display: flex; gap: 8px; align-items: center; }
+#go { color: var(--go); } #halt { color: var(--stop); }
+#go svg, #halt svg { width: 18px; height: 18px; display: block; fill: currentColor; }
+#info { margin-left: auto; color: var(--sub); font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; }
+#title { margin: 0; font-size: 17px; overflow-wrap: anywhere; } #title:empty { display: none; }
+#wrap { width: 100%; display: flex; justify-content: center; }
+#wrap:fullscreen { background: #000; align-items: center; }
+#stage { position: relative; background: #fff; border: 1px solid var(--line); overflow: hidden; touch-action: none; }
+#stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#layer { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; color: #3f475a; font: 12px/1.4 system-ui, "Hiragino Sans", sans-serif; }
+#note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 20px; color: #4a5468; white-space: pre-wrap; overflow-wrap: anywhere; }
+#note:empty { display: none; }
+#start { position: absolute; inset: 0; width: 100%; border: 0; border-radius: 0; background: rgb(20 25 35 / .45); color: #fff; display: flex; align-items: center; justify-content: center; }
+#start svg { width: 72px; height: 72px; fill: #4cbf7f; }
+[hidden] { display: none !important; }
+#ask { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; gap: 6px; background: #fff; color: #333; border: 1px solid #c8cdd8; border-radius: 8px; padding: 8px; flex-wrap: wrap; }
+#ask label { flex: 1 0 100%; font-size: 13px; } #ask label:empty { display: none; }
+#ask input, #ask button { background: #fff; color: #222; border-color: #c8cdd8; }
+.mon { position: absolute; pointer-events: auto; background: #e8eef7f2; border: 1px solid #b9c4d6; border-radius: 4px; padding: 2px 6px; white-space: nowrap; }
+.mon .name { font-weight: 600; margin-right: 6px; }
+.mon .val { display: inline-block; min-width: 34px; min-height: 17px; padding: 0 6px; text-align: center; background: #e2751c; color: #fff; border-radius: 3px; }
+.mon.large { background: #e2751c; border-color: #c26212; padding: 2px 8px; } .mon.large .val { background: none; font-size: 16px; }
+.mon.slider input { display: block; width: 100%; min-width: 100px; height: 12px; margin: 1px 0; }
+.mon.list { display: flex; flex-direction: column; padding: 0; }
+.mon.list .head, .mon.list .foot { text-align: center; padding: 2px 4px; overflow: hidden; text-overflow: ellipsis; background: #fff; flex: none; }
+.mon.list .rows { flex: 1; overflow: auto; position: relative; min-height: 0; } .pad { position: relative; }
+.row { position: absolute; left: 0; right: 0; height: 22px; display: flex; align-items: center; gap: 4px; padding: 0 4px; }
+.row .no { font-weight: 600; min-width: 18px; text-align: right; } .row .cell { flex: 1; min-width: 0; height: 18px; line-height: 18px; background: #cf5a20; color: #fff; border-radius: 3px; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; }
+</style>
+<form id="open">
+  <input type="text" id="id" placeholder="Scratch プロジェクトの URL または番号" aria-label="プロジェクトの URL または番号" autocomplete="off">
+  <button id="load">読み込む</button>
+  <label class="file">ファイルを開く<input type="file" id="file" accept=".sb3"></label>
+</form>
+<h1 id="title"></h1>
+<div class="bar">
+  <button id="go" aria-label="緑の旗 (開始)" disabled><svg viewBox="0 0 20 20"><path d="M4 2h2v16H4zM7 3c3-2 5 2 10 0v8c-5 2-7-2-10 0z"/></svg></button>
+  <button id="halt" aria-label="止める" disabled><svg viewBox="0 0 20 20"><path d="M6.5 2h7L18 6.5v7L13.500 18h-7L2 13.500v-7z"/></svg></button>
+  <button id="full" disabled>全画面</button>
+  <span id="info" role="status"></span>
+</div>
+<div id="wrap"><div id="stage">
+  <div id="note" role="status">プロジェクトを読み込むと、ここで動きます。
+.sb3 ファイルのドロップもできます。</div>
+  <div id="layer"></div>
+  <form id="ask" hidden><label for="reply"></label><input type="text" id="reply" autocomplete="off"><button>答える</button></form>
+  <button id="start" aria-label="開始" hidden><svg viewBox="0 0 20 20"><path d="M4 2h2v16H4zM7 3c3-2 5 2 10 0v8c-5 2-7-2-10 0z"/></svg></button>
+</div></div>
+<script type="module" src="app.js"></script>
+</html>

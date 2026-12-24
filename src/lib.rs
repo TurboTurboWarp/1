@@ -175,6 +175,8 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         if i > 0 { info.push(',') }
         info.push_str("["); esc(&mut info, &v.id); info.push(','); esc(&mut info, &v.name); info.push_str(&format!(",{},{}]", v.target, v.list));
     }
+    info.push_str("],\"sprites\":[");
+    for (i, s) in r.sprites.iter().enumerate() { if i > 0 { info.push(',') } esc(&mut info, &s.name) }
     info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
@@ -242,26 +244,43 @@ extern "C" fn trace(on: u32) { rt().trace = on != 0 }
 #[no_mangle]
 extern "C" fn trace_hash() -> u32 { rt().hash }
 
-/// モニター表示用: 変数の値を文字列で返す。リストは \u{1} 区切り
-#[no_mangle]
-extern "C" fn var_text(i: u32) -> u32 {
+fn var_at(i: u32) -> u32 {
     let r = rt();
     let v = &r.vars[i as usize];
-    let p = r.targets.iter().find(|&&t| unsafe { (*t).sprite == v.target && (*t).original }).map(|&t| t as u32).unwrap() + v.off;
-    unsafe {
-        let s = if v.list { (*(p as *const List)).items().iter().map(|&x| to_string(x)).collect::<Vec<_>>().join("\u{1}") } else { to_string(*(p as *const V)) };
-        out(s.into_bytes())
-    }
+    r.targets.iter().find(|&&t| unsafe { (*t).sprite == v.target && (*t).original }).map(|&t| t as u32).unwrap() + v.off
+}
+/// モニター表示用: 変数の値を文字列で返す
+#[no_mangle]
+extern "C" fn var_text(i: u32) -> u32 { out(to_string(unsafe { *(var_at(i) as *const V) }).into_bytes()) }
+#[no_mangle]
+extern "C" fn list_count(i: u32) -> u32 { unsafe { (*(var_at(i) as *const List)).len } }
+/// モニター表示用: リストの from 番目 (0始まり) から n 件。\u{1} 区切り
+#[no_mangle]
+extern "C" fn list_rows(i: u32, from: u32, n: u32) -> u32 {
+    let s = unsafe { (*(var_at(i) as *const List)).items() };
+    let s = &s[(from as usize).min(s.len())..(from as usize + n as usize).min(s.len())];
+    out(s.iter().map(|&x| to_string(x)).collect::<Vec<_>>().join("\u{1}").into_bytes())
+}
+/// モニター表示用: 変数以外の値。sprite: 番号 (0=ステージ)
+#[no_mangle]
+extern "C" fn attr_text(sprite: u32, kind: u32) -> u32 {
+    let r = rt();
+    let t = r.sprites[sprite as usize].clones[0] as u32;
+    let s = unsafe { &*(t as *const Target) };
+    let r = |n: f64| num(math::round(n * 100.0) / 100.0);
+    out(to_string(match kind {
+        0 => r(s.x), 1 => r(s.y), 2 => r(s.dir), 3 => r(s.size), 4 => r(s.volume), 5 => num(s.costume as f64 + 1.0),
+        6 => costume_name(t), 7 => answer(), 8 => r(timer()), 9 => r(tempo()), 10 => username(), _ => r(loudness()),
+    }).into_bytes())
 }
 /// 0/1: 表示状態を変更済み, 2: 変更なし
 #[no_mangle]
 extern "C" fn var_shown(i: u32) -> u32 { rt().vars[i as usize].shown.map_or(2, |b| b as u32) }
-/// クラウド変数などの外部書き込み
+/// スライダーからの書き込み (数値に限る。型の解析が前提にしている)
 #[no_mangle]
 extern "C" fn set_var(i: u32, p: u32, n: u32) {
     let r = rt();
     let v = &r.vars[i as usize];
-    let s = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
-    let x = ir::normalize(string(&String::from_utf8_lossy(s)), false, true);
+    let x = ir::normalize(text_in(p, n), false, true);
     unsafe { *((r.targets[v.target as usize] as u32 + v.off) as *mut V) = x }
 }

@@ -876,7 +876,7 @@ fn next_question() {
     }
 }
 fn send_text(v: V, f: impl FnOnce(u32, u32)) { let s = to_string(v); f(s.as_ptr() as u32, s.len() as u32) }
-fn text_in(p: u32, n: u32) -> V {
+pub fn text_in(p: u32, n: u32) -> V {
     let s = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
     let v = string(&String::from_utf8_lossy(s));
     free(p, n);
