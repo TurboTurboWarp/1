@@ -64,7 +64,7 @@ pub static mut GC_FLAG: u32 = 0;
 fn heap() -> &'static mut Heap { unsafe { &mut *(&raw mut H) } }
 
 #[inline]
-fn class_of(size: usize) -> usize { CLASSES.iter().position(|&c| c as usize >= size).unwrap() }
+fn class_of(size: usize) -> usize { if size <= 32 { 0 } else if size <= 48 { 1 } else { CLASSES.iter().position(|&c| c as usize >= size).unwrap() } }
 
 fn alloc_obj(kind: u8, len: u32, bytes: usize) -> *mut Obj {
     let size = HDR + bytes;
@@ -280,9 +280,16 @@ fn view_slow<'a>(v: V, tmp: &'a mut Tmp) -> Chars<'a> {
             else { W(std::slice::from_raw_parts(data(o) as *const u16, n)) }
         },
         T_BOOL => L(if v & 1 == 1 { b"true" } else { b"false" }),
-        _ => { let n = fmt_num(f(v), &mut tmp.0); L(&tmp.0[..n]) }
+        _ => {
+            // 同じ数を続けて文字列として読む使い方 (1文字ずつ取り出す等) が多いので、最近の結果を覚えておく
+            let e = unsafe { &mut (*(&raw mut FMT))[(v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize] };
+            if e.0 != v || e.1 == 0 { let n = fmt_num(f(v), &mut e.2); e.0 = v; e.1 = n }
+            tmp.0 = e.2;
+            L(&tmp.0[..e.1])
+        }
     }
 }
+static mut FMT: [(V, usize, [u8; 32]); 16] = [(0, 0, [0; 32]); 16];
 
 pub fn fmt_num(n: f64, out: &mut [u8; 32]) -> usize {
     let i = n as i64;
@@ -364,6 +371,12 @@ pub fn join(a: V, b: V) -> V {
             std::ptr::copy_nonoverlapping(y.as_ptr(), d.add(x.len()), y.len());
             from_ptr(o)
         },
+        (L(x), L(y)) => {
+            let mut buf = [0u8; 6];
+            buf[..x.len()].copy_from_slice(x);
+            buf[x.len()..n].copy_from_slice(y);
+            latin(&buf[..n])
+        }
         (x, y) => {
             let mut buf = [0u16; 128];
             for i in 0..x.len() { buf[i] = x.at(i) }
