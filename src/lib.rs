@@ -103,7 +103,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
             nsound += 1;
         }
         let vars = ir.vars.iter().filter(|v| v.target == ti as u32).map(|v| (v.off, v.list, v.ty as u32)).collect();
-        r.sprites.push(Sprite { name: t.name.to_string(), costumes, sounds: snd, scripts: Vec::new(), by_msg: Vec::new(), clones: Vec::new(), vars, bytes: t.nslots, nedge: 0 });
+        r.sprites.push(Sprite { name: t.name.to_string(), costumes, sounds: snd, scripts: Vec::new(), by_msg: Vec::new(), clones: Vec::new(), vars, bytes: t.nslots, nedge: 0, by_name: Default::default() });
         order.push(j.get("layerOrder").and_then(|x| x.f64()).unwrap_or(ti as f64));
     }
     let mut npred = 0;

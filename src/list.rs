@@ -79,6 +79,7 @@ impl List {
     }
     /// listIndex: 0 始まりの添字
     pub fn index(&self, i: V, len: u32) -> Option<usize> {
+        if i == EMPTY { return None }
         if is_str(i) && !(tag(i) == T_INL && (i as u8).wrapping_sub(b'0') < 10) {
             let mut t = Tmp::new();
             match view(i, &mut t) {
@@ -94,12 +95,37 @@ impl List {
     }
     pub fn find(&self, item: V) -> i32 {
         let s = self.items();
+        use std::arch::wasm32::*;
         let r = match needle(item) {
-            Needle::Num(n) => s.iter().position(|&v| { let x = f(v); x == n || (x != x && cmp_num(v) == n) }),
-            Needle::Inl(k) => s.iter().position(|&v| {
-                if tag(v) == T_INL { v == k || lower_inl(v) == k } else if f(v) == f(v) { false } else { eq(v, item) }
-            }),
-            Needle::Str(_) => s.iter().position(|&v| if f(v) == f(v) && f(v).is_finite() { false } else { eq(v, item) }),
+            Needle::Num(n) => {
+                let k = f64x2_splat(n);
+                let p = s.as_ptr() as *const v128;
+                let mut i = 0;
+                loop {
+                    if i + 4 > s.len() { break s[i..].iter().position(|&v| cmp_num(v) == n).map(|j| i + j) }
+                    // 等しいか、数値でない (要変換) ものが無ければ4件まとめて飛ばす
+                    let (a, b) = unsafe { (v128_load(p.add(i / 2)), v128_load(p.add(i / 2 + 1))) };
+                    let m = v128_or(v128_or(f64x2_eq(a, k), f64x2_ne(a, a)), v128_or(f64x2_eq(b, k), f64x2_ne(b, b)));
+                    if v128_any_true(m) { if let Some(j) = s[i..i + 4].iter().position(|&v| cmp_num(v) == n) { break Some(i + j) } }
+                    i += 4;
+                }
+            }
+            Needle::Inl(k) => {
+                // 大文字小文字のビットを無視した比較で候補を絞る
+                let (kv, mask) = (u64x2_splat(k), u64x2_splat(!0x2020_2020_2020));
+                let p = s.as_ptr() as *const v128;
+                let mut i = 0;
+                loop {
+                    if i + 4 > s.len() { break s[i..].iter().position(|&v| tag(v) == T_INL && lower_inl(v) == k).map(|j| i + j) }
+                    let (a, b) = unsafe { (v128_load(p.add(i / 2)), v128_load(p.add(i / 2 + 1))) };
+                    let z = u64x2_splat(0);
+                    let m = v128_or(i64x2_eq(v128_and(v128_xor(a, kv), mask), z), i64x2_eq(v128_and(v128_xor(b, kv), mask), z));
+                    if v128_any_true(m) { if let Some(j) = s[i..i + 4].iter().position(|&v| tag(v) == T_INL && lower_inl(v) == k) { break Some(i + j) } }
+                    i += 4;
+                }
+            }
+            Needle::Slow => s.iter().position(|&v| eq(v, item)),
+            Needle::Str(_) => s.iter().position(|&v| if tag(v) == T_HEAP { eq(v, item) } else if tag(v) == T_INL || f(v).is_finite() { false } else { eq(v, item) }),
         };
         r.map_or(-1, |i| i as i32)
     }

@@ -28,7 +28,7 @@ const find = () => {
     const s = path.join(d, v, fs.readdirSync(path.join(d, v))[0]);
     return path.join(s, 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
 };
-const browser = await puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist']});
+const browser = await puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]});
 
 const run = async (fn, id, opt) => {
     const page = await browser.newPage();
@@ -39,7 +39,15 @@ const run = async (fn, id, opt) => {
         await page.waitForFunction('window.ready');
         if (process.env.NODRAW) await page.evaluate('window.nodraw = true');
         if (fn === 'runReference') await page.addScriptTag({url: 'out/reference.js'});
-        return await page.evaluate((f, i, o) => window[f](i, o), fn, id, opt);
+        if (!process.env.PROF || fn !== 'runTtw') return await page.evaluate((f, i, o) => window[f](i, o), fn, id, opt);
+        const cdp = await page.createCDPSession();
+        await cdp.send('Profiler.enable'); await cdp.send('Profiler.setSamplingInterval', {interval: 200}); await cdp.send('Profiler.start');
+        const res = await page.evaluate((f, i, o) => window[f](i, o), fn, id, opt);
+        const {profile} = await cdp.send('Profiler.stop');
+        const t = new Map(), at = new Map(profile.nodes.map(x => [x.id, x.callFrame.functionName || '(anon)']));
+        profile.samples.forEach((s, i) => t.set(at.get(s), (t.get(at.get(s)) || 0) + profile.timeDeltas[i] / 1000));
+        for (const [k, v] of [...t].sort((a, b) => b[1] - a[1]).slice(0, 14)) console.log(`  ${v.toFixed(1).padStart(8)}ms ${k}`);
+        return res;
     } catch (e) { return {error: String(e.message).split('\n')[0], logs}; } finally { page.close().catch(() => {}); }
 };
 

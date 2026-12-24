@@ -206,8 +206,9 @@ impl Chars<'_> {
     }
 }
 
+/// 数値の文字列化などに使う一時領域 (未初期化のままでよい)
 pub struct Tmp([u8; 32]);
-impl Tmp { #[inline(always)] pub fn new() -> Self { Tmp([0; 32]) } }
+impl Tmp { #[inline(always)] pub fn new() -> Self { #[allow(invalid_value)] unsafe { std::mem::MaybeUninit::uninit().assume_init() } } }
 
 #[inline(always)]
 fn inl_len(v: V) -> usize { (6 - ((v << 16) | 0xFFFF).leading_zeros().min(48) as usize / 8).min(6) }
@@ -254,13 +255,23 @@ unsafe fn flatten(o: *mut Obj) -> *mut Obj {
 }
 
 /// 任意の値を文字列として見る (割り当てなし)
-#[inline]
+#[inline(always)]
 pub fn view<'a>(v: V, tmp: &'a mut Tmp) -> Chars<'a> {
-    match tag(v) {
-        T_INL => {
-            tmp.0[..8].copy_from_slice(&v.to_le_bytes());
-            L(&tmp.0[..inl_len(v)])
+    if tag(v) == T_INL {
+        tmp.0[..8].copy_from_slice(&v.to_le_bytes());
+        return L(&tmp.0[..inl_len(v)]);
+    }
+    if tag(v) == T_HEAP {
+        unsafe {
+            let o = ptr_of(v);
+            if (*o).kind == LATIN { return L(std::slice::from_raw_parts(data(o), (*o).len as usize)) }
         }
+    }
+    view_slow(v, tmp)
+}
+#[inline(never)]
+fn view_slow<'a>(v: V, tmp: &'a mut Tmp) -> Chars<'a> {
+    match tag(v) {
         T_HEAP => unsafe {
             let mut o = ptr_of(v);
             if (*o).kind >= ROPE { o = flatten(o) }
@@ -306,6 +317,7 @@ pub fn wide(s: &[u16]) -> V {
         let v: Vec<u8> = s.iter().map(|&c| c as u8).collect();
         return latin(&v);
     }
+    if s.iter().any(|c| matches!(c, 0x130 | 0x212A | 0x212B)) { unsafe { ODD_WIDE = true } }
     let o = alloc_obj(WIDE, s.len() as u32, s.len() * 2);
     unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), data(o) as *mut u16, s.len()) }
     from_ptr(o)
@@ -594,6 +606,11 @@ fn not_zero(v: V) -> bool {
 #[inline]
 pub fn cmp_num(v: V) -> f64 {
     if is_num(v) { return f(v) }
+    if tag(v) == T_INL {
+        let c = v as u8;
+        if never_num(c) || v == EMPTY { return f64::NAN }
+        if c.wrapping_sub(b'0') < 10 { return inl_num(v) }
+    }
     let n = to_num_nan(v);
     if n == 0.0 && not_zero(v) { f64::NAN } else { n }
 }
@@ -628,8 +645,20 @@ pub fn eq_str(a: V, b: V) -> bool {
     }
     eq_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new()))
 }
+/// 値と有限の数の比較
+#[inline]
+pub fn eq_num(v: V, n: f64) -> bool {
+    if tag(v) == T_INL {
+        // 1文字の数字
+        let x = (v & 0xFFFF_FFFF_FFFF).wrapping_sub(b'0' as u64);
+        if x < 10 { return x as f64 == n }
+    }
+    cmp_num(v) == n
+}
 pub fn eq(a: V, b: V) -> bool {
     if a == b { return true }
+    // どちらかが数値になり得ない文字列なら、文字列としての比較だけでよい
+    if tag(a) == T_INL && tag(b) == T_INL && (never_num(a as u8) || never_num(b as u8)) { return lower_inl(a) == lower_inl(b) }
     let (x, y) = (cmp_num(a), cmp_num(b));
     if x == x && y == y { return x == y }
     // 片方だけ数値なら文字列としても等しくならない。ただし数値の Infinity と文字列 "infinity" は等しい
@@ -637,11 +666,18 @@ pub fn eq(a: V, b: V) -> bool {
     eq_str(a, b)
 }
 /// リスト検索用に、探す値を前処理したもの
-pub enum Needle { Num(f64), Inl(V), Str(V) }
+pub enum Needle { Num(f64), Inl(V), Str(V), Slow }
 pub fn needle(v: V) -> Needle {
     let n = cmp_num(v);
-    if n.is_finite() && tag(v) != T_BOOL { Needle::Num(n) } else if tag(v) == T_INL { Needle::Inl(lower_inl(v)) } else { Needle::Str(v) }
+    if n.is_finite() && tag(v) != T_BOOL { return Needle::Num(n) }
+    if tag(v) != T_INL { return Needle::Str(v) }
+    let k = lower_inl(v);
+    // 数値の NaN や真偽値、特殊な広い文字と一致し得るものは1件ずつ調べる
+    if k == latin(b"nan") || k == latin(b"true") || k == latin(b"false") || unsafe { ODD_WIDE } { Needle::Slow } else { Needle::Inl(k) }
 }
+/// 小文字にすると Latin-1 になる広い文字 (K, Å, İ) を含む文字列が作られたか
+pub static mut ODD_WIDE: bool = false;
+
 pub fn lt(a: V, b: V) -> bool {
     let (x, y) = (cmp_num(a), cmp_num(b));
     if x == x && y == y { return x < y }

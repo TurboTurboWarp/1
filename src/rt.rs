@@ -38,6 +38,8 @@ pub struct Sprite {
     pub by_msg: Vec<Vec<u32>>, pub clones: Vec<*mut Target>,
     /// (offset, 要素数) 変数とリストの配置
     pub vars: Vec<(u32, bool, u32)>, pub bytes: u32, pub nedge: u32,
+    /// 解放されない文字列 → 同名コスチュームの番号 (-1: なし)
+    pub by_name: std::collections::HashMap<V, i32, crate::codegen::Fx>,
 }
 #[derive(Clone)]
 pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, pub rgba: [f32; 4], pub size: f64, pub c4: [f64; 4] }
@@ -568,6 +570,8 @@ extern "C" fn random_float(x: f64, y: f64) -> f64 {
     let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
     if lo == hi { lo } else { random() * (hi - lo) + lo }
 }
+#[export_name = "eq_n"]
+extern "C" fn xeq_n(v: V, n: f64) -> i32 { eq_num(v, n) as i32 }
 #[no_mangle]
 extern "C" fn eq_s(a: V, b: V) -> i32 { eq_str(a, b) as i32 }
 fn random_block(a: V, b: V) -> f64 {
@@ -993,7 +997,10 @@ fn costume(t: &mut Target, i: f64) {
 fn is_white(v: V) -> bool { let s = to_string(v); s.chars().all(|c| c.is_whitespace() || c == '\u{feff}') }
 fn pick(t: &mut Target, v: V, next: &str, prev: &str) -> bool {
     if is_num(v) { let n = f(v); costume(t, n - 1.0); return true }
-    if let Some(i) = rt().sprites[t.sprite as usize].costumes.iter().position(|c| same(c.key, v)) { costume(t, i as f64); return true }
+    let sp = &mut rt().sprites[t.sprite as usize];
+    let find = |l: &[Costume]| l.iter().position(|c| same(c.key, v)).map_or(-1, |i| i as i32);
+    let i = if stable(v) { *sp.by_name.entry(v).or_insert_with(|| find(&sp.costumes)) } else { find(&sp.costumes) };
+    if i >= 0 { costume(t, i as f64); return true }
     let n = to_string(v);
     if n == next { let c = t.costume as f64; costume(t, c + 1.0) }
     else if n == prev { let c = t.costume as f64; costume(t, c - 1.0) }

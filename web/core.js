@@ -29,7 +29,9 @@ export class Core {
         const t2 = performance.now();
         table.grow(c.info.funcs);
         c.imports = c.info.imports;
-        c.program = await WebAssembly.instantiate(c.code, {r: {...c.rt, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
+        const imports = {...c.rt};
+        host.wrap?.(imports); // 調査用
+        c.program = await WebAssembly.instantiate(c.code, {r: {...imports, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
         c.times = {init: t1 - t0, codegen: t2 - t1, engine: performance.now() - t2};
         return c;
     }

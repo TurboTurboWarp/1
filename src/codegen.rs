@@ -15,7 +15,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("gc", "", ' ', 0), ("push", "ii", 'i', 0), ("now", "", 'n', 0), ("wait_begin", "", 'n', 0), ("poll", "t", 'i', 0),
     ("is_stuck", "", 'b', 0), ("stuck", "", ' ', 0), ("cloud", "i", ' ', 0),
     // ここから IR が直接使うもの
-    ("random", "vv", 'm', 0), ("random_int", "nn", 'm', 0), ("random_float", "nn", 'm', 0), ("eq_s", "vv", 'b', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("letter2", "nvv", 'v', STR), ("contains", "vv", 'b', 0),
+    ("random", "vv", 'm', 0), ("random_int", "nn", 'm', 0), ("random_float", "nn", 'm', 0), ("eq_s", "vv", 'b', 0), ("eq_n", "vm", 'b', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("letter2", "nvv", 'v', STR), ("contains", "vv", 'b', 0),
     ("last_key", "", 'v', STR), ("backdrop_name", "", 'v', STR), ("costume_name", "t", 'v', STR), ("answer", "", 'v', STR),
     ("username", "", 'v', STR), ("timer", "", 'n', 0), ("mouse_x", "", 'n', 0), ("mouse_y", "", 'n', 0), ("mouse_down", "", 'b', 0),
     ("days2000", "", 'n', 0), ("loudness", "", 'n', 0), ("counter", "", 'n', 0), ("current", "n", 'n', 0), ("distance", "tv", 'n', 0),
@@ -1142,13 +1142,20 @@ impl G<'_, '_> {
             self.u(o::BR_IF, 0);
             self.op(o::DROP);
             self.nocache += 1;
-            for (e, l) in [(x, a), (y, c)] {
+            let k = |g: &Self, e: Eid| if let E::Const(v) = g.ex(e) { Some(cmp_num(v)).filter(|n| n.is_finite()) } else { None };
+            // 定数の数との比較は専用の関数へ
+            let special = if b != Bin::Eq { None } else if let Some(n) = k(self, y) { Some((x, a, n)) } else { k(self, x).map(|n| (y, c, n)) };
+            if let Some((e, l, n)) = special {
+                if self.is_arith(e) { self.exact_op(e) } else { self.get(l) }
+                self.op(o::I64_BITS);
+                self.fc(n.to_bits());
+            } else { for (e, l) in [(x, a), (y, c)] {
                 if let E::Const(v) = self.ex(e) { self.op(0x42); sleb(&mut self.c, v as i64); continue }
                 if self.is_arith(e) { self.exact_op(e) } else if safe(self, e) && b == Bin::Eq { self.val_again(e) } else { self.get(l) }
                 self.op(o::I64_BITS);
-            }
+            } }
             self.nocache -= 1;
-            self.call(r);
+            self.call(if special.is_some() { rid!("eq_n") } else { r });
             self.end();
             self.fi(q);
         }
