@@ -44,6 +44,9 @@ const run = async (fn, id, opt) => {
     try {
         await page.goto(base);
         await page.waitForFunction('window.ready');
+        // MEMO_CHECK=1: 再利用できると判断しても本体を実行し、控えと同じか調べる (MEMO=1 で結果を表示)。MEMO_RANGE=a,b: 再利用する手続き・ループを番号で絞る (差異の原因を探すとき)
+        if (process.env.MEMO_CHECK) await page.evaluate('window.memoCheck = true');
+        if (process.env.MEMO_RANGE) await page.evaluate(`window.memoRange = [${process.env.MEMO_RANGE}]`);
         if (process.env.NODRAW) await page.evaluate('window.nodraw = true');
         if (fn === 'runReference') await page.addScriptTag({url: 'out/reference.js'});
         if (!process.env.PROF || fn !== 'runTtw') return await page.evaluate((f, i, o) => window[f](i, o), fn, id, opt);
@@ -101,6 +104,7 @@ await Promise.all(Array.from({length: jobs}, async () => {
             r.pen = {n, max, first: JSON.stringify(first)};
         }
         if (a.times && b.times) { const tail = t => { const s = t.slice(t.length >> 1).sort((p, q) => p - q); return s[s.length >> 1]; }; r.twFrame = tail(a.times); r.ttwFrame = tail(b.times); }
+        if (process.env.MEMO) console.log(b.memo);
         results.push(r);
         const st = r.refError ? `REF-ERR ${r.refError}` : r.error ? `ERR ${r.error.slice(0, 200)}` : verify ? (r.diff ? `差異 ${r.diff}` : '一致') : '';
         if (shot && a.plog !== b.plog && a.plog && b.plog) { const x = a.plog.split(','), y = b.plog.split(','), i = x.findIndex((v, i) => v !== y[i]); console.log('  ペン列', i, x.length, y.length, '\n   TW ', x.slice(Math.max(0, i - 12), i + 12).join(' '), '\n   ttw', y.slice(Math.max(0, i - 12), i + 12).join(' ')); }

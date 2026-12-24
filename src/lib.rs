@@ -31,7 +31,7 @@ extern "C" fn keep_names() { unsafe { KEEP_NAMES = true } }
 static mut NAMES: Vec<String> = Vec::new();
 
 static mut OUT: Vec<u8> = Vec::new();
-fn out(v: Vec<u8>) -> u32 { unsafe { OUT = v; OUT.as_ptr() as u32 } }
+pub fn out(v: Vec<u8>) -> u32 { unsafe { OUT = v; OUT.as_ptr() as u32 } }
 #[no_mangle]
 extern "C" fn out_len() -> u32 { unsafe { OUT.len() as u32 } }
 

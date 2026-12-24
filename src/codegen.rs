@@ -110,7 +110,7 @@ struct G<'a, 'b> {
     checked: Vec<(u32, u32, i32, i32)>, dup: u32,
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
     /// 結果を再利用する手続きの番号 / 呼び出しを見張る関数か / 非中断のループの深さ
-    memo: Vec<Option<u32>>, outer: Vec<bool>, loops: u32,
+    memo: crate::memo::Plan, loops: u32,
 }
 
 pub struct Analysis {
@@ -1369,7 +1369,7 @@ impl G<'_, '_> {
         self.op(o::RETURN);
     }
     /// この場所での呼び出しを再利用の対象にするなら、その番号
-    fn memo_at(&self, p: u32) -> Option<u32> { if self.loops == 0 && self.outer[self.f] && self.inl.is_empty() { self.memo[p as usize] } else { None } }
+    fn memo_at(&self, p: u32) -> Option<u32> { if self.loops == 0 && self.memo.outer[self.f] { self.memo.calls[p as usize] } else { None } }
     fn can_inline(&self, p: u32) -> bool {
         self.memo_at(p).is_none() && self.an.inline[p as usize] && self.f != p as usize && !self.inl_f.contains(&(p as usize)) && self.inl.len() < 6 && self.budget >= self.an.size[p as usize]
     }
@@ -1465,14 +1465,69 @@ impl G<'_, '_> {
         for i in b.a..b.a + b.n {
             let s = self.ir.st[i as usize];
             let l = last && i + 1 == b.a + b.n;
+            if self.loops == 0 && self.memo.loops.contains_key(&i) && !self.stmt_y(i) { self.memo_loop(i, s); continue }
+            if self.loops == 0 && !self.memo.ids.is_empty() && self.memo.outer[self.f] { self.touch_lists(i, s) }
             if self.stmt_y(i) { self.ystmt(s, l) } else { self.stmt(s) }
         }
     }
+    /// 文 i が書き得るリストに新しい内容番号を振る。呼び出し先や分岐の中では、そこで振る
+    fn touch_lists(&mut self, i: u32, s: S) {
+        let mut w = Vec::new();
+        match s {
+            S::Add(l, _) | S::Del(l, _) | S::Clear(l) | S::Ins(l, ..) | S::Rep(l, ..) => w.push(l),
+            S::Repeat(_, b) | S::While(_, b, _) | S::ForEach(_, _, b) if !self.stmt_y(i) => self.lists_in(b, &mut w),
+            S::Call(p, _) if !self.memo.outer[p as usize] => self.lists_in(Block { a: i, n: 1 }, &mut w),
+            _ => return,
+        }
+        w.sort_unstable(); w.dedup();
+        w.retain(|l| self.memo.ids.contains_key(l));
+        if w.is_empty() { return }
+        let next = &raw const crate::memo::NEXT as u32;
+        for l in w { let at = self.memo.ids[&l]; self.ic(0); self.ic(0); self.mem(0x29, 3, next); self.mem(0x37, 3, at) }
+        self.ic(0); self.ic(0); self.mem(0x29, 3, next); self.op(0x42); self.op(1); self.op(0x7C); self.mem(0x37, 3, next);
+    }
+    fn lists_in(&self, b: Block, w: &mut Vec<u32>) {
+        for i in b.a..b.a + b.n {
+            let s = self.ir.st[i as usize];
+            match s {
+                S::Add(l, _) | S::Del(l, _) | S::Clear(l) | S::Ins(l, ..) | S::Rep(l, ..) => w.push(l),
+                S::Call(p, _) => w.extend(self.memo.ids.keys().filter(|&&l| has(&self.an.writes[p as usize], l) || has(&self.an.items[p as usize], l))),
+                _ => {}
+            }
+            for c in stmt_blocks(s) { self.lists_in(c, w) }
+        }
+    }
+    /// ループを1つ、前回と同じ入力なら結果を書き戻して済ませる
+    fn memo_loop(&mut self, i: u32, s: S) {
+        let (id, params) = self.memo.loops[&i].clone();
+        for (k, &p) in params.iter().enumerate() { self.ic(0); self.param(p); let at = self.env.args + 8 * k as u32; self.fstore(at) }
+        let r = self.li();
+        self.ic(id as i32); self.call(rid!("memo_begin")); self.tee(r);
+        self.ic(1); self.op(o::I_NE);
+        self.branch(|g| {
+            g.touch_lists(i, s);
+            g.stmt(s);
+            g.get(r);
+            g.open(o::IF, VOID); g.ic(id as i32); g.call(rid!("memo_end")); g.end();
+        }, None::<fn(&mut Self)>);
+        self.fi(r);
+        let m = self.block_mask(Block { a: i, n: 1 }) | ATTR;
+        self.kill(m);
+    }
     fn stmt(&mut self, s: S) {
         let l = matches!(s, S::Repeat(..) | S::While(..) | S::ForEach(..)) as u32;
+        let blind = l == 1 && self.loops == 0 && self.memo.outer[self.f] && self.calls_memo(stmt_blocks(s)[0]);
+        let at = &raw const crate::memo::BLIND as u32;
+        let old = if blind { self.li() } else { 0 };
+        // 途中で抜けた場合は立ったままになるが、再利用しなくなるだけで、次にスレッドが動くときに戻る
+        if blind { self.ic(0); self.iload(at); self.set(old); self.ic(0); self.ic(1); self.istore(at) }
         self.loops += l;
         self.stmt_in(s);
         self.loops -= l;
+        if blind { self.ic(0); self.get(old); self.istore(at); self.fi(old) }
+    }
+    fn calls_memo(&self, b: Block) -> bool {
+        (b.a..b.a + b.n).any(|i| { let s = self.ir.st[i as usize]; matches!(s, S::Call(p, _) if self.memo.inside[p as usize]) || stmt_blocks(s).iter().any(|&c| self.calls_memo(c)) })
     }
     fn stmt_in(&mut self, s: S) {
         match s {
@@ -1915,11 +1970,11 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut text: Vec<u8> = Vec::with_capacity(1 << 16);
     leb(&mut code, (nf + npred) as u32);
     let mut slots = vec![0; nf];
-    let (memo, outer) = crate::memo::choose(ir, an.has_random, &env.targets);
+    let memo = crate::memo::choose(ir, an.has_random, &an.sy, &env.targets);
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
-        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, outer, loops: 0,
+        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0,
         avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0,
     };
     for h in ir.hats.iter().rev() { g.need(h.func) }

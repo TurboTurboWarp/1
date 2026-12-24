@@ -283,6 +283,7 @@ fn stop_for(t: *mut Target, except: Option<&Th>) {
 fn run_thread(h: &Th) {
     let r = rt();
     r.active = Some(h.clone());
+    memo::reset();
     let t = th(h);
     loop {
         let fp = unsafe { t.stack.as_mut_ptr().add(t.fp) };
