@@ -1,0 +1,543 @@
+//! 値 (NaN-boxing)、文字列ヒープ、GC、Scratch の型変換。
+use std::alloc::{alloc, dealloc, Layout};
+
+pub type V = u64;
+
+pub const T_HEAP: u64 = 0xFFF9;
+pub const T_BOOL: u64 = 0xFFFA;
+pub const T_INL: u64 = 0xFFFB;
+pub const EMPTY: V = T_INL << 48;
+pub const FALSE: V = T_BOOL << 48;
+pub const TRUE: V = FALSE | 1;
+pub const NAN: V = 0x7FF8_0000_0000_0000;
+
+#[inline(always)]
+pub fn tag(v: V) -> u64 { v >> 48 }
+#[inline(always)]
+pub fn is_num(v: V) -> bool { !(T_HEAP..=T_INL).contains(&tag(v)) }
+#[inline(always)]
+pub fn is_str(v: V) -> bool { tag(v) == T_HEAP || tag(v) == T_INL }
+#[inline(always)]
+pub fn num(n: f64) -> V { if n == n { n.to_bits() } else { NAN } }
+#[inline(always)]
+pub fn boolean(b: bool) -> V { FALSE | b as u64 }
+#[inline(always)]
+pub fn f(v: V) -> f64 { f64::from_bits(v) }
+
+const LATIN: u8 = 0;
+const WIDE: u8 = 1;
+const ROPE: u8 = 2;
+const FWD: u8 = 3; // 平坦化済みロープ。本体への参照
+const FREE: u8 = 255;
+
+#[repr(C)]
+struct Obj {
+    len: u32,
+    kind: u8,
+    mark: u8, // 0:未 1:済 2:不滅
+    num_known: u8,
+    class: u8,
+    num: f64, // 数値変換の結果 (NaN=数値でない)
+}
+const HDR: usize = 16;
+
+const CLASSES: [u32; 14] = [32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096];
+const BLOCK: usize = 65536;
+
+struct Heap {
+    free: [u32; 14],
+    bump: [(u32, u32); 14],
+    blocks: Vec<(u32, u8)>,
+    large: Vec<u32>,
+    allocated: usize,
+    limit: usize,
+    stack: Vec<u32>,
+}
+static mut H: Heap = Heap {
+    free: [0; 14], bump: [(0, 0); 14], blocks: Vec::new(), large: Vec::new(),
+    allocated: 0, limit: 16 << 20, stack: Vec::new(),
+};
+/// 0以外なら次のセーフポイントでGCする
+pub static mut GC_FLAG: u32 = 0;
+
+#[inline(always)]
+fn heap() -> &'static mut Heap { unsafe { &mut *(&raw mut H) } }
+
+#[inline]
+fn class_of(size: usize) -> usize { CLASSES.iter().position(|&c| c as usize >= size).unwrap() }
+
+fn alloc_obj(kind: u8, len: u32, bytes: usize) -> *mut Obj {
+    let size = HDR + bytes;
+    let h = heap();
+    h.allocated += size;
+    if h.allocated > h.limit { unsafe { GC_FLAG = 1 } }
+    unsafe {
+        let (p, class) = if size <= 4096 {
+            let c = class_of(size);
+            let p = if h.free[c] != 0 {
+                let p = h.free[c];
+                h.free[c] = *((p + 8) as *const u32);
+                p
+            } else {
+                if h.bump[c].0 >= h.bump[c].1 {
+                    let b = alloc(Layout::from_size_align_unchecked(BLOCK, 16)) as u32;
+                    if b == 0 { std::process::abort() }
+                    h.blocks.push((b, c as u8));
+                    let n = BLOCK as u32 / CLASSES[c];
+                    let mut i = 0;
+                    while i < n { (*((b + i * CLASSES[c]) as *mut Obj)).kind = FREE; (*((b + i * CLASSES[c]) as *mut Obj)).mark = 3; i += 1; }
+                    h.bump[c] = (b, b + n * CLASSES[c]);
+                }
+                let p = h.bump[c].0;
+                h.bump[c].0 += CLASSES[c];
+                p
+            };
+            (p, c as u8)
+        } else {
+            let p = alloc(Layout::from_size_align_unchecked(size, 16)) as u32;
+            if p == 0 { std::process::abort() }
+            h.large.push(p);
+            (p, 255)
+        };
+        let o = p as *mut Obj;
+        *o = Obj { len, kind, mark: 0, num_known: 0, class, num: 0.0 };
+        o
+    }
+}
+
+#[inline(always)]
+fn ptr_of(v: V) -> *mut Obj { v as u32 as *mut Obj }
+#[inline(always)]
+fn from_ptr(o: *mut Obj) -> V { (T_HEAP << 48) | o as u32 as u64 }
+#[inline(always)]
+unsafe fn data(o: *mut Obj) -> *mut u8 { (o as *mut u8).add(HDR) }
+
+// ---- GC ----
+
+#[inline(always)]
+pub fn mark(v: V) {
+    if tag(v) == T_HEAP { mark_slow(v) }
+}
+fn mark_slow(v: V) {
+    unsafe {
+        let o = ptr_of(v);
+        if (*o).mark != 0 { return }
+        (*o).mark = 1;
+        if (*o).kind >= ROPE { heap().stack.push(o as u32) }
+        while let Some(p) = heap().stack.pop() {
+            let o = p as *mut Obj;
+            let kids = data(o) as *const V;
+            for i in 0..if (*o).kind == ROPE { 2 } else { 1 } {
+                let k = *kids.add(i);
+                if tag(k) == T_HEAP {
+                    let c = ptr_of(k);
+                    if (*c).mark == 0 {
+                        (*c).mark = 1;
+                        if (*c).kind >= ROPE { heap().stack.push(c as u32) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn sweep() {
+    unsafe {
+        let h = heap();
+        let mut live = 0usize;
+        h.free = [0; 14];
+        for &(b, c) in &h.blocks {
+            let sz = CLASSES[c as usize];
+            for i in 0..BLOCK as u32 / sz {
+                let o = (b + i * sz) as *mut Obj;
+                if (*o).kind == FREE {
+                    if (*o).mark == 3 { continue } // まだ bump に渡していない領域
+                } else if (*o).mark != 0 {
+                    if (*o).mark == 1 { (*o).mark = 0 }
+                    live += sz as usize;
+                    continue;
+                }
+                (*o).kind = FREE;
+                (*o).mark = 0;
+                *((o as u32 + 8) as *mut u32) = h.free[c as usize];
+                h.free[c as usize] = o as u32;
+            }
+        }
+        h.large.retain(|&p| {
+            let o = p as *mut Obj;
+            let size = HDR + match (*o).kind { WIDE => (*o).len as usize * 2, _ => (*o).len as usize };
+            if (*o).mark == 0 {
+                dealloc(p as *mut u8, Layout::from_size_align_unchecked(size, 16));
+                return false;
+            }
+            if (*o).mark == 1 { (*o).mark = 0 }
+            live += size;
+            true
+        });
+        h.allocated = live;
+        h.limit = (live * 2).max(16 << 20);
+        GC_FLAG = 0;
+    }
+}
+
+/// 定数文字列など、解放しない値にする
+pub fn immortal(v: V) -> V {
+    if tag(v) == T_HEAP { unsafe { (*ptr_of(v)).mark = 2 } }
+    v
+}
+
+// ---- 文字列 ----
+
+#[derive(Clone, Copy)]
+pub enum Chars<'a> { L(&'a [u8]), W(&'a [u16]) }
+use Chars::*;
+
+impl Chars<'_> {
+    #[inline(always)]
+    pub fn len(&self) -> usize { match self { L(s) => s.len(), W(s) => s.len() } }
+    #[inline(always)]
+    pub fn at(&self, i: usize) -> u16 { match self { L(s) => s[i] as u16, W(s) => s[i] } }
+    pub fn to_string(&self) -> String {
+        match self { L(s) => s.iter().map(|&c| c as char).collect(), W(s) => String::from_utf16_lossy(s) }
+    }
+}
+
+pub struct Tmp([u8; 32]);
+impl Tmp { #[inline(always)] pub fn new() -> Self { Tmp([0; 32]) } }
+
+#[inline(always)]
+fn inl_len(v: V) -> usize { (6 - ((v << 16) | 0xFFFF).leading_zeros().min(48) as usize / 8).min(6) }
+
+unsafe fn flatten(o: *mut Obj) -> *mut Obj {
+    if (*o).kind == FWD { return ptr_of(*(data(o) as *const V)) }
+    let len = (*o).len as usize;
+    // 幅を決める
+    let mut stack = vec![from_ptr(o)];
+    let mut wide = false;
+    while let Some(v) = stack.pop() {
+        if tag(v) != T_HEAP { continue }
+        let p = ptr_of(v);
+        match (*p).kind {
+            WIDE => { wide = true; break }
+            LATIN => {}
+            k => { let d = data(p) as *const V; stack.push(*d); if k == ROPE { stack.push(*d.add(1)) } }
+        }
+    }
+    stack.clear();
+    stack.push(from_ptr(o));
+    let r = alloc_obj(if wide { WIDE } else { LATIN }, len as u32, if wide { len * 2 } else { len });
+    let mut end = len;
+    while let Some(v) = stack.pop() {
+        if tag(v) == T_HEAP {
+            let p = ptr_of(v);
+            let d = data(p) as *const V;
+            if (*p).kind == ROPE { stack.push(*d); stack.push(*d.add(1)); continue }
+            if (*p).kind == FWD { stack.push(*d); continue }
+        }
+        let mut t = Tmp::new();
+        let c = view(v, &mut t);
+        end -= c.len();
+        match (wide, c) {
+            (false, L(s)) => std::ptr::copy_nonoverlapping(s.as_ptr(), data(r).add(end), s.len()),
+            (true, L(s)) => { let d = (data(r) as *mut u16).add(end); for (i, &c) in s.iter().enumerate() { *d.add(i) = c as u16 } }
+            (true, W(s)) => std::ptr::copy_nonoverlapping(s.as_ptr(), (data(r) as *mut u16).add(end), s.len()),
+            _ => {}
+        }
+    }
+    (*o).kind = FWD;
+    *(data(o) as *mut V) = from_ptr(r);
+    r
+}
+
+/// 任意の値を文字列として見る (割り当てなし)
+#[inline]
+pub fn view<'a>(v: V, tmp: &'a mut Tmp) -> Chars<'a> {
+    match tag(v) {
+        T_INL => {
+            tmp.0[..8].copy_from_slice(&v.to_le_bytes());
+            L(&tmp.0[..inl_len(v)])
+        }
+        T_HEAP => unsafe {
+            let mut o = ptr_of(v);
+            if (*o).kind >= ROPE { o = flatten(o) }
+            let n = (*o).len as usize;
+            if (*o).kind == LATIN { L(std::slice::from_raw_parts(data(o), n)) }
+            else { W(std::slice::from_raw_parts(data(o) as *const u16, n)) }
+        },
+        T_BOOL => L(if v & 1 == 1 { b"true" } else { b"false" }),
+        _ => { let n = fmt_num(f(v), &mut tmp.0); L(&tmp.0[..n]) }
+    }
+}
+
+pub fn fmt_num(n: f64, out: &mut [u8; 32]) -> usize {
+    let i = n as i64;
+    if i as f64 == n && i.unsigned_abs() < 1 << 53 {
+        let mut u = i.unsigned_abs();
+        let mut b = [0u8; 20];
+        let mut p = 20;
+        loop { p -= 1; b[p] = b'0' + (u % 10) as u8; u /= 10; if u == 0 { break } }
+        let mut k = 0;
+        if i < 0 { out[0] = b'-'; k = 1 }
+        out[k..k + 20 - p].copy_from_slice(&b[p..]);
+        return k + 20 - p;
+    }
+    let mut b = ryu_js::Buffer::new();
+    let s = b.format(n).as_bytes();
+    out[..s.len()].copy_from_slice(s);
+    s.len()
+}
+
+pub fn latin(s: &[u8]) -> V {
+    if s.len() <= 6 && !s.contains(&0) {
+        let mut v = EMPTY;
+        for (i, &c) in s.iter().enumerate() { v |= (c as u64) << (i * 8) }
+        return v;
+    }
+    let o = alloc_obj(LATIN, s.len() as u32, s.len());
+    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), data(o), s.len()) }
+    from_ptr(o)
+}
+pub fn wide(s: &[u16]) -> V {
+    if s.iter().all(|&c| c < 256) {
+        let v: Vec<u8> = s.iter().map(|&c| c as u8).collect();
+        return latin(&v);
+    }
+    let o = alloc_obj(WIDE, s.len() as u32, s.len() * 2);
+    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), data(o) as *mut u16, s.len()) }
+    from_ptr(o)
+}
+pub fn string(s: &str) -> V {
+    if s.is_ascii() { return latin(s.as_bytes()) }
+    wide(&s.encode_utf16().collect::<Vec<_>>())
+}
+pub fn to_string(v: V) -> String { view(v, &mut Tmp::new()).to_string() }
+pub fn to_str(v: V) -> V {
+    if is_str(v) { return v }
+    match view(v, &mut Tmp::new()) { L(s) => latin(s), W(s) => wide(s) }
+}
+
+#[inline]
+pub fn length(v: V) -> u32 {
+    match tag(v) {
+        T_INL => inl_len(v) as u32,
+        T_HEAP => unsafe { (*ptr_of(v)).len },
+        _ => view(v, &mut Tmp::new()).len() as u32,
+    }
+}
+
+pub fn join(a: V, b: V) -> V {
+    if tag(a) == T_INL && tag(b) == T_INL {
+        let (x, y) = (inl_len(a), inl_len(b));
+        if x + y <= 6 { return a | ((b & 0xFFFF_FFFF_FFFF) << (x * 8)) }
+    }
+    let (a, b) = (to_str(a), to_str(b));
+    if a == EMPTY { return b }
+    if b == EMPTY { return a }
+    let n = length(a) as usize + length(b) as usize;
+    if n >= 128 {
+        let o = alloc_obj(ROPE, n as u32, 16);
+        unsafe { let d = data(o) as *mut V; *d = a; *d.add(1) = b; }
+        return from_ptr(o);
+    }
+    let (mut t, mut u) = (Tmp::new(), Tmp::new());
+    match (view(a, &mut t), view(b, &mut u)) {
+        (L(x), L(y)) => {
+            let mut buf = [0u8; 128];
+            buf[..x.len()].copy_from_slice(x);
+            buf[x.len()..n].copy_from_slice(y);
+            latin(&buf[..n])
+        }
+        (x, y) => {
+            let mut buf = [0u16; 128];
+            for i in 0..x.len() { buf[i] = x.at(i) }
+            for i in 0..y.len() { buf[x.len() + i] = y.at(i) }
+            wide(&buf[..n])
+        }
+    }
+}
+
+/// i は 1 始まり
+#[inline]
+pub fn letter(i: i32, s: V) -> V {
+    let mut t = Tmp::new();
+    let c = view(s, &mut t);
+    let i = (i as usize).wrapping_sub(1);
+    if i >= c.len() { return EMPTY }
+    let c = c.at(i);
+    if c != 0 && c < 256 { EMPTY | c as u64 } else { wide(&[c]) }
+}
+
+#[inline(always)]
+fn lo8(c: u8) -> u8 {
+    if c.is_ascii_uppercase() || (c >= 0xC0 && c <= 0xDE && c != 0xD7) { c + 32 } else { c }
+}
+fn lower_wide(s: &[u16]) -> Vec<u16> {
+    if s.iter().any(|&c| (0xD800..0xE000).contains(&c)) {
+        let mut out = Vec::with_capacity(s.len());
+        for r in char::decode_utf16(s.iter().copied()) {
+            match r {
+                Ok(c) => for l in c.to_lowercase() { out.extend_from_slice(l.encode_utf16(&mut [0; 2])) },
+                Err(e) => out.push(e.unpaired_surrogate()),
+            }
+        }
+        return out;
+    }
+    String::from_utf16_lossy(s).to_lowercase().encode_utf16().collect()
+}
+fn lower(c: Chars) -> Vec<u16> {
+    match c { L(s) => s.iter().map(|&c| lo8(c) as u16).collect(), W(s) => lower_wide(s) }
+}
+pub fn cmp_ci(a: Chars, b: Chars) -> std::cmp::Ordering {
+    if let (L(x), L(y)) = (a, b) {
+        for i in 0..x.len().min(y.len()) {
+            let (p, q) = (lo8(x[i]), lo8(y[i]));
+            if p != q { return p.cmp(&q) }
+        }
+        return x.len().cmp(&y.len());
+    }
+    lower(a).cmp(&lower(b))
+}
+pub fn eq_ci(a: Chars, b: Chars) -> bool {
+    match (a, b) {
+        (L(x), L(y)) => x.len() == y.len() && x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q)),
+        _ => lower(a) == lower(b),
+    }
+}
+pub fn str_eq(a: Chars, b: Chars) -> bool {
+    match (a, b) { (L(x), L(y)) => x == y, (W(x), W(y)) => x == y, _ => false }
+}
+pub fn same(a: V, b: V) -> bool {
+    if a == b { return true }
+    if tag(a) != T_HEAP || tag(b) != T_HEAP { return false }
+    str_eq(view(a, &mut Tmp::new()), view(b, &mut Tmp::new()))
+}
+pub fn contains(a: V, b: V) -> bool {
+    let (a, b) = (lower(view(a, &mut Tmp::new())), lower(view(b, &mut Tmp::new())));
+    b.is_empty() || a.windows(b.len()).any(|w| w == &b[..])
+}
+
+// ---- 数値変換 ----
+
+fn js_space(c: u16) -> bool {
+    matches!(c, 9..=13 | 32 | 160 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 | 0xFEFF)
+}
+const P10: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+/// JS の Number(string)
+pub fn parse(c: Chars) -> f64 {
+    let mut buf;
+    let s: &[u8] = match c {
+        L(s) => s,
+        W(s) => {
+            let (mut a, mut b) = (0, s.len());
+            while a < b && js_space(s[a]) { a += 1 }
+            while b > a && js_space(s[b - 1]) { b -= 1 }
+            if s[a..b].iter().any(|&c| c > 127) { return f64::NAN }
+            buf = Vec::with_capacity(b - a);
+            buf.extend(s[a..b].iter().map(|&c| c as u8));
+            &buf
+        }
+    };
+    let (mut a, mut b) = (0, s.len());
+    while a < b && js_space(s[a] as u16) { a += 1 }
+    while b > a && js_space(s[b - 1] as u16) { b -= 1 }
+    let s = &s[a..b];
+    if s.is_empty() { return 0.0 }
+    // 速い経路: 15桁以下の単純な10進数
+    let neg = s[0] == b'-';
+    let d = if neg { &s[1..] } else { s };
+    if !d.is_empty() && d.len() <= 16 {
+        let (mut m, mut dot, mut ok) = (0u64, usize::MAX, true);
+        for (i, &c) in d.iter().enumerate() {
+            if c.wrapping_sub(b'0') < 10 { m = m * 10 + (c - b'0') as u64 }
+            else if c == b'.' && dot == usize::MAX && d.len() > 1 { dot = i }
+            else { ok = false; break }
+        }
+        if ok && m < 1 << 53 {
+            let r = if dot == usize::MAX { m as f64 } else { m as f64 / P10[d.len() - 1 - dot] };
+            return if neg { -r } else { r };
+        }
+    }
+    if s.len() > 2 && s[0] == b'0' {
+        let radix = match s[1] | 32 { b'x' => 16, b'o' => 8, b'b' => 2, _ => 0 };
+        if radix > 0 {
+            let mut r = 0f64;
+            for &c in &s[2..] {
+                match (c as char).to_digit(radix) { Some(d) => r = r * radix as f64 + d as f64, None => return f64::NAN }
+            }
+            return r;
+        }
+    }
+    match d.strip_prefix(b"+").filter(|_| !neg).unwrap_or(d) {
+        b"Infinity" => return if neg { f64::NEG_INFINITY } else { f64::INFINITY },
+        _ => {}
+    }
+    if !s.iter().all(|c| matches!(c, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')) { return f64::NAN }
+    unsafe { std::str::from_utf8_unchecked(s) }.parse().unwrap_or(f64::NAN)
+}
+
+/// 数値化。変換できなければ NaN
+#[inline]
+pub fn to_num_nan(v: V) -> f64 {
+    match tag(v) {
+        T_INL => parse(view(v, &mut Tmp::new())),
+        T_BOOL => (v & 1) as f64,
+        T_HEAP => unsafe {
+            let o = ptr_of(v);
+            if (*o).num_known == 0 {
+                (*o).num = parse(view(v, &mut Tmp::new()));
+                (*o).num_known = 1;
+            }
+            (*o).num
+        },
+        _ => f(v),
+    }
+}
+#[inline]
+pub fn to_num(v: V) -> f64 { let n = to_num_nan(v); if n == n { n } else { 0.0 } }
+
+pub fn to_bool(v: V) -> bool {
+    match tag(v) {
+        T_BOOL => v & 1 == 1,
+        T_INL => {
+            if v == EMPTY || v == EMPTY | b'0' as u64 { return false }
+            !(inl_len(v) == 5 && eq_ci(view(v, &mut Tmp::new()), L(b"false")))
+        }
+        T_HEAP => true, // 7文字以上、または非Latin-1
+        _ => { let n = f(v); n == n && n != 0.0 }
+    }
+}
+
+// ---- 比較 (TurboWarp の compareEqual 等と同じ) ----
+
+fn not_zero(v: V) -> bool {
+    if !is_str(v) { return false }
+    let mut t = Tmp::new();
+    let c = view(v, &mut t);
+    !(0..c.len()).any(|i| matches!(c.at(i), 48..=57 | 9))
+}
+/// 比較用の数値。数値として扱えなければ NaN
+#[inline]
+pub fn cmp_num(v: V) -> f64 {
+    let n = to_num_nan(v);
+    if n == 0.0 && not_zero(v) { f64::NAN } else { n }
+}
+pub fn eq(a: V, b: V) -> bool {
+    if a == b { return true }
+    if tag(a) == T_INL && tag(b) == T_INL {
+        // 両方とも短い文字列: 数字を含まなければ文字列比較だけでよい
+        if eq_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new())) { return true }
+    }
+    let x = cmp_num(a);
+    if x == x {
+        let y = cmp_num(b);
+        if y == y { return x == y }
+        if is_num(a) && f(a) == f(a) && x.is_finite() { return false }
+    }
+    eq_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new()))
+}
+pub fn lt(a: V, b: V) -> bool {
+    let (x, y) = (cmp_num(a), cmp_num(b));
+    if x == x && y == y { return x < y }
+    cmp_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new())).is_lt()
+}

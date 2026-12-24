@@ -1,0 +1,7 @@
+target/
+node_modules/
+/projects/
+/bench/out/
+/dist/
+.DS_Store
+projects.log

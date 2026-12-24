@@ -1,0 +1,1209 @@
+//! ランタイム: スケジューラ、スプライト、ペン、生成コードから呼ばれる関数。
+use crate::draw::*;
+use crate::ir::{self, HatKind};
+use crate::list::List;
+use crate::value::*;
+use std::alloc::Layout;
+use std::cell::{RefCell, UnsafeCell};
+use std::rc::Rc;
+
+#[link(wasm_import_module = "env")]
+extern "C" {
+    pub fn js_now() -> f64;
+    /// ステップ開始からの経過ms (kind 0: 開始, 1: 取得)
+    fn js_elapsed(start: u32) -> f64;
+    pub fn js_load_skin(skin: u32, scale: f64, dim: u32) -> u32;
+    pub fn js_pen_read(ptr: u32);
+    fn js_pen_lines(ptr: u32, n: u32);
+    fn js_pen_clear();
+    /// item: draw list と同じ形式の1件
+    fn js_pen_stamp(item: u32);
+    fn js_play(sound: u32, target: u32, volume: f64, pitch: f64, pan: f64) -> f64;
+    fn js_sound(cmd: u32, target: u32, volume: f64, pitch: f64, pan: f64);
+    fn js_note(kind: u32, a: f64, b: f64, volume: f64, inst: f64);
+    fn js_bubble(target: u32, think: u32, ptr: u32, len: u32, right: u32, size: u32);
+    fn js_ask(ptr: u32, len: u32, show: u32);
+    fn js_date(kind: u32) -> f64;
+    fn js_loudness() -> f64;
+    fn js_cloud(var: u32);
+}
+
+pub struct Costume { pub name: String, pub skin: u32 }
+pub struct Sound { pub name: String, pub id: u32 }
+pub struct Script { pub func: u32, pub kind: HatKind, pub msg: u32, pub pred: u32, pub edge: u32 }
+pub struct Sprite {
+    pub name: String, pub costumes: Vec<Costume>, pub sounds: Vec<Sound>, pub scripts: Vec<Script>,
+    pub by_msg: Vec<Vec<u32>>, pub clones: Vec<*mut Target>,
+    /// (offset, 要素数) 変数とリストの配置
+    pub vars: Vec<(u32, bool, u32)>, pub bytes: u32, pub nedge: u32,
+}
+#[derive(Clone)]
+pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, pub rgba: [f32; 4], pub size: f64, pub c4: [f64; 4] }
+pub struct Bubble { pub text: V, pub think: bool, pub right: bool, pub w: f64, pub h: f64, pub x: f64, pub y: f64, pub shown: bool, pub usage: u32 }
+
+#[repr(C)]
+pub struct Target {
+    pub x: f64, pub y: f64, pub dir: f64, pub size: f64, pub volume: f64,
+    pub costume: i32, pub visible: u32,
+    pub sprite: u32, pub style: u8, pub stage: bool, pub original: bool, pub draggable: bool, pub dragging: bool,
+    pub effects: [f64; 7], pub pen: Pen, pub draw: Draw, pub bubble: Bubble,
+    pub edge: Vec<u8>, pub threads: Vec<(u32, Th)>, pub pitch: f64, pub pan: f64, pub inst: f64, pub id: u32,
+}
+pub const VARS: u32 = (std::mem::size_of::<Target>() as u32 + 15) & !15;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum St { Run, Promise, Yield, YieldTick, Done }
+pub enum Wait { None, Threads(Vec<Th>), Glide { start: f64, dur: f64, from: (f64, f64), to: (f64, f64), rand: bool }, Timer(f64) }
+pub struct Thread {
+    pub target: *mut Target, pub func: u32, pub st: St, pub killed: bool, pub listed: bool,
+    pub stack: Vec<u64>, pub fp: usize, pub wait: Wait, pub deadline: f64, pub kind: u8, pub usage: u32,
+}
+pub type Th = Rc<UnsafeCell<Thread>>;
+#[inline(always)]
+fn th(t: &Th) -> &mut Thread { unsafe { &mut *t.get() } }
+
+pub struct Rt {
+    pub targets: Vec<*mut Target>, pub exec: Vec<*mut Target>, pub stage: *mut Target,
+    pub sprites: Vec<Sprite>, pub skins: Vec<Skin>,
+    /// スプライト層の描画順。最下位ビット1は吹き出し
+    pub draw_order: Vec<usize>,
+    threads: Rc<RefCell<Vec<Th>>>, active: Option<Th>, dead: Vec<*mut Target>,
+    pub slots: Vec<u32>, pub table: u32, pub msgs: Vec<String>, pub vars: Vec<VarInfo>,
+    redraw: bool, turbo: bool, msecs: f64, timer: f64, clones: u32, counter: f64, stuck: u32, next_id: u32,
+    answer: V, username: V, last_key: V, keys: Vec<V>, pub mouse: (f64, f64, bool), tempo: f64, usage: u32,
+    ask: Vec<(V, Th, *mut Target, bool)>,
+    pub pen_used: bool, pub pen_dirty: bool, pub pen_skin: Skin, pub pen_draw: Draw, lines: Vec<f32>,
+    pub hash: u64, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4],
+}
+pub struct VarInfo { pub name: String, pub target: u32, pub off: u32, pub list: bool, pub shown: Option<bool>, pub id: String }
+
+static mut R: Option<Rt> = None;
+#[inline(always)]
+pub fn rt() -> &'static mut Rt { unsafe { (*(&raw mut R)).as_mut().unwrap_unchecked() } }
+pub static mut SHADOW: [u64; 1 << 17] = [0; 1 << 17];
+pub static mut SHADOW_PTR: u32 = 0;
+pub static mut RET: u64 = 0;
+
+#[no_mangle]
+pub extern "C" fn alloc(n: u32) -> u32 { unsafe { std::alloc::alloc(Layout::from_size_align_unchecked(n.max(1) as usize, 16)) as u32 } }
+#[no_mangle]
+pub extern "C" fn free(p: u32, n: u32) { unsafe { std::alloc::dealloc(p as *mut u8, Layout::from_size_align_unchecked(n.max(1) as usize, 16)) } }
+
+/// sfc32。検証時はJS側も同じ列を使う
+#[inline]
+fn rand32() -> u32 {
+    let s = &mut rt().rng;
+    let t = s[0].wrapping_add(s[1]).wrapping_add(s[3]);
+    s[3] = s[3].wrapping_add(1);
+    s[0] = s[1] ^ (s[1] >> 9);
+    s[1] = s[2].wrapping_add(s[2] << 3);
+    s[2] = s[2].rotate_left(21).wrapping_add(t);
+    t
+}
+pub fn random() -> f64 { let a = rand32() >> 5; let b = rand32() >> 6; (a as f64 * 67108864.0 + b as f64) / 9007199254740992.0 }
+
+fn hash_f(n: f64) { let r = rt(); r.hash = (r.hash ^ (n + 0.0).to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23) }
+
+// ---- 読み込み ----
+
+pub fn new_target(sprite: u32) -> *mut Target {
+    let r = rt();
+    let s = &r.sprites[sprite as usize];
+    unsafe {
+        let p = std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(s.bytes as usize, 16)) as *mut Target;
+        std::ptr::write(p, Target {
+            x: 0.0, y: 0.0, dir: 90.0, size: 100.0, volume: 100.0, costume: 0, visible: 1, sprite, style: 0, stage: sprite == 0, original: true, draggable: false, dragging: false,
+            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, rgba: [0.0, 0.0, 1.0, 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0] },
+            draw: Draw::new(), bubble: Bubble { text: EMPTY, think: false, right: true, w: 0.0, h: 0.0, x: 0.0, y: 0.0, shown: false, usage: 0 },
+            edge: vec![0; s.nedge as usize], threads: Vec::new(), pitch: 0.0, pan: 0.0, inst: 0.0, id: r.next_id,
+        });
+        r.next_id += 1;
+        for &(off, list, _) in &s.vars { if list { *((p as u32 + off) as *mut List) = List::EMPTY } }
+        p
+    }
+}
+unsafe fn drop_target(p: *mut Target) {
+    let s = &rt().sprites[(*p).sprite as usize];
+    for &(off, list, _) in &s.vars { if list { (*((p as u32 + off) as *mut List)).free() } }
+    std::ptr::drop_in_place(p);
+    std::alloc::dealloc(p as *mut u8, Layout::from_size_align_unchecked(s.bytes as usize, 16));
+}
+
+pub fn init() {
+    crate::math::init();
+    unsafe {
+        SHADOW_PTR = &raw const SHADOW as u32;
+        let mut pen_skin = Skin::empty();
+        pen_skin.w = 480.0; pen_skin.h = 360.0; pen_skin.cx = 240.0; pen_skin.cy = 180.0; pen_skin.iw = 480; pen_skin.ih = 360; pen_skin.cur_scale = 1.0;
+        R = Some(Rt {
+            targets: Vec::new(), exec: Vec::new(), stage: std::ptr::null_mut(), sprites: Vec::new(), skins: Vec::new(), draw_order: Vec::new(),
+            threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
+            redraw: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
+            answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), tempo: 60.0, usage: 0, ask: Vec::new(),
+            pen_used: false, pen_dirty: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
+        });
+    }
+}
+pub fn set_tempo_raw(t: f64) { rt().tempo = t }
+
+// ---- スレッド ----
+
+fn push_thread(t: *mut Target, func: u32) -> Th {
+    let r = rt();
+    let n = r.slots[func as usize] as usize;
+    let mut stack = vec![0u64; n.max(8)];
+    stack[0] = func as u64;
+    let h: Th = Rc::new(UnsafeCell::new(Thread { target: t, func, st: St::Run, killed: false, listed: true, stack, fp: 0, wait: Wait::None, deadline: 0.0, kind: 0, usage: 0 }));
+    h
+}
+fn map_set(t: *mut Target, func: u32, h: &Th) {
+    let m = unsafe { &mut (*t).threads };
+    match m.iter_mut().find(|x| x.0 == func) { Some(x) => x.1 = h.clone(), None => m.push((func, h.clone())) }
+}
+fn map_get(t: *mut Target, func: u32) -> Option<Th> { unsafe { (*t).threads.iter().find(|x| x.0 == func).map(|x| x.1.clone()) } }
+
+fn start(t: *mut Target, func: u32, restart: bool, out: &mut Vec<Th>) {
+    let r = rt();
+    if let Some(old) = map_get(t, func) {
+        if restart {
+            let h = push_thread(t, func);
+            map_set(t, func, &h);
+            let mut l = r.threads.borrow_mut();
+            match l.iter().position(|x| Rc::ptr_eq(x, &old)) {
+                Some(i) => { th(&old).listed = false; l[i] = h.clone(); out.push(h) }
+                None => { l.push(old.clone()); out.push(old) }
+            }
+            return;
+        }
+        if th(&old).st != St::Done { return }
+    }
+    let h = push_thread(t, func);
+    map_set(t, func, &h);
+    r.threads.borrow_mut().push(h.clone());
+    out.push(h);
+}
+fn start_hats(restart: bool, only: Option<*mut Target>, m: impl Fn(&Script) -> bool) -> Vec<Th> {
+    let r = rt();
+    let mut out = Vec::new();
+    let one;
+    let list = match only { Some(t) => { one = vec![t]; &one } None => { one = r.exec.clone(); &one } };
+    for &t in list.iter().rev() {
+        let sp = &r.sprites[unsafe { (*t).sprite } as usize];
+        for s in &sp.scripts { if m(s) { start(t, s.func, restart, &mut out) } }
+    }
+    out
+}
+fn start_msg(id: u32) -> Vec<Th> {
+    let r = rt();
+    let mut out = Vec::new();
+    for i in (0..r.exec.len()).rev() {
+        let t = r.exec[i];
+        let sp = &r.sprites[unsafe { (*t).sprite } as usize];
+        if let Some(l) = sp.by_msg.get(id as usize) { for &s in l { start(t, sp.scripts[s as usize].func, true, &mut out) } }
+    }
+    out
+}
+fn edge_hats(touch: bool) {
+    let r = rt();
+    let list = r.exec.clone();
+    // TurboWarp と同じく、まず対象を集めてから順に条件を評価する
+    let mut q: Vec<(*mut Target, &Script)> = Vec::new();
+    for &t in list.iter().rev() {
+        for s in &r.sprites[unsafe { (*t).sprite } as usize].scripts {
+            if s.pred == 0 || matches!(s.kind, HatKind::EdgeTouch) != touch { continue }
+            if let Some(o) = map_get(t, s.func) { if th(&o).st != St::Done { continue } }
+            q.push((t, s));
+        }
+    }
+    let mut out = Vec::new();
+    for (t, s) in q {
+        let f: extern "C" fn(u32) -> i32 = unsafe { std::mem::transmute(s.pred as usize) };
+        let v = f(t as u32) != 0;
+        let e = unsafe { &mut (&mut (*t).edge)[s.edge as usize] };
+        let old = *e;
+        *e = 1 + v as u8;
+        if v && old != 2 { start(t, s.func, false, &mut out) }
+    }
+}
+fn retire(t: &Th) { let t = th(t); t.st = St::Done; }
+fn stop_for(t: *mut Target, except: Option<&Th>) {
+    let l = rt().threads.clone();
+    for h in l.borrow().iter() {
+        if except.map_or(false, |e| Rc::ptr_eq(e, h)) { continue }
+        if th(h).target == t { th(h).killed = true; retire(h) }
+    }
+    let r = rt();
+    if r.ask.iter().any(|a| a.2 == t) {
+        let first = r.ask[0].2 == t;
+        r.ask.retain(|a| a.2 != t);
+        if first { say_raw(t, EMPTY, false); next_question() }
+    }
+}
+
+fn run_thread(h: &Th) {
+    let r = rt();
+    r.active = Some(h.clone());
+    let t = th(h);
+    loop {
+        let fp = unsafe { t.stack.as_mut_ptr().add(t.fp) };
+        let func = unsafe { *fp } as u32;
+        let f: extern "C" fn(u32, u32) -> i32 = unsafe { std::mem::transmute((r.table + func) as usize) };
+        match f(fp as u32, t.target as u32) {
+            0 => {
+                if t.fp == 0 { t.st = St::Done; break }
+                t.fp = unsafe { *t.stack.as_ptr().add(t.fp + 1) } as usize;
+            }
+            1 => break,
+            2 => {}
+            _ => { t.st = St::Done; break }
+        }
+        if t.st == St::Done { break }
+    }
+    r.active = None;
+}
+#[no_mangle]
+pub extern "C" fn push(_table: u32, func: u32) -> u32 {
+    let r = rt();
+    let t = th(r.active.as_ref().unwrap());
+    let cur = unsafe { *t.stack.as_ptr().add(t.fp) } as u32;
+    let at = t.fp + r.slots[cur as usize] as usize;
+    let n = r.slots[func as usize] as usize;
+    if t.stack.len() < at + n { t.stack.resize((at + n) * 2, 0) }
+    t.stack[at..at + n].fill(0);
+    t.stack[at] = func as u64;
+    t.stack[at + 1] = t.fp as u64;
+    t.fp = at;
+    unsafe { t.stack.as_mut_ptr().add(at) as u32 }
+}
+
+#[no_mangle]
+pub extern "C" fn step() {
+    let r = rt();
+    unsafe { SHADOW_PTR = &raw const SHADOW as u32 }
+    let now = unsafe { js_now() };
+    let all = r.threads.clone();
+    for h in all.borrow().iter() {
+        let t = th(h);
+        if t.st == St::Promise && t.deadline <= now {
+            t.st = St::Run;
+            if t.kind == 1 && unsafe { (*t.target).bubble.usage } == t.usage && !t.killed { let k = unsafe { (*t.target).bubble.think }; say_raw(t.target, EMPTY, k) }
+            t.kind = 0;
+        }
+    }
+    all.borrow_mut().retain(|h| { if th(h).killed { th(h).listed = false } !th(h).killed });
+    for t in std::mem::take(&mut r.dead) { unsafe { drop_target(t) } }
+    for &t in &r.targets { unsafe { (*t).threads.clear() } }
+    for h in all.borrow().iter() { map_set(th(h).target, th(h).func, h) }
+    edge_hats(true);
+    edge_hats(false);
+    r.redraw = false;
+    step_threads();
+    flush_pen();
+    if unsafe { GC_FLAG } != 0 { gc() }
+}
+fn step_threads() {
+    let r = rt();
+    r.msecs = unsafe { js_now() };
+    unsafe { js_elapsed(1) };
+    let mut active = usize::MAX;
+    let mut first = true;
+    while !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 25.0 && (r.turbo || !r.redraw) {
+        active = 0;
+        let mut stopped = false;
+        let list = r.threads.clone();
+        let mut i = 0;
+        loop {
+            let Some(h) = list.borrow().get(i).cloned() else { break };
+            i += 1;
+            let t = th(&h);
+            if t.st == St::Done { stopped = true; continue }
+            if t.st == St::YieldTick && first { t.st = St::Run }
+            if t.st == St::Run || t.st == St::Yield {
+                t.st = St::Run;
+                run_thread(&h);
+                if unsafe { GC_FLAG } != 0 { gc() }
+            }
+            if t.st == St::Run { active += 1 }
+            if t.st == St::Done { stopped = true }
+        }
+        first = false;
+        if stopped {
+            r.threads.borrow_mut().retain(|h| {
+                let t = th(h);
+                if t.st != St::Done { return true }
+                t.listed = false;
+                unsafe { (*t.target).threads.retain(|x| x.0 != t.func) }
+                false
+            });
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn green_flag() {
+    stop_all();
+    let r = rt();
+    r.msecs = unsafe { js_now() };
+    r.timer = r.msecs;
+    for i in 0..r.targets.len() { let t = unsafe { &mut *r.targets[i] }; t.edge.fill(0); clear_effects(t as *mut Target as u32) }
+    start_hats(true, None, |s| matches!(s.kind, HatKind::Flag));
+}
+#[no_mangle]
+pub extern "C" fn stop_all() {
+    let r = rt();
+    for i in 0..r.targets.len() { hide_bubble(r.targets[i]); unsafe { (*r.targets[i]).bubble.text = EMPTY } }
+    r.ask.clear();
+    unsafe { js_ask(0, 0, 0); js_sound(0, 0, 0.0, 0.0, 0.0) }
+    let ts = r.targets.clone();
+    let mut keep = Vec::new();
+    for t in ts {
+        let tg = unsafe { &mut *t };
+        clear_effects(t as u32);
+        tg.pitch = 0.0; tg.pan = 0.0;
+        if tg.original { keep.push(t) } else { dispose(t) }
+    }
+    r.targets = keep;
+    if let Some(a) = &r.active { th(a).killed = true; retire(a) }
+    for h in r.threads.borrow().iter() { th(h).listed = false }
+    r.threads = Rc::new(RefCell::new(Vec::new()));
+    for &t in &r.targets { unsafe { (*t).threads.clear() } }
+}
+fn dispose(t: *mut Target) {
+    let r = rt();
+    hide_bubble(t);
+    if unsafe { !(*t).original } { r.clones -= 1 }
+    stop_for(t, None);
+    r.exec.retain(|&x| x != t);
+    r.draw_order.retain(|&x| x != t as usize);
+    if unsafe { (*t).visible != 0 } { r.redraw = true }
+    r.sprites[unsafe { (*t).sprite } as usize].clones.retain(|&x| x != t);
+    r.dead.push(t);
+}
+#[no_mangle]
+pub extern "C" fn delete_clone(t: u32) -> i32 {
+    let t = t as *mut Target;
+    if unsafe { (*t).original } { return 0 }
+    let r = rt();
+    r.targets.retain(|&x| x != t);
+    dispose(t);
+    stop_for(t, None);
+    1
+}
+#[no_mangle]
+extern "C" fn stop_others(t: u32) { let a = rt().active.clone(); stop_for(t as *mut Target, a.as_ref()) }
+
+#[no_mangle]
+extern "C" fn clone(t: u32, v: V) {
+    let r = rt();
+    let n = to_string(v);
+    let src = if n == "_myself_" { t as *mut Target } else { match by_name(&n) { Some(t) => t, None => return } };
+    let s = unsafe { &mut *src };
+    if r.clones >= 300 || s.stage { return }
+    r.clones += 1;
+    let p = new_target(s.sprite);
+    let c = unsafe { &mut *p };
+    c.original = false;
+    let sp = &mut r.sprites[s.sprite as usize];
+    c.pen = unsafe { (*sp.clones[0]).pen.clone() };
+    sp.clones.push(p);
+    c.x = s.x; c.y = s.y; c.dir = s.dir; c.draggable = s.draggable; c.visible = s.visible; c.size = s.size; c.costume = s.costume; c.style = s.style;
+    c.effects = s.effects; c.edge = s.edge.clone(); c.volume = s.volume_for_clone(); c.pitch = 0.0;
+    for &(off, list, _) in &sp.vars {
+        unsafe {
+            if list {
+                let a = &*((src as u32 + off) as *const List);
+                let b = &mut *((p as u32 + off) as *mut List);
+                b.reserve(a.len as usize);
+                b.len = a.len;
+                b.items_mut().copy_from_slice(a.items());
+            } else { *((p as u32 + off) as *mut V) = *((src as u32 + off) as *const V) }
+        }
+    }
+    start_hats(false, Some(p), |s| matches!(s.kind, HatKind::Clone));
+    update_all(c);
+    r.targets.push(p);
+    r.exec.push(p);
+    r.draw_order.push(p as usize);
+    // コピー元のすぐ後ろへ
+    if let Some(i) = r.draw_order.iter().position(|&x| x == src as usize) { r.draw_order.pop(); r.draw_order.insert(i, p as usize) }
+    let pos = r.exec.iter().position(|&x| x == src).map_or(-1, |i| i as i64);
+    let old = r.exec.len() as i64 - 1;
+    move_exec(p, (pos - old) as f64);
+}
+impl Target { fn volume_for_clone(&self) -> f64 { 100.0 } }
+
+fn move_exec(t: *mut Target, d: f64) {
+    let r = rt();
+    let Some(i) = r.exec.iter().position(|&x| x == t) else { return };
+    r.exec.remove(i);
+    let n = (i as f64 + d).min(r.exec.len() as f64);
+    let n = if !(n > 0.0) { 1.min(r.exec.len()) } else { n as usize };
+    r.exec.insert(n, t);
+}
+fn move_draw(t: *mut Target, d: f64, rel: bool) {
+    let r = rt();
+    if rel && d == 0.0 { return }
+    let Some(i) = r.draw_order.iter().position(|&x| x == t as usize) else { return };
+    r.draw_order.remove(i);
+    let n = (if rel { i as f64 + d } else { d }).max(0.0).min(r.draw_order.len() as f64);
+    r.draw_order.insert(n as usize, t as usize);
+}
+
+fn by_name(n: &str) -> Option<*mut Target> {
+    let r = rt();
+    let i = r.sprites.iter().skip(1).position(|s| s.name == n)? + 1;
+    r.sprites[i].clones.first().copied()
+}
+
+// ---- GC ----
+
+#[no_mangle]
+pub extern "C" fn gc() {
+    let r = rt();
+    unsafe {
+        for &t in r.targets.iter().chain(&r.dead) {
+            for &(off, list, ty) in &r.sprites[(*t).sprite as usize].vars {
+                if ty & ir::STR as u32 == 0 { continue }
+                let p = t as u32 + off;
+                if list { for &v in (*(p as *const List)).items() { mark(v) } } else { mark(*(p as *const V)) }
+            }
+            mark((*t).bubble.text);
+        }
+        for h in r.threads.borrow().iter().chain(r.active.iter()) { for &v in &th(h).stack { mark(v) } }
+        let mut p = &raw const SHADOW as u32;
+        while p < SHADOW_PTR { mark(*(p as *const V)); p += 8 }
+        for v in [r.answer, r.username, r.last_key, RET] { mark(v) }
+        for &k in &r.keys { mark(k) }
+        for a in &r.ask { mark(a.0) }
+    }
+    sweep();
+}
+
+// ---- 値の演算 ----
+macro_rules! ex { ($($n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? $b:block)*) => { $(#[no_mangle] pub extern "C" fn $n($($a: $t),*) $(-> $r)? $b)* } }
+type T = u32;
+#[inline(always)]
+fn tg(t: T) -> &'static mut Target { unsafe { &mut *(t as *mut Target) } }
+#[inline(always)]
+fn ls(l: u32) -> &'static mut List { unsafe { &mut *(l as *mut List) } }
+
+mod math_x {
+    use crate::math;
+    use std::f64::consts::PI;
+    macro_rules! mx { ($($e:literal $n:ident($($a:ident),*) $b:expr;)*) => { $(#[export_name = $e] extern "C" fn $n($($a: f64),*) -> f64 { $b })* } }
+    mx! {
+        "fmod" xfmod(a, b) math::modulo(a, b);
+        "sin" xsin(a) math::sin(a);
+        "cos" xcos(a) math::cos(a);
+        "tan" xtan(a) math::tan(a);
+        "asin" xasin(a) libm::asin(a) * 180.0 / PI;
+        "acos" xacos(a) libm::acos(a) * 180.0 / PI;
+        "atan" xatan(a) libm::atan(a) * 180.0 / PI;
+        "ln" xln(a) libm::log(a);
+        "log" xlog(a) libm::log(a) / std::f64::consts::LN_10;
+        "exp" xexp(a) libm::exp(a);
+        "pow10" xpow10(a) libm::pow(10.0, a);
+    }
+    #[export_name = "random"]
+    extern "C" fn xrandom(a: u64, b: u64) -> f64 { super::random_block(a, b) }
+}
+fn is_int(v: V) -> bool {
+    if is_str(v) { let mut t = Tmp::new(); let c = view(v, &mut t); return !(0..c.len()).any(|i| c.at(i) == b'.' as u16) }
+    if tag(v) == T_BOOL { return true }
+    f(v) != f(v) || f(v) == f(v).floor()
+}
+fn random_block(a: V, b: V) -> f64 {
+    let (x, y) = (to_num(a), to_num(b));
+    let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+    if lo == hi { return lo }
+    if is_int(a) && is_int(b) { lo + (random() * (hi + 1.0 - lo)).floor() } else { random() * (hi - lo) + lo }
+}
+fn date(k: u32) -> f64 { unsafe { js_date(k) } }
+
+ex! {
+    tonum(v: V) -> f64 { to_num(v) }
+    tobool(v: V) -> i32 { to_bool(v) as i32 }
+    list_get(l: u32, i: V) -> V { let l = ls(l); match l.index(i, l.len) { Some(i) => l.items()[i], None => EMPTY } }
+    list_get_num(l: u32, i: V) -> f64 { to_num(list_get(l, i)) }
+    list_set(l: u32, i: V, v: V) { let l = ls(l); if let Some(i) = l.index(i, l.len) { l.items_mut()[i] = v } }
+    list_add(l: u32, v: V) { ls(l).push(v) }
+    list_ins(l: u32, i: V, v: V) { let l = ls(l); if let Some(i) = l.index(i, l.len + 1) { l.insert(i, v) } }
+    list_del(l: u32, i: V) {
+        let l = ls(l);
+        if is_str(i) && str_eq(view(i, &mut Tmp::new()), Chars::L(b"all")) { l.len = 0; return }
+        if let Some(i) = l.index(i, l.len) { l.remove(i) }
+    }
+    list_clear(l: u32) { let l = ls(l); if l.cap > 1 << 16 { l.free() } else { l.len = 0 } }
+    list_has(l: u32, v: V) -> i32 { (ls(l).find(v) >= 0) as i32 }
+    list_find(l: u32, v: V) -> i32 { ls(l).find(v) + 1 }
+    list_text(l: u32) -> V { ls(l).contents() }
+    now() -> f64 { rt().msecs }
+    wait_begin() -> f64 { rt().redraw = true; rt().msecs }
+    is_stuck() -> i32 {
+        let r = rt();
+        r.stuck += 1;
+        if r.stuck == 100 { r.stuck = 0; return unsafe { js_elapsed(0) > 500.0 } as i32 }
+        0
+    }
+    cloud(v: u32) { unsafe { js_cloud(v) } }
+    last_key() -> V { rt().last_key }
+    backdrop_name() -> V { let s = tg(rt().stage as u32); string(&rt().sprites[0].costumes[s.costume as usize].name) }
+    costume_name(t: T) -> V { let s = tg(t); string(&rt().sprites[s.sprite as usize].costumes[s.costume as usize].name) }
+    answer() -> V { rt().answer }
+    username() -> V { rt().username }
+    timer() -> f64 { (rt().msecs - rt().timer) / 1000.0 }
+    reset_timer() { rt().timer = rt().msecs }
+    mouse_x() -> f64 { crate::math::round(rt().mouse.0) }
+    mouse_y() -> f64 { crate::math::round(rt().mouse.1) }
+    mouse_down() -> i32 { rt().mouse.2 as i32 }
+    days2000() -> f64 { (unsafe { js_now() } - 946684800000.0) / 86400000.0 }
+    loudness() -> f64 { unsafe { js_loudness() } }
+    counter() -> f64 { rt().counter }
+    clear_counter() { rt().counter = 0.0 }
+    incr_counter() { rt().counter += 1.0 }
+    current(k: f64) -> f64 { date(k as u32) }
+    tempo() -> f64 { rt().tempo }
+    distance(t: T, v: V) -> f64 {
+        let s = tg(t);
+        if s.stage { return 10000.0 }
+        let n = to_string(v);
+        let (x, y) = if n == "_mouse_" { (mouse_x(), mouse_y()) } else { match by_name(&n) { Some(o) => (tg(o as u32).x, tg(o as u32).y), None => return 10000.0 } };
+        let (dx, dy) = (s.x - x, s.y - y);
+        (dx * dx + dy * dy).sqrt()
+    }
+    key_down(v: V) -> i32 {
+        let r = rt();
+        if is_str(v) && to_string(v) == "any" { return !r.keys.is_empty() as i32 }
+        let k = key_arg(v);
+        r.keys.iter().any(|&x| same(x, k)) as i32
+    }
+    touching(t: T, v: V) -> i32 {
+        let s = tg(t);
+        let r = rt();
+        let n = to_string(v);
+        (match &*n {
+            "_mouse_" => touching_point(s, r.mouse.0.floor(), r.mouse.1.ceil()),
+            "_edge_" => { let b = exact_bounds(s, false); b.l < -240.0 || b.r > 240.0 || b.t > 180.0 || b.b < -180.0 }
+            _ => match r.sprites.iter().skip(1).find(|s| s.name == n) {
+                Some(o) => { let l: Vec<_> = o.clones.iter().copied().filter(|&c| !tg(c as u32).dragging).collect(); touching_sprites(s, &l) }
+                None => false,
+            },
+        }) as i32
+    }
+    color_touching(t: T, a: V, b: V) -> i32 { touching_color(tg(t), rgb(a), Some(rgb(b))) as i32 }
+    sensing_of(p: V, o: V) -> V {
+        let r = rt();
+        let n = to_string(o);
+        let t = if n == "_stage_" { r.stage } else { match by_name(&n) { Some(t) => t, None => return num(0.0) } };
+        let s = tg(t as u32);
+        let p = to_string(p);
+        let cn = || string(&r.sprites[s.sprite as usize].costumes[s.costume as usize].name);
+        match (&*p, s.stage) {
+            ("background #" | "backdrop #", true) | ("costume #", false) => return num(s.costume as f64 + 1.0),
+            ("backdrop name", true) | ("costume name", false) => return cn(),
+            ("volume", _) => return num(s.volume),
+            ("x position", false) => return num(s.x), ("y position", false) => return num(s.y),
+            ("direction", false) => return num(s.dir), ("size", false) => return num(s.size),
+            _ => {}
+        }
+        for v in &r.vars { if v.target == s.sprite && !v.list && v.name == p { return unsafe { *((t as u32 + v.off) as *const V) } } }
+        num(0.0)
+    }
+    show_var(v: f64, on: i32) { rt().vars[v as usize].shown = Some(on != 0) }
+}
+#[export_name = "eq"]
+extern "C" fn xeq(a: V, b: V) -> i32 { eq(a, b) as i32 }
+#[export_name = "lt"]
+extern "C" fn xlt(a: V, b: V) -> i32 { lt(a, b) as i32 }
+#[export_name = "join"]
+extern "C" fn xjoin(a: V, b: V) -> V { join(a, b) }
+#[export_name = "letter"]
+extern "C" fn xletter(i: f64, s: V) -> V { letter(crate::math::to_i32(i), s) }
+#[export_name = "length"]
+extern "C" fn xlength(s: V) -> f64 { length(s) as f64 }
+#[export_name = "contains"]
+extern "C" fn xcontains(a: V, b: V) -> i32 { contains(a, b) as i32 }
+#[export_name = "touching_color"]
+extern "C" fn xtouching_color(t: T, a: V) -> i32 { touching_color(tg(t), rgb(a), None) as i32 }
+
+fn key_arg(v: V) -> V {
+    if is_num(v) {
+        let n = f(v);
+        if (48.0..=90.0).contains(&n) && n.fract() == 0.0 { return latin(&[n as u8]) }
+        match n as i32 { 32 => return string("space"), 37 => return string("left arrow"), 38 => return string("up arrow"), 39 => return string("right arrow"), 40 => return string("down arrow"), _ => {} }
+    }
+    let s = to_string(v);
+    const NAMES: [&str; 18] = ["space", "left arrow", "up arrow", "right arrow", "down arrow", "enter", "backspace", "delete", "shift", "caps lock", "scroll lock", "control", "escape", "insert", "home", "end", "page up", "page down"];
+    if NAMES.contains(&&*s) { return string(&s) }
+    match s.chars().next() {
+        Some(' ') => string("space"), Some('\r') => string("enter"), Some('\u{1b}') => string("escape"),
+        Some(c) => string(&c.to_uppercase().collect::<String>()), None => EMPTY,
+    }
+}
+fn hex(s: &str) -> Option<[u8; 3]> {
+    let h = &s[1..];
+    // parseInt は先頭から読める所まで
+    let good: String = h.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if good.is_empty() { return None }
+    let n = u32::from_str_radix(&good[..good.len().min(8)], 16).unwrap_or(0);
+    match h.encode_utf16().count() {
+        6 => Some([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
+        3 => Some([(n >> 8 & 15) as u8 * 17, (n >> 4 & 15) as u8 * 17, (n & 15) as u8 * 17]),
+        _ => None,
+    }
+}
+fn rgb(v: V) -> [u8; 3] {
+    if is_str(v) { let s = to_string(v); if s.starts_with('#') { return hex(&s).unwrap_or([0; 3]) } }
+    let n = crate::math::to_i32(to_num(v));
+    [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
+// ---- 待ち ----
+
+fn cur() -> &'static mut Thread { let t = rt().active.as_ref().unwrap(); unsafe { &mut *t.get() } }
+fn wait_threads(l: &[Th]) -> i32 {
+    if !l.iter().any(|t| th(t).listed) { return 0 }
+    let waiting = |t: &Th| { let t = th(t); !t.listed || t.st == St::Promise || t.st == St::YieldTick || t.st == St::Done };
+    if l.iter().all(waiting) { cur().st = St::YieldTick }
+    1
+}
+fn msg_id(v: V) -> Option<u32> { let s = to_string(v).to_uppercase(); rt().msgs.iter().position(|m| *m == s).map(|i| i as u32) }
+fn poll_with(w: Wait) -> i32 { cur().wait = w; 1 }
+fn promise(deadline: f64, kind: u8) -> i32 { let c = cur(); c.st = St::Promise; c.deadline = deadline; c.kind = kind; 1 }
+ex! {
+    poll(t: T) -> i32 {
+        let c = cur();
+        let r = match &c.wait {
+            Wait::None => 0,
+            Wait::Threads(l) => wait_threads(l),
+            Wait::Timer(e) => (unsafe { js_now() } < *e) as i32,
+            &Wait::Glide { start, dur, from, to, rand } => {
+                if rand { random(); random(); }
+                let e = unsafe { js_now() } - start;
+                if e < dur * 1000.0 {
+                    let k = e / (dur * 1000.0);
+                    set_xy(tg(t), from.0 + k * (to.0 - from.0), from.1 + k * (to.1 - from.1));
+                    1
+                } else { set_xy(tg(t), to.0, to.1); 0 }
+            }
+        };
+        if r == 0 { c.wait = Wait::None }
+        r
+    }
+    broadcast(v: V) { if let Some(m) = msg_id(v) { start_msg(m); } }
+    broadcast_wait(v: V) -> i32 {
+        let Some(m) = msg_id(v) else { return 0 };
+        let l = start_msg(m);
+        let w = wait_threads(&l);
+        if w == 1 { cur().wait = Wait::Threads(l) }
+        w
+    }
+    backdrop_wait(v: V) -> i32 {
+        let l = backdrop(v);
+        let w = wait_threads(&l);
+        if w == 1 { cur().wait = Wait::Threads(l) }
+        w
+    }
+    glide(t: T, s: f64, x: f64, y: f64) -> i32 { glide_start(t, s, (x, y), false) }
+    glide_to(t: T, s: f64, v: V) -> i32 {
+        let Some(p) = target_xy(v) else { return 0 };
+        glide_start(t, s, p, to_string(v) == "_random_")
+    }
+    say_secs(t: T, v: V, s: f64) -> i32 { bubble_for(t, v, s, false) }
+    think_secs(t: T, v: V, s: f64) -> i32 { bubble_for(t, v, s, true) }
+    ask(t: T, v: V) -> i32 {
+        let r = rt();
+        let s = tg(t);
+        r.ask.push((to_str(v), r.active.clone().unwrap(), s, s.visible != 0 && !s.stage));
+        promise(f64::INFINITY, 2);
+        if r.ask.len() == 1 { next_question() }
+        1
+    }
+    play(t: T, v: V) { play_sound(tg(t), v); }
+    play_wait(t: T, v: V) -> i32 {
+        let d = play_sound(tg(t), v);
+        if d <= 0.0 { return 0 }
+        promise(unsafe { js_now() } + d * 1000.0, 3)
+    }
+    set_volume(t: T, v: f64) -> i32 { let s = tg(t); s.volume = v.max(0.0).min(100.0); sync_sound(s); promise(0.0, 0) }
+    change_volume(t: T, v: f64) -> i32 { let n = tg(t).volume + v; set_volume(t, n) }
+    sound_effect(t: T, k: f64, v: f64, add: i32) -> i32 {
+        let s = tg(t);
+        let (p, lim) = if k == 0.0 { (&mut s.pitch, 360.0) } else { (&mut s.pan, 100.0) };
+        *p = (if add != 0 { *p + v } else { v }).max(-lim).min(lim);
+        sync_sound(s);
+        promise(0.0, 0)
+    }
+    clear_sound_effects(t: T) { let s = tg(t); s.pitch = 0.0; s.pan = 0.0; sync_sound(s) }
+    stop_sounds() {
+        unsafe { js_sound(0, 0, 0.0, 0.0, 0.0) }
+        for h in rt().threads.borrow().iter() { let t = th(h); if t.st == St::Promise && t.kind == 3 { t.deadline = 0.0 } }
+    }
+    play_drum(n: f64, b: f64) -> i32 { note(0, n, b) }
+    play_note(n: f64, b: f64) -> i32 { let b2 = b.max(0.0).min(100.0); if b2 == 0.0 { return 0 } note(1, n.max(0.0).min(130.0), b) }
+    rest(b: f64) -> i32 { note(2, 0.0, b) }
+    instrument(n: f64) { let t = cur().target; tg(t as u32).inst = n }
+    set_tempo(n: f64, add: i32) { let r = rt(); r.tempo = (if add != 0 { r.tempo + n } else { n }).max(20.0).min(500.0) }
+}
+fn note(k: u32, n: f64, b: f64) -> i32 {
+    let s = tg(cur().target as u32);
+    let secs = 60.0 / rt().tempo * b.max(0.0).min(100.0);
+    if k < 2 { unsafe { js_note(k, n, secs, s.volume, s.inst) } }
+    poll_with(Wait::Timer(unsafe { js_now() } + secs * 1000.0))
+}
+fn glide_start(t: T, s: f64, to: (f64, f64), rand: bool) -> i32 {
+    if s <= 0.0 { set_xy(tg(t), to.0, to.1); return 0 }
+    poll_with(Wait::Glide { start: unsafe { js_now() }, dur: s, from: (tg(t).x, tg(t).y), to, rand })
+}
+fn play_sound(s: &mut Target, v: V) -> f64 {
+    let l = &rt().sprites[s.sprite as usize].sounds;
+    if l.is_empty() { return 0.0 }
+    let n = to_string(v);
+    let i = match (if is_str(v) { l.iter().position(|x| x.name == n) } else { None }) {
+        Some(i) => i,
+        None => {
+            let d: String = n.trim_start().chars().enumerate().take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-')).map(|x| x.1).collect();
+            match d.parse::<f64>() { Ok(k) => (k - 1.0).rem_euclid(l.len() as f64) as usize, Err(_) => return 0.0 }
+        }
+    };
+    unsafe { js_play(l[i].id, s.id, s.volume, s.pitch, s.pan) }
+}
+fn sync_sound(s: &Target) { unsafe { js_sound(1, s.id, s.volume, s.pitch, s.pan) } }
+
+fn next_question() {
+    let r = rt();
+    match r.ask.first() {
+        Some(&(q, _, t, vis)) => {
+            if vis { say_raw(t, q, false) }
+            send_text(if vis { EMPTY } else { q }, |p, n| unsafe { js_ask(p, n, 1) });
+        }
+        None => unsafe { js_ask(0, 0, 0) },
+    }
+}
+fn send_text(v: V, f: impl FnOnce(u32, u32)) { let s = to_string(v); f(s.as_ptr() as u32, s.len() as u32) }
+fn text_in(p: u32, n: u32) -> V {
+    let s = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
+    let v = string(&String::from_utf8_lossy(s));
+    free(p, n);
+    v
+}
+#[no_mangle]
+extern "C" fn on_answer(p: u32, n: u32) {
+    let r = rt();
+    r.answer = text_in(p, n);
+    if r.ask.is_empty() { return }
+    let (_, h, t, vis) = r.ask.remove(0);
+    if vis { say_raw(t, EMPTY, false) }
+    th(&h).deadline = 0.0;
+    next_question();
+}
+#[no_mangle]
+extern "C" fn set_username(p: u32, n: u32) { rt().username = text_in(p, n) }
+/// key: スクラッチのキー名 (小文字のまま)
+#[no_mangle]
+extern "C" fn on_key(p: u32, n: u32, down: u32) {
+    let r = rt();
+    let raw = text_in(p, n);
+    let name = to_string(raw);
+    let k = if name.encode_utf16().count() == 1 { string(&name.to_uppercase()) } else { raw };
+    if down != 0 {
+        r.last_key = raw;
+        let up = to_string(k).to_uppercase();
+        start_hats(false, None, |s| matches!(&s.kind, HatKind::Key(x) if *x == up));
+        start_hats(false, None, |s| matches!(&s.kind, HatKind::Key(x) if x == "ANY"));
+        if !r.keys.iter().any(|&x| same(x, k)) { r.keys.push(k) }
+    } else { r.keys.retain(|&x| !same(x, k)) }
+}
+#[no_mangle]
+extern "C" fn on_mouse(x: f64, y: f64, down: u32, inside: u32) {
+    let r = rt();
+    let was = r.mouse.2;
+    r.mouse = (x, y, down != 0);
+    for i in 0..r.targets.len() {
+        let t = tg(r.targets[i] as u32);
+        if t.dragging { if down == 0 { t.dragging = false } else { drag(t, x, y) } }
+    }
+    if was == (down != 0) || inside == 0 { return }
+    let (px, py) = (x.floor(), y.ceil());
+    let mut hit = r.stage;
+    for &d in r.draw_order.iter().rev() {
+        if d & 1 == 1 { continue }
+        let t = tg(d as u32);
+        if t.visible != 0 && t.effects[6] < 100.0 && fast_bounds(t).hits(&Rect { l: px, r: px, b: py, t: py }) && prepare(t).touch(px, py) { hit = t; break }
+    }
+    let t = tg(hit as u32);
+    if t.draggable && down != 0 { t.dragging = true }
+    if t.draggable != (down != 0) {
+        start_hats(true, Some(hit), |s| matches!(s.kind, HatKind::Click));
+        start_hats(true, Some(hit), |s| matches!(s.kind, HatKind::StageClick));
+    }
+}
+fn drag(t: &mut Target, x: f64, y: f64) { t.dragging = false; let p = t.pen.down; t.pen.down = false; set_xy(t, x, y); t.pen.down = p; t.dragging = true }
+
+// ---- 動きと見た目 ----
+
+#[inline]
+fn set_xy(t: &mut Target, x: f64, y: f64) {
+    if t.stage || t.dragging { return }
+    let (ox, oy) = (t.x, t.y);
+    let (x, y) = fence(t, x, y);
+    t.x = x; t.y = y;
+    let r = rt();
+    let d = &mut t.draw;
+    if d.pos[0] as f64 != x || d.pos[1] as f64 != y { d.pos = [crate::math::round(x) as f32, crate::math::round(y) as f32]; d.changed() }
+    if t.visible != 0 { r.redraw = true; if t.bubble.shown { place_bubble(t) } }
+    if t.pen.down { pen_line(t, ox, oy, x, y) }
+}
+const LINE_CAP: usize = 65536 * 10;
+#[inline]
+fn pen_line(t: &Target, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let r = rt();
+    let o = if t.pen.size == 1.0 || t.pen.size == 3.0 { 0.5 } else { 0.0 };
+    if r.trace { for v in [x0, y0, x1, y1, t.pen.size, t.pen.c4[0], t.pen.c4[1], t.pen.c4[2], t.pen.c4[3]] { hash_f(v) } }
+    let (x0, y0, x1, y1) = (x0 + o, y0 + o, x1 + o, y1 + o);
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let c = &t.pen.rgba;
+    let l = [c[0], c[1], c[2], c[3], t.pen.size as f32, (dx * dx + dy * dy).sqrt() as f32, x0 as f32, -y0 as f32, dx as f32, -dy as f32];
+    unsafe {
+        let n = r.lines.len();
+        std::ptr::copy_nonoverlapping(l.as_ptr(), r.lines.as_mut_ptr().add(n), 10);
+        r.lines.set_len(n + 10);
+        if n + 10 == LINE_CAP { flush_pen() }
+    }
+    r.pen_used = true; r.pen_dirty = true; r.redraw = true;
+}
+pub fn flush_pen() {
+    let r = rt();
+    if r.lines.is_empty() { return }
+    unsafe { js_pen_lines(r.lines.as_ptr() as u32, r.lines.len() as u32 / 10) }
+    r.lines.clear();
+}
+fn update_scale(t: &mut Target) {
+    let (d, sx) = match t.style { 0 => (t.dir, t.size), 1 => (90.0, if t.dir < 0.0 { -t.size } else { t.size }), _ => (90.0, t.size) };
+    let s = [sx as f32, t.size as f32];
+    if t.draw.dir != d || t.draw.scale != s { t.draw.dir = d; t.draw.scale = s; t.draw.reshaped() }
+}
+fn visual(t: &mut Target) { if t.visible != 0 { rt().redraw = true; if t.bubble.shown { place_bubble(t) } } }
+pub fn update_all(t: &mut Target) {
+    t.draw.pos = [crate::math::round(t.x) as f32, crate::math::round(t.y) as f32];
+    t.draw.hull_dirty = true;
+    update_scale(t);
+    t.draw.reshaped();
+    visual(t);
+}
+fn wrap(n: f64, min: f64, max: f64) -> f64 { let r = max - min + 1.0; n - ((n - min) / r).floor() * r }
+fn costume(t: &mut Target, i: f64) {
+    let mut i = crate::math::round(i);
+    if !i.is_finite() { i = 0.0 }
+    let n = rt().sprites[t.sprite as usize].costumes.len();
+    let c = wrap(i, 0.0, n as f64 - 1.0) as i32;
+    if c != t.costume { t.costume = c; t.draw.hull_dirty = true; t.draw.reshaped() }
+    visual(t);
+}
+fn is_white(v: V) -> bool { let s = to_string(v); s.chars().all(|c| c.is_whitespace() || c == '\u{feff}') }
+fn pick(t: &mut Target, v: V, next: &str, prev: &str) -> bool {
+    if is_num(v) { let n = f(v); costume(t, n - 1.0); return true }
+    let n = to_string(v);
+    if let Some(i) = rt().sprites[t.sprite as usize].costumes.iter().position(|c| c.name == n) { costume(t, i as f64) }
+    else if n == next { let c = t.costume as f64; costume(t, c + 1.0) }
+    else if n == prev { let c = t.costume as f64; costume(t, c - 1.0) }
+    else { let k = to_num_nan(v); if k != k || (is_str(v) && is_white(v)) { return false } costume(t, k - 1.0) }
+    true
+}
+fn backdrop_hats() -> Vec<Th> {
+    let r = rt();
+    let n = r.sprites[0].costumes[tg(r.stage as u32).costume as usize].name.to_uppercase();
+    start_hats(true, None, |s| matches!(&s.kind, HatKind::Backdrop(b) if *b == n))
+}
+fn backdrop(v: V) -> Vec<Th> {
+    let r = rt();
+    let s = tg(r.stage as u32);
+    if !pick(s, v, "next backdrop", "previous backdrop") && to_string(v) == "random backdrop" {
+        let n = r.sprites[0].costumes.len();
+        if n > 1 { let k = (random() * (n - 1) as f64).floor(); costume(s, if k >= s.costume as f64 { k + 1.0 } else { k }) }
+    }
+    backdrop_hats()
+}
+fn target_xy(v: V) -> Option<(f64, f64)> {
+    match &*to_string(v) {
+        "_mouse_" => Some((mouse_x(), mouse_y())),
+        "_random_" => { let x = crate::math::round(480.0 * (random() - 0.5)); Some((x, crate::math::round(360.0 * (random() - 0.5)))) }
+        n => by_name(n).map(|t| (tg(t as u32).x, tg(t as u32).y)),
+    }
+}
+fn resize(t: &mut Target, s: f64) {
+    if t.stage { return }
+    let k = skin_of(t);
+    let lo = (5.0 / k.w).max(5.0 / k.h).min(1.0);
+    let hi = (720.0 / k.w).min(540.0 / k.h);
+    let v = s / 100.0;
+    t.size = (if v != v { v } else { js_min(js_max(v, lo), hi) }) * 100.0;
+    update_scale(t);
+    visual(t);
+}
+fn js_max(a: f64, b: f64) -> f64 { if a != a || b != b { f64::NAN } else { a.max(b) } }
+fn js_min(a: f64, b: f64) -> f64 { if a != a || b != b { f64::NAN } else { a.min(b) } }
+
+ex! {
+    goto_raw(t: T, x: f64, y: f64) { set_xy(tg(t), x, y) }
+    goto_target(t: T, v: V) { if let Some((x, y)) = target_xy(v) { set_xy(tg(t), x, y) } }
+    set_dir(t: T, d: f64) {
+        let t = tg(t);
+        if t.stage || !d.is_finite() { return }
+        t.dir = wrap(d, -179.0, 180.0);
+        update_scale(t);
+        visual(t);
+    }
+    point_towards(t: T, v: V) {
+        let s = to_string(v);
+        if s == "_random_" { return set_dir(t, crate::math::round(random() * 360.0) - 180.0) }
+        let Some((x, y)) = target_xy(v) else { return };
+        let me = tg(t);
+        set_dir(t, 90.0 - libm::atan2(y - me.y, x - me.x) * 180.0 / std::f64::consts::PI)
+    }
+    bounce(t: T) {
+        let id = t;
+        let t = tg(t);
+        let b = exact_bounds(t, false);
+        let d = [js_max(0.0, 240.0 + b.l), js_max(0.0, 180.0 - b.t), js_max(0.0, 240.0 - b.r), js_max(0.0, 180.0 + b.b)];
+        let (mut e, mut m) = (4, f64::INFINITY);
+        for i in 0..4 { if d[i] < m { m = d[i]; e = i } }
+        if m > 0.0 { return }
+        let rad = (90.0 - t.dir) * std::f64::consts::PI / 180.0;
+        let (mut dx, mut dy) = (libm::cos(rad), -libm::sin(rad));
+        match e { 0 => dx = dx.abs().max(0.2), 1 => dy = dy.abs().max(0.2), 2 => dx = 0.0 - dx.abs().max(0.2), 3 => dy = 0.0 - dy.abs().max(0.2), _ => {} }
+        set_dir(id, libm::atan2(dy, dx) * 180.0 / std::f64::consts::PI + 90.0);
+        let b = exact_bounds(t, false);
+        let (mut dx, mut dy) = (0.0, 0.0);
+        if b.l < -240.0 { dx += -240.0 - b.l }
+        if b.r > 240.0 { dx += 240.0 - b.r }
+        if b.t > 180.0 { dy += 180.0 - b.t }
+        if b.b < -180.0 { dy += -180.0 - b.b }
+        let (x, y) = (t.x, t.y);
+        set_xy(t, x + dx, y + dy);
+    }
+    rotation_style(t: T, k: f64) { let t = tg(t); t.style = k as u8; update_scale(t); visual(t) }
+    drag_mode(t: T, on: i32) { let t = tg(t); if !t.stage { t.draggable = on != 0 } }
+    set_visible(t: T, on: i32) {
+        let t = tg(t);
+        if t.stage { return }
+        if t.visible != on as u32 { t.visible = on as u32; t.draw.hull_dirty = true }
+        if on != 0 { rt().redraw = true }
+        if t.visible != 0 && t.bubble.text != EMPTY { show_bubble(t) } else { hide_bubble(t) }
+    }
+    next_costume(t: T) { let t = tg(t); let c = t.costume as f64; costume(t, c + 1.0) }
+    set_costume(t: T, v: V) { pick(tg(t), v, "next costume", "previous costume"); }
+    set_backdrop(v: V) { backdrop(v); }
+    next_backdrop() { let s = tg(rt().stage as u32); let c = s.costume as f64; costume(s, c + 1.0); backdrop_hats(); }
+    set_size(t: T, s: f64) { resize(tg(t), s) }
+    set_size_raw(t: T, s: f64) { resize(tg(t), s) }
+    set_effect(t: T, k: f64, v: f64, add: i32) {
+        let t = tg(t);
+        let k = k as usize;
+        let mut v = if add != 0 { t.effects[k] + v } else { v };
+        if k == 6 { v = js_min(js_max(v, 0.0), 100.0) }
+        if k == 5 { v = js_min(js_max(v, -100.0), 100.0) }
+        t.effects[k] = v;
+        if (1..=4).contains(&k) { t.draw.hull_dirty = true }
+        visual(t);
+    }
+    clear_effects(t: T) {
+        let t = tg(t);
+        t.effects = [0.0; 7];
+        t.draw.hull_dirty = true;
+        visual(t);
+    }
+    front_back(t: T, front: i32) {
+        let t = t as *mut Target;
+        if front != 0 { move_draw(t, f64::INFINITY, false); move_exec(t, f64::INFINITY) } else { move_draw(t, 0.0, false); move_exec(t, f64::NEG_INFINITY) }
+    }
+    layers(t: T, n: f64, fwd: i32) { let t = t as *mut Target; let n = if fwd != 0 { n } else { -n }; move_draw(t, n, true); move_exec(t, n) }
+    say(t: T, v: V) { say_raw(t as *mut Target, v, false) }
+    think(t: T, v: V) { say_raw(t as *mut Target, v, true) }
+    pen_clear() { let r = rt(); r.lines.clear(); if r.trace { hash_f(-1.0) } unsafe { js_pen_clear() } r.pen_used = true; r.pen_dirty = true; r.redraw = true }
+    pen_stamp(t: T) {
+        let t = tg(t);
+        let r = rt();
+        if r.trace { for v in [-2.0, t.x, t.y, t.size, t.draw.dir, t.costume as f64] { hash_f(v) } }
+        flush_pen();
+        note_drawn(t);
+        r.out.clear();
+        emit(t, &mut r.out);
+        unsafe { js_pen_stamp(r.out.as_ptr() as u32) }
+        r.pen_used = true; r.pen_dirty = true; r.redraw = true;
+    }
+    pen_down(t: T) { let t = tg(t); t.pen.down = true; pen_line(t, t.x, t.y, t.x, t.y) }
+    pen_up(t: T) { tg(t).pen.down = false }
+    pen_size(t: T, s: f64) { tg(t).pen.size = js_min(js_max(s, 1.0), 1200.0) }
+    pen_size_by(t: T, s: f64) { let p = &mut tg(t).pen; p.size = js_min(js_max(p.size + s, 1.0), 1200.0) }
+    pen_color(t: T, v: V) {
+        let p = &mut tg(t).pen;
+        let c;
+        p.tra = 0.0;
+        if is_str(v) && length(v) > 0 && view(v, &mut Tmp::new()).at(0) == b'#' as u16 { c = hex(&to_string(v)).unwrap_or([0; 3]) }
+        else {
+            let n = crate::math::to_i32(to_num(v));
+            let a = (n >> 24) & 255;
+            c = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+            p.tra = 100.0 * (1.0 - (if a > 0 { a } else { 255 }) as f64 / 255.0);
+        }
+        let h = to_hsv(c.map(|x| x as f64));
+        p.hue = h[0] / 360.0 * 100.0; p.sat = h[1] * 100.0; p.bri = h[2] * 100.0;
+        p.shade = p.bri / 2.0;
+        pen_update(p);
+    }
+    pen_param(t: T, k: V, v: f64, add: i32) { let s = to_string(k); param(&mut tg(t).pen, &s, v, add != 0) }
+    pen_legacy(t: T, k: f64, v: f64) {
+        let p = &mut tg(t).pen;
+        match k as i32 {
+            0 => { param(p, "color", v / 2.0, false); param(p, "transparency", 0.0, false) }
+            1 => param(p, "color", v / 2.0, true),
+            k => { let s = if k == 3 { p.shade + v } else { v }; let n = crate::math::fmod(s, 200.0); p.shade = if n < 0.0 { n + 200.0 } else { n } }
+        }
+        let mut c = to_rgb(p.hue * 360.0 / 100.0, 1.0, 1.0);
+        let s = if p.shade > 100.0 { 200.0 - p.shade } else { p.shade };
+        let mix = |a: [f64; 3], b: [f64; 3], k: f64| if k <= 0.0 { a } else if k >= 1.0 { b } else { let j = 1.0 - k; [j * a[0] + k * b[0], j * a[1] + k * b[1], j * a[2] + k * b[2]] };
+        c = if s < 50.0 { mix([0.0; 3], c, (10.0 + s) / 60.0) } else { mix(c, [255.0; 3], (s - 50.0) / 60.0) };
+        let h = to_hsv(c);
+        p.hue = 100.0 * h[0] / 360.0; p.sat = 100.0 * h[1]; p.bri = 100.0 * h[2];
+        pen_update(p);
+    }
+}
+#[export_name = "move"]
+extern "C" fn xmove(t: T, n: f64) {
+    let t = tg(t);
+    let r = (90.0 - t.dir) * std::f64::consts::PI / 180.0;
+    let (x, y) = (t.x + n * libm::cos(r), t.y + n * libm::sin(r));
+    set_xy(t, x, y)
+}
+#[export_name = "goto"]
+extern "C" fn xgoto(t: T, x: f64, y: f64) { set_xy(tg(t), x, y) }
+
+fn param(p: &mut Pen, k: &str, v: f64, add: bool) {
+    let clamp = |v: f64| js_min(js_max(v, 0.0), 100.0);
+    match k {
+        "color" => p.hue = wrap(v + if add { p.hue } else { 0.0 }, 0.0, 100.0),
+        "saturation" => p.sat = clamp(v + if add { p.sat } else { 0.0 }),
+        "brightness" => p.bri = clamp(v + if add { p.bri } else { 0.0 }),
+        "transparency" => p.tra = clamp(v + if add { p.tra } else { 0.0 }),
+        _ => {}
+    }
+    pen_update(p);
+}
+fn pen_update(p: &mut Pen) {
+    let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0, p.bri / 100.0);
+    let a = 1.0 - p.tra / 100.0;
+    p.c4 = [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, a];
+    p.rgba = [(p.c4[0] * a) as f32, (p.c4[1] * a) as f32, (p.c4[2] * a) as f32, a as f32];
+}
+fn to_hsv(c: [f64; 3]) -> [f64; 3] {
+    let [r, g, b] = c.map(|x| x / 255.0);
+    let (x, v) = (r.min(g).min(b), r.max(g).max(b));
+    if x == v { return [0.0, 0.0, v] }
+    let (f, i) = if r == x { (g - b, 3.0) } else if g == x { (b - r, 5.0) } else { (r - g, 1.0) };
+    let h = (i - f / (v - x)) * 60.0;
+    [if h == 360.0 { 0.0 } else { h }, (v - x) / v, v]
+}
+fn to_rgb(mut h: f64, s: f64, v: f64) -> [f64; 3] {
+    if h < 0.0 || h >= 360.0 { h = crate::math::fmod(h, 360.0); if h < 0.0 { h += 360.0 } }
+    let (s, v) = (s.min(1.0).max(0.0), v.min(1.0).max(0.0));
+    let i = (h / 60.0).floor();
+    let f = h / 60.0 - i;
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    match i as i32 { 1 => [q, v, p], 2 => [p, v, t], 3 => [p, q, v], 4 => [t, p, v], 5 => [v, p, q], _ => [v, t, p] }.map(|x| (x * 255.0).floor())
+}
+
+// ---- 吹き出し ----
+
+fn bubble_for(t: T, v: V, s: f64, think: bool) -> i32 {
+    say_raw(t as *mut Target, v, think);
+    promise(unsafe { js_now() } + 1000.0 * s, 1);
+    cur().usage = tg(t).bubble.usage;
+    1
+}
+fn say_raw(t: *mut Target, v: V, think: bool) {
+    let t = tg(t as u32);
+    let mut text = v;
+    if is_num(v) && f(v).abs() >= 0.01 && f(v).fract() != 0.0 { text = string(&format!("{:.2}", f(v))) }
+    if length(text) > 330 { let mut tm = Tmp::new(); let c = view(text, &mut tm); text = wide(&(0..330).map(|i| c.at(i)).collect::<Vec<_>>()) }
+    let r = rt();
+    r.usage += 1;
+    t.bubble.text = to_str(text); t.bubble.think = think; t.bubble.usage = r.usage;
+    if t.visible != 0 && t.bubble.text != EMPTY { show_bubble(t) } else { hide_bubble(t) }
+}
+fn draw_bubble(t: &mut Target) {
+    let mut size = [0f64; 2];
+    let (id, b) = (t.id, &t.bubble);
+    let (k, r) = (b.think as u32, b.right as u32);
+    send_text(b.text, |p, n| unsafe { js_bubble(id, k, p, n, r, size.as_mut_ptr() as u32) });
+    t.bubble.w = size[0]; t.bubble.h = size[1];
+}
+fn show_bubble(t: &mut Target) {
+    if !t.bubble.shown { t.bubble.shown = true; rt().draw_order.push(t as *mut Target as usize | 1) }
+    draw_bubble(t);
+    place_bubble(t);
+}
+fn hide_bubble(t: *mut Target) {
+    let t = tg(t as u32);
+    if t.bubble.shown { t.bubble.shown = false; let k = t as *mut Target as usize | 1; rt().draw_order.retain(|&x| x != k); rt().redraw = true }
+}
+fn place_bubble(t: &mut Target) {
+    if t.visible == 0 { return }
+    let b = exact_bounds(t, true);
+    let b = if b.l.is_finite() { b } else { Rect { l: t.x, r: t.x, b: t.y, t: t.y } };
+    let (w, h) = (t.bubble.w, t.bubble.h);
+    if t.bubble.right && w + b.r > 240.0 && b.l - w > -240.0 { t.bubble.right = false; draw_bubble(t) }
+    else if !t.bubble.right && b.l - w < -240.0 && w + b.r < 240.0 { t.bubble.right = true; draw_bubble(t) }
+    t.bubble.x = if t.bubble.right { (240.0 - w).min(b.r).max(-240.0) } else { (b.l - w).max(-240.0).min(240.0 - w) };
+    t.bubble.y = (b.b + h).min(180.0);
+    rt().redraw = true;
+}
+
+// ---- 描画リスト: 1件16個のf32 [種類, skin, 効果ビット, 近傍補間, 行列6, 効果6(色,魚眼,渦,ピクセル,モザイク,明度), 幽霊, w, h, mip] ----
+
+fn emit(t: &mut Target, o: &mut Vec<f32>) {
+    let sp = &rt().sprites[t.sprite as usize];
+    let id = sp.costumes[t.costume as usize].skin;
+    let s = skin_of(t);
+    transform(&mut t.draw, s);
+    let bits = effect_bits(&t.effects);
+    let near = !s.svg || (bits & 30 == 0 && crate::math::fmod(t.draw.dir, 90.0) == 0.0 && t.draw.scale.iter().all(|x| x.abs() > 99.0 && x.abs() < 101.0));
+    o.extend([0.0, id as f32, bits as f32, near as u32 as f32]);
+    o.extend(t.draw.m);
+    for i in 0..7 { o.push(effect_uniform(i, t.effects[i]) as f32) }
+    o.extend([s.w as f32, s.h as f32, t.draw.scale[0].abs().max(t.draw.scale[1].abs())]);
+}
+#[no_mangle]
+extern "C" fn draw_list() -> u32 {
+    let r = rt();
+    let mut o = std::mem::take(&mut r.out);
+    o.clear();
+    let s = tg(r.stage as u32);
+    note_drawn(s);
+    emit(s, &mut o);
+    o.push(1.0); o.extend([0.0; 19]);
+    for &d in &r.draw_order {
+        let t = tg(d as u32 & !1);
+        if d & 1 == 1 {
+            o.extend([2.0, t.id as f32, t.bubble.x as f32, t.bubble.y as f32, t.bubble.w as f32, t.bubble.h as f32]);
+            o.extend([0.0; 14]);
+        } else if t.visible != 0 { note_drawn(t); emit(t, &mut o) }
+    }
+    r.out = o;
+    r.out.as_ptr() as u32
+}
+#[no_mangle]
+extern "C" fn draw_count() -> u32 { rt().out.len() as u32 / 20 }
+#[no_mangle]
+extern "C" fn thread_count() -> u32 { rt().threads.borrow().len() as u32 }
+#[no_mangle]
+extern "C" fn set_turbo(on: u32) { rt().turbo = on != 0 }
+#[no_mangle]
+extern "C" fn redraw_requested() -> u32 { rt().redraw as u32 }
+#[no_mangle]
+extern "C" fn seed(a: u32, b: u32, c: u32, d: u32) { rt().rng = [a, b, c, d]; if d == 0 { rt().rng[3] = 1; } for _ in 0..12 { rand32(); } }
+#[no_mangle]
+extern "C" fn set_skin(id: u32, w: f64, h: f64, cx: f64, cy: f64, svg: u32, max: f64) {
+    let s = &mut rt().skins[id as usize];
+    s.w = w; s.h = h; s.cx = cx as f32; s.cy = cy as f32; s.svg = svg != 0; s.max_scale = max;
+}

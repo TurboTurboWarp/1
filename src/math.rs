@@ -1,0 +1,92 @@
+//! 三角関数・剰余など。TurboWarp と同じ丸め。
+use std::f64::consts::PI;
+
+/// JS の Math.round (0.49999999999999994 と -0 も正しく扱う)
+#[inline]
+pub fn round(n: f64) -> f64 {
+    let f = n.floor();
+    let r = if n - f >= 0.5 { f + 1.0 } else { f };
+    if r == 0.0 { r.copysign(n) } else { r }
+}
+
+const SIZE: usize = 1024;
+const QUARTER: usize = 256;
+const RAD: f64 = PI / 180.0;
+const S3: f64 = RAD * RAD * RAD / 6.0;
+const C2: f64 = RAD * RAD / 2.0;
+const C4: f64 = RAD * RAD * RAD * RAD / 24.0;
+const MAGIC: f64 = 6755399441055744.0;
+static mut SIN: [f64; SIZE + QUARTER] = [0.0; SIZE + QUARTER];
+
+pub fn init() {
+    for i in 0..SIZE + QUARTER {
+        unsafe { SIN[i] = libm::sin(i as f64 * PI * 2.0 / SIZE as f64) * 1e10 }
+    }
+}
+
+fn round10(n: f64) -> f64 {
+    if n.abs() < 1000.0 {
+        let s = n * 1e10;
+        let r = (s + MAGIC) - MAGIC;
+        if (s - r).abs() < 0.499 { return if r == 0.0 { 0f64.copysign(n) } else { r / 1e10 } }
+    }
+    if !n.is_finite() || n.abs() >= 1e21 { return n }
+    format!("{:.10}", n).parse().unwrap()
+}
+
+#[inline(always)]
+fn table(a: f64) -> (f64, f64, f64) {
+    let step = (a * (SIZE as f64 / 360.0) + MAGIC) - MAGIC;
+    let i = (step as i32 & (SIZE as i32 - 1)) as usize;
+    unsafe { (SIN[i], SIN[i + QUARTER], a - step * (360.0 / SIZE as f64)) }
+}
+
+pub fn sin(a: f64) -> f64 {
+    if a.abs() < 3600.0 {
+        let (s, c, x) = table(a);
+        let x2 = x * x;
+        let v = s * (1.0 - x2 * (C2 - x2 * C4)) + c * x * (RAD - x2 * S3);
+        let r = (v + MAGIC) - MAGIC;
+        if (v - r).abs() < 0.4995 && r != 0.0 { return r / 1e10 }
+    }
+    if a == 0.0 { return 0.0 }
+    round10(libm::sin(PI * a / 180.0))
+}
+pub fn cos(a: f64) -> f64 {
+    if a.abs() < 3600.0 {
+        let (s, c, x) = table(a);
+        let x2 = x * x;
+        let v = c * (1.0 - x2 * (C2 - x2 * C4)) - s * x * (RAD - x2 * S3);
+        let r = (v + MAGIC) - MAGIC;
+        if (v - r).abs() < 0.4995 && r != 0.0 { return r / 1e10 }
+    }
+    round10(libm::cos(PI * a / 180.0))
+}
+pub fn tan(a: f64) -> f64 {
+    if a == 0.0 { return 0.0 }
+    let b = fmod(a, 360.0);
+    if b == 90.0 || b == -270.0 { return f64::INFINITY }
+    if b == -90.0 || b == 270.0 { return f64::NEG_INFINITY }
+    round10(libm::tan(PI * b / 180.0))
+}
+
+pub fn fmod(a: f64, b: f64) -> f64 {
+    let (x, y) = (a.abs(), b.abs());
+    if x < y { return a }
+    if x < 9007199254740992.0 && y > 0.0 {
+        if x.floor() == x && y.floor() == y { return ((x as u64 % y as u64) as f64).copysign(a) }
+    }
+    libm::fmod(a, b)
+}
+/// Scratch の mod
+pub fn modulo(a: f64, b: f64) -> f64 {
+    let r = fmod(a, b);
+    if r / b < 0.0 { r + b } else { r }
+}
+
+/// ToInt32
+pub fn to_i32(n: f64) -> i32 {
+    if n.abs() < 9.2e18 { n as i64 as i32 }
+    else if n.is_finite() { fmod(n, 4294967296.0) as i64 as i32 }
+    else { 0 }
+}

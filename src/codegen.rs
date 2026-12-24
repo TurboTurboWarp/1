@@ -1,0 +1,1363 @@
+//! IR → wasm バイト列。
+use crate::ir::*;
+use crate::value::*;
+
+/// ランタイム関数: 名前, 引数, 戻り値。
+/// t=target n=数値(NaNでない) m=数値(NaN可) v=値 b=真偽 i=整数定数。型は戻り値 v のときの種類。
+pub const RT: &[(&str, &str, char, u8)] = &[
+    ("tonum", "v", 'n', 0), ("tobool", "v", 'b', 0), ("eq", "vv", 'b', 0), ("lt", "vv", 'b', 0),
+    ("fmod", "mm", 'm', 0), ("sin", "m", 'm', 0), ("cos", "m", 'm', 0), ("tan", "m", 'm', 0),
+    ("asin", "m", 'm', 0), ("acos", "m", 'm', 0), ("atan", "m", 'm', 0), ("ln", "m", 'm', 0), ("log", "m", 'm', 0),
+    ("exp", "m", 'm', 0), ("pow10", "m", 'm', 0),
+    ("list_get", "iv", 'v', ANY), ("list_get_num", "iv", 'n', 0), ("list_set", "ivv", ' ', 0), ("list_add", "iv", ' ', 0),
+    ("list_ins", "ivv", ' ', 0), ("list_del", "iv", ' ', 0), ("list_clear", "i", ' ', 0),
+    ("list_has", "iv", 'b', 0), ("list_find", "iv", 'i', 0), ("list_text", "i", 'v', STR),
+    ("gc", "", ' ', 0), ("push", "ii", 'i', 0), ("now", "", 'n', 0), ("wait_begin", "", 'n', 0), ("poll", "t", 'i', 0),
+    ("is_stuck", "", 'b', 0), ("cloud", "i", ' ', 0),
+    // ここから IR が直接使うもの
+    ("random", "vv", 'm', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("contains", "vv", 'b', 0),
+    ("last_key", "", 'v', STR), ("backdrop_name", "", 'v', STR), ("costume_name", "t", 'v', STR), ("answer", "", 'v', STR),
+    ("username", "", 'v', STR), ("timer", "", 'n', 0), ("mouse_x", "", 'n', 0), ("mouse_y", "", 'n', 0), ("mouse_down", "", 'b', 0),
+    ("days2000", "", 'n', 0), ("loudness", "", 'n', 0), ("counter", "", 'n', 0), ("current", "n", 'n', 0), ("distance", "tv", 'n', 0),
+    ("key_down", "v", 'b', 0), ("touching", "tv", 'b', 0), ("touching_color", "tv", 'b', 0), ("color_touching", "tvv", 'b', 0),
+    ("tempo", "", 'n', 0), ("sensing_of", "vv", 'v', ANY),
+    ("show_var", "nb", ' ', 0), ("stop_others", "t", ' ', 0), ("clone", "tv", ' ', 0), ("clear_counter", "", ' ', 0), ("incr_counter", "", ' ', 0),
+    ("broadcast", "v", ' ', 0), ("broadcast_wait", "v", 'i', 0), ("backdrop_wait", "v", 'i', 0), ("glide", "tnnn", 'i', 0), ("glide_to", "tnv", 'i', 0),
+    ("say_secs", "tvn", 'i', 0), ("think_secs", "tvn", 'i', 0), ("ask", "tv", 'i', 0), ("play_wait", "tv", 'i', 0), ("play", "tv", ' ', 0),
+    ("set_volume", "tn", 'i', 0), ("change_volume", "tn", 'i', 0), ("sound_effect", "tnnb", 'i', 0), ("clear_sound_effects", "t", ' ', 0), ("stop_sounds", "", ' ', 0),
+    ("say", "tv", ' ', 0), ("think", "tv", ' ', 0), ("set_visible", "tb", ' ', 0), ("next_costume", "t", ' ', 0), ("next_backdrop", "", ' ', 0),
+    ("set_costume", "tv", ' ', 0), ("set_backdrop", "v", ' ', 0), ("set_size", "tn", ' ', 0), ("set_size_raw", "tm", ' ', 0),
+    ("set_effect", "tnnb", ' ', 0), ("clear_effects", "t", ' ', 0), ("front_back", "tb", ' ', 0), ("layers", "tnb", ' ', 0),
+    ("move", "tn", ' ', 0), ("goto", "tnn", ' ', 0), ("goto_raw", "tmm", ' ', 0), ("goto_target", "tv", ' ', 0), ("set_dir", "tm", ' ', 0), ("point_towards", "tv", ' ', 0),
+    ("bounce", "t", ' ', 0), ("rotation_style", "tn", ' ', 0), ("reset_timer", "", ' ', 0), ("drag_mode", "tb", ' ', 0),
+    ("pen_clear", "", ' ', 0), ("pen_stamp", "t", ' ', 0), ("pen_down", "t", ' ', 0), ("pen_up", "t", ' ', 0), ("pen_color", "tv", ' ', 0),
+    ("pen_size", "tn", ' ', 0), ("pen_size_by", "tn", ' ', 0), ("pen_param", "tvnb", ' ', 0), ("pen_legacy", "tnn", ' ', 0),
+    ("play_drum", "nn", 'i', 0), ("play_note", "nn", 'i', 0), ("rest", "n", 'i', 0), ("instrument", "n", ' ', 0), ("set_tempo", "nb", ' ', 0),
+];
+pub fn rt_id(n: &str) -> u16 { RT.iter().position(|r| r.0 == n).unwrap_or_else(|| panic!("{n}")) as u16 }
+
+const fn id(n: &str) -> u32 {
+    let mut i = 0;
+    while i < RT.len() {
+        let (a, b) = (RT[i].0.as_bytes(), n.as_bytes());
+        if a.len() == b.len() {
+            let mut j = 0;
+            while j < a.len() && a[j] == b[j] { j += 1 }
+            if j == a.len() { return i as u32 }
+        }
+        i += 1;
+    }
+    panic!()
+}
+macro_rules! rid { ($n:literal) => {{ const I: u32 = id($n); I }} }
+
+const I32: u8 = 0x7F;
+const I64: u8 = 0x7E;
+const F64: u8 = 0x7C;
+const VOID: u8 = 0x40;
+
+// 命令
+mod o {
+    pub const BLOCK: u8 = 0x02; pub const LOOP: u8 = 0x03; pub const IF: u8 = 0x04; pub const ELSE: u8 = 0x05; pub const END: u8 = 0x0B;
+    pub const BR: u8 = 0x0C; pub const BR_IF: u8 = 0x0D; pub const RETURN: u8 = 0x0F; pub const DROP: u8 = 0x1A; pub const SELECT: u8 = 0x1B;
+    pub const I_EQZ: u8 = 0x45; pub const I_LTU: u8 = 0x49; pub const I_GEU: u8 = 0x4F; pub const I_ADD: u8 = 0x6A; pub const I_SUB: u8 = 0x6B;
+    pub const I_AND: u8 = 0x71; pub const I_OR: u8 = 0x72; pub const I_SHL: u8 = 0x74; pub const I_REMU: u8 = 0x70;
+    pub const F_EQ: u8 = 0x61; pub const F_NE: u8 = 0x62; pub const F_LT: u8 = 0x63; pub const F_GT: u8 = 0x64; pub const F_GE: u8 = 0x66;
+    pub const F_ABS: u8 = 0x99; pub const F_CEIL: u8 = 0x9B; pub const F_FLOOR: u8 = 0x9C; pub const F_SQRT: u8 = 0x9F;
+    pub const F_ADD: u8 = 0xA0; pub const F_SUB: u8 = 0xA1; pub const F_MUL: u8 = 0xA2; pub const F_DIV: u8 = 0xA3; pub const F_COPYSIGN: u8 = 0xA6;
+    pub const F_FROM_I: u8 = 0xB7; pub const F_FROM_U: u8 = 0xB8; pub const I64_BITS: u8 = 0xBD; pub const F_BITS: u8 = 0xBF;
+}
+
+pub fn leb(v: &mut Vec<u8>, mut n: u32) {
+    loop { let b = n as u8 & 127; n >>= 7; if n == 0 { v.push(b); return } v.push(b | 128) }
+}
+fn sleb(v: &mut Vec<u8>, mut n: i64) {
+    loop {
+        let b = n as u8 & 127;
+        n >>= 7;
+        if (n == 0 && b & 64 == 0) || (n == -1 && b & 64 != 0) { v.push(b); return }
+        v.push(b | 128)
+    }
+}
+
+/// 生成コードが使う固定番地
+pub struct Env {
+    pub gc_flag: u32, pub shadow: u32, pub ret: u32,
+    /// 各targetの実体の番地
+    pub targets: Vec<u32>,
+    pub off: AttrOff,
+}
+#[derive(Clone, Copy)]
+pub struct AttrOff { pub x: u32, pub y: u32, pub dir: u32, pub size: u32, pub volume: u32, pub costume: u32 }
+
+struct Prom { var: u32, local: u32, len: u32, dirty: bool, through: bool }
+
+struct G<'a, 'b> {
+    ir: &'b Ir<'a>, env: &'b Env, an: &'b Analysis, f: usize,
+    c: Vec<u8>, locals: Vec<u8>, base: u32, free_f: Vec<u32>, free_i: Vec<u32>,
+    saved: Vec<(Eid, u32)>, prom: Vec<Prom>, depth: u32,
+    coro: bool, ss: u32, // shadow stack を使うなら その位置を持つローカル
+    // 状態機械
+    seg_starts: Vec<usize>, labels: Vec<u32>, fix_br: Vec<(usize, u32, u32)>, fix_const: Vec<(usize, u32)>, st: u32,
+    nslots: u32, cont: Vec<u32>, table: u32,
+}
+
+pub struct Analysis {
+    pub sy: Vec<bool>, // 文が yield するか
+    pub reads: Vec<Vec<u64>>, pub writes: Vec<Vec<u64>>,
+}
+#[inline(always)]
+fn has(s: &[u64], i: u32) -> bool { s[i as usize / 64] >> (i % 64) & 1 == 1 }
+#[inline(always)]
+fn put(s: &mut [u64], i: u32) { s[i as usize / 64] |= 1 << (i % 64) }
+
+// ---- 型推論と解析 ----
+
+pub fn ty(ir: &Ir, func: usize, e: Eid) -> u8 {
+    match ir.ex[e as usize] {
+        E::Const(v) => ty_of(v),
+        E::Var(v) | E::OfVar(v) => ir.vars[v as usize].ty,
+        E::Param(p) => ir.funcs[func].params.get(p as usize).copied().unwrap_or(NUM),
+        E::Bin(b, x, y) => match b {
+            Bin::Eq | Bin::Lt | Bin::And | Bin::Or => BOOL,
+            _ => if nanable(ir, b, x, y) { NUM | NANT } else { NUM },
+        },
+        E::Un(u, x) => match u {
+            Un::Not => BOOL,
+            Un::Round | Un::Abs | Un::Floor | Un::Ceil | Un::Atan | Un::Exp | Un::Pow10 => NUM,
+            Un::Sin | Un::Cos | Un::Tan => if bound(ir, x) < f64::INFINITY { NUM } else { NUM | NANT },
+            _ => NUM | NANT,
+        },
+        E::ListGet(l, _) => ir.vars[l as usize].ty | STR,
+        E::ListLen(_) | E::ListFind(..) | E::Attr(_) | E::OfAttr(..) => NUM,
+        E::ListHas(..) => BOOL,
+        E::ListText(_) => STR,
+        E::Call(..) => ANY,
+        E::Rt(r, _) => match RT[r as usize].2 { 'n' => NUM, 'm' => NUM | NANT, 'b' => BOOL, _ => RT[r as usize].3 },
+    }
+}
+fn bound(ir: &Ir, e: Eid) -> f64 {
+    match ir.ex[e as usize] {
+        E::Const(v) => to_num(v).abs(),
+        E::ListLen(_) | E::ListFind(..) => 4294967296.0,
+        E::Attr(Attr::Dir) | E::OfAttr(_, Attr::Dir) => 360.0,
+        E::Attr(Attr::Costume) | E::OfAttr(_, Attr::Costume) => 1e9,
+        E::Un(u, x) => match u {
+            Un::Sin | Un::Cos => if bound(ir, x) < f64::INFINITY { 1.0 } else { f64::INFINITY },
+            Un::Round | Un::Floor | Un::Ceil => bound(ir, x) + 1.0,
+            Un::Abs => bound(ir, x),
+            Un::Atan => 90.0,
+            Un::Not => 1.0,
+            _ => f64::INFINITY,
+        },
+        E::Bin(b, x, y) => match b {
+            Bin::Add | Bin::Sub => bound(ir, x) + bound(ir, y),
+            Bin::Mul => { let r = bound(ir, x) * bound(ir, y); if r == r { r } else { f64::INFINITY } }
+            Bin::Div => match ir.ex[y as usize] { E::Const(c) if to_num(c) != 0.0 => bound(ir, x) / to_num(c).abs(), _ => f64::INFINITY },
+            Bin::Mod => match ir.ex[y as usize] { E::Const(c) if to_num(c) != 0.0 => to_num(c).abs(), _ => f64::INFINITY },
+            _ => 1.0,
+        },
+        E::Rt(r, _) => if matches!(RT[r as usize].0, "length" | "mouse_x" | "mouse_y" | "current" | "timer" | "days2000") { 1e15 } else { f64::INFINITY },
+        _ => f64::INFINITY,
+    }
+}
+fn nanable(ir: &Ir, b: Bin, x: Eid, y: Eid) -> bool {
+    let inf = |e| bound(ir, e) == f64::INFINITY;
+    let nz = |e: Eid| matches!(ir.ex[e as usize], E::Const(c) if to_num(c) != 0.0 && to_num(c).is_finite());
+    match b {
+        Bin::Add | Bin::Sub => inf(x) && inf(y),
+        Bin::Mul => !(nz(x) || nz(y)) && (inf(x) || inf(y)),
+        Bin::Div => !nz(y),
+        Bin::Mod => inf(x) || !nz(y),
+        _ => false,
+    }
+}
+
+fn each_child(ir: &Ir, e: Eid, f: &mut impl FnMut(Eid)) {
+    match ir.ex[e as usize] {
+        E::Bin(_, a, b) => { f(a); f(b) }
+        E::Un(_, a) | E::ListGet(_, a) | E::ListHas(_, a) | E::ListFind(_, a) => f(a),
+        E::Rt(_, (a, n)) | E::Call(_, (a, n)) => for i in a..a + n { f(ir.args[i as usize]) },
+        _ => {}
+    }
+}
+fn stmt_exprs(ir: &Ir, s: S, f: &mut impl FnMut(Eid)) {
+    match s {
+        S::Set(_, a) | S::Add(_, a) | S::Del(_, a) | S::If(a, ..) | S::Repeat(a, _) | S::While(a, ..) | S::ForEach(_, a, _) | S::Return(Some(a)) | S::Wait(a) | S::WaitUntil(a) => f(a),
+        S::Ins(_, a, b) | S::Rep(_, a, b) => { f(a); f(b) }
+        S::Call(_, (a, n)) | S::Rt(_, (a, n)) | S::Poll(_, (a, n)) | S::Promise(_, (a, n)) => for i in a..a + n { f(ir.args[i as usize]) },
+        _ => {}
+    }
+}
+fn stmt_blocks(s: S) -> [Block; 2] {
+    const Z: Block = Block { a: 0, n: 0 };
+    match s { S::If(_, a, b) => [a, b], S::Repeat(_, a) | S::While(_, a, _) | S::ForEach(_, _, a) => [a, Z], _ => [Z, Z] }
+}
+
+pub fn analyze(ir: &mut Ir) -> Analysis {
+    // 型: 書き込まれる値の和集合の不動点
+    for v in &mut ir.vars {
+        v.ty = if v.list { v.items.iter().fold(0, |a, &x| a | ty_of(x)) } else { ty_of(v.init) };
+        if v.cloud { v.ty = ANY }
+    }
+    let nf = ir.funcs.len();
+    // 各関数の平坦な文リスト
+    let mut flat: Vec<Vec<u32>> = Vec::with_capacity(nf);
+    for f in &ir.funcs {
+        let mut v = Vec::new();
+        let mut stack = vec![f.body];
+        while let Some(b) = stack.pop() {
+            for i in b.a..b.a + b.n {
+                v.push(i);
+                for c in stmt_blocks(ir.st[i as usize]) { if c.n > 0 { stack.push(c) } }
+            }
+        }
+        flat.push(v);
+    }
+    loop {
+        let mut changed = false;
+        for f in 0..nf {
+            for &si in &flat[f] {
+                match ir.st[si as usize] {
+                    S::Set(v, e) | S::Add(v, e) | S::Ins(v, _, e) | S::Rep(v, _, e) => {
+                        let t = ty(ir, f, e);
+                        let v = &mut ir.vars[v as usize];
+                        if v.ty | t != v.ty { v.ty |= t; changed = true }
+                    }
+                    S::ForEach(v, ..) => { let v = &mut ir.vars[v as usize]; if v.ty & NUM == 0 { v.ty |= NUM; changed = true } }
+                    S::Call(p, (a, n)) => for i in 0..n {
+                        let t = ty(ir, f, ir.args[(a + i) as usize]);
+                        let q = &mut ir.funcs[p as usize].params[i as usize];
+                        if *q | t != *q { *q |= t; changed = true }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if ir.has_return {
+            for i in 0..ir.ex.len() { if let E::Call(p, _) = ir.ex[i] { ir.funcs[p as usize].params.iter_mut().for_each(|q| *q = ANY) } }
+        }
+        if !changed { break }
+    }
+    // yield / retire / alloc / 読み書き集合
+    let words = ir.vars.len() / 64 + 1;
+    let mut an = Analysis { sy: vec![false; ir.st.len()], reads: vec![vec![0; words]; nf], writes: vec![vec![0; words]; nf] };
+    let mut calls: Vec<Vec<u32>> = vec![Vec::new(); nf];
+    for f in 0..nf {
+        let (mut ret, mut al) = (false, false);
+        let mut stack: Vec<Eid> = Vec::new();
+        for &si in &flat[f] {
+            let s = ir.st[si as usize];
+            match s {
+                S::Set(v, _) => put(&mut an.writes[f], v),
+                S::ForEach(v, ..) => put(&mut an.writes[f], v),
+                S::Add(v, _) | S::Del(v, _) | S::Clear(v) | S::Ins(v, ..) => put(&mut an.writes[f], v),
+                S::Call(p, _) => calls[f].push(p),
+                S::StopAll | S::DeleteClone => ret = true,
+                S::Rt(r, _) => if reads_all(r) { an.reads[f].iter_mut().for_each(|w| *w = !0) },
+                _ => {}
+            }
+            stmt_exprs(ir, s, &mut |e| stack.push(e));
+            while let Some(e) = stack.pop() {
+                match ir.ex[e as usize] {
+                    E::Var(v) | E::OfVar(v) => put(&mut an.reads[f], v),
+                    E::Rt(r, _) => { if RT[r as usize].2 == 'v' { al = true } if reads_all(r) { an.reads[f].iter_mut().for_each(|w| *w = !0) } }
+                    E::ListText(_) => al = true,
+                    E::Call(p, _) => calls[f].push(p),
+                    _ => {}
+                }
+                each_child(ir, e, &mut |c| stack.push(c));
+            }
+        }
+        if ir.funcs[f].proc { ir.funcs[f].retires = ret; ir.funcs[f].allocs = al }
+    }
+    loop {
+        let mut changed = false;
+        for f in 0..nf {
+            for i in 0..calls[f].len() {
+                let p = calls[f][i] as usize;
+                if p == f { continue }
+                for w in 0..words {
+                    let (r, wr) = (an.reads[p][w], an.writes[p][w]);
+                    if an.reads[f][w] | r != an.reads[f][w] { an.reads[f][w] |= r; changed = true }
+                    if an.writes[f][w] | wr != an.writes[f][w] { an.writes[f][w] |= wr; changed = true }
+                }
+                let (r, a) = (ir.funcs[p].retires, ir.funcs[p].allocs);
+                if r && !ir.funcs[f].retires { ir.funcs[f].retires = true; changed = true }
+                if a && !ir.funcs[f].allocs { ir.funcs[f].allocs = true; changed = true }
+            }
+            // yield (子ブロックは後ろの番号の文から先に決まるとは限らないので逆順に走査して収束させる)
+            let warp = ir.funcs[f].warp;
+            let mut any = false;
+            for &si in flat[f].iter().rev() {
+                let s = ir.st[si as usize];
+                let kids = stmt_blocks(s).iter().any(|b| (b.a..b.a + b.n).any(|i| an.sy[i as usize]));
+                let y = kids || match s {
+                    S::Repeat(..) | S::ForEach(..) | S::While(_, _, false) => !warp,
+                    S::While(_, _, true) | S::Wait(_) | S::WaitUntil(_) | S::Poll(..) | S::Promise(..) => true,
+                    S::Call(p, _) => ir.funcs[p as usize].yields || (p as usize == f && !warp),
+                    _ => false,
+                };
+                if y && !an.sy[si as usize] { an.sy[si as usize] = true; changed = true }
+                any |= y;
+            }
+            if any && !ir.funcs[f].yields { ir.funcs[f].yields = true; changed = true }
+        }
+        if !changed { break }
+    }
+    an
+}
+fn reads_all(r: u16) -> bool { matches!(RT[r as usize].0, "clone" | "sensing_of") }
+
+// ---- 生成 ----
+
+impl G<'_, '_> {
+    #[inline(always)]
+    fn op(&mut self, b: u8) { self.c.push(b) }
+    fn u(&mut self, b: u8, n: u32) { self.c.push(b); leb(&mut self.c, n) }
+    fn get(&mut self, l: u32) { self.u(0x20, l) }
+    fn set(&mut self, l: u32) { self.u(0x21, l) }
+    fn tee(&mut self, l: u32) { self.u(0x22, l) }
+    fn ic(&mut self, n: i32) { self.op(0x41); sleb(&mut self.c, n as i64) }
+    fn fc(&mut self, bits: u64) { self.op(0x44); self.c.extend_from_slice(&bits.to_le_bytes()) }
+    fn mem(&mut self, op: u8, align: u8, off: u32) { self.op(op); self.op(align); leb(&mut self.c, off) }
+    fn fload(&mut self, off: u32) { self.mem(0x2B, 3, off) }
+    fn fstore(&mut self, off: u32) { self.mem(0x39, 3, off) }
+    fn iload(&mut self, off: u32) { self.mem(0x28, 2, off) }
+    fn istore(&mut self, off: u32) { self.mem(0x36, 2, off) }
+    fn call(&mut self, r: u32) { self.u(0x10, r) }
+    fn trunc(&mut self) { self.op(0xFC); self.op(2) }
+    fn open(&mut self, op: u8, ty: u8) { self.op(op); self.op(ty); self.depth += 1 }
+    fn end(&mut self) { self.op(o::END); self.depth -= 1 }
+
+    fn local(&mut self, t: u8) -> u32 {
+        let free = if t == F64 { &mut self.free_f } else { &mut self.free_i };
+        if let Some(l) = free.pop() { return l }
+        self.locals.push(t);
+        self.base + self.locals.len() as u32 - 1
+    }
+    fn lf(&mut self) -> u32 { self.local(F64) }
+    fn li(&mut self) -> u32 { self.local(I32) }
+    fn ff(&mut self, l: u32) { self.free_f.push(l) }
+    fn fi(&mut self, l: u32) { self.free_i.push(l) }
+
+    fn ty(&self, e: Eid) -> u8 { ty(self.ir, self.f, e) }
+    fn ex(&self, e: Eid) -> E { self.ir.ex[e as usize] }
+    fn is_arith(&self, e: Eid) -> bool {
+        match self.ex(e) {
+            E::Bin(b, ..) => matches!(b, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Mod),
+            E::Un(u, _) => u != Un::Not,
+            _ => false,
+        }
+    }
+    /// 数値専用リストの読み出し (範囲外は0にできる)
+    fn num_item(&self, e: Eid) -> bool { matches!(self.ex(e), E::ListGet(l, _) if self.ir.vars[l as usize].ty == NUM) }
+
+    /// raw() の結果が「正しい数値でないのに NaN」になり得るか
+    fn risky(&self, e: Eid) -> bool {
+        match self.ex(e) {
+            E::Const(_) => false,
+            E::Bin(b, x, y) if self.is_arith(e) => nanable(self.ir, b, x, y) || self.risky(x) || self.risky(y),
+            E::Un(_, x) if self.is_arith(e) => self.ty(e) & NANT != 0 || self.risky(x),
+            _ => { let t = self.ty(e); !(t == NUM || t == BOOL || t == STR || self.num_item(e)) }
+        }
+    }
+    /// 演算子のオペランドのどれかが risky か (自分の結果の NaN は正当)
+    fn kids_risky(&self, e: Eid) -> bool {
+        match self.ex(e) { E::Bin(_, x, y) => self.risky(x) || self.risky(y), E::Un(_, x) => self.risky(x), _ => false }
+    }
+
+    /// 変数の番地: スタックに基底を積み、オフセットを返す
+    fn addr(&mut self, v: u32) -> u32 {
+        let x = &self.ir.vars[v as usize];
+        let (t, off) = (x.target, x.off);
+        if self.ir.targets[t as usize].cloneable && t == self.ir.funcs[self.f].target {
+            self.get_target();
+            off
+        } else {
+            self.ic(0);
+            self.env.targets[t as usize] + off
+        }
+    }
+    fn get_target(&mut self) { let l = if self.coro { 1 } else { 0 }; self.get(l) }
+    fn prom_of(&self, v: u32) -> Option<usize> { self.prom.iter().position(|p| p.var == v) }
+    fn var_get(&mut self, v: u32) {
+        if let Some(p) = self.prom_of(v) { let l = self.prom[p].local; return self.get(l) }
+        let o = self.addr(v);
+        self.fload(o)
+    }
+    fn param(&mut self, p: u32) {
+        if self.coro { self.get(0); self.fload(16 + 8 * p) } else { self.get(1 + p) }
+    }
+    fn list_ptr(&mut self, l: u32) {
+        if let Some(p) = self.prom_of(l) { let l = self.prom[p].local; return self.get(l) }
+        let o = self.addr(l);
+        self.iload(o)
+    }
+    fn list_len(&mut self, l: u32) {
+        if let Some(p) = self.prom_of(l) { let l = self.prom[p].len; return self.get(l) }
+        let o = self.addr(l);
+        self.iload(o + 4)
+    }
+    fn list_addr(&mut self, l: u32) {
+        let o = self.addr(l);
+        if self.c[self.c.len() - 2..] == [0x41, 0] { self.c.truncate(self.c.len() - 2); self.ic(o as i32) }
+        else { self.ic(o as i32); self.op(o::I_ADD) }
+    }
+    fn attr(&mut self, a: Attr) {
+        let f = self.env.off;
+        match a {
+            Attr::RawX => self.fload(f.x),
+            Attr::RawY => self.fload(f.y),
+            Attr::X | Attr::Y => {
+                // limitPrecision
+                let (l, r) = (self.lf(), self.lf());
+                self.fload(if a == Attr::X { f.x } else { f.y });
+                self.tee(l);
+                self.round();
+                self.tee(r);
+                self.get(l);
+                self.get(l); self.get(r); self.op(o::F_SUB); self.op(o::F_ABS); self.fc(1e-9f64.to_bits()); self.op(o::F_LT);
+                self.op(o::SELECT);
+                self.ff(l); self.ff(r);
+            }
+            Attr::Dir => self.fload(f.dir),
+            Attr::Size => { self.fload(f.size); self.round() }
+            Attr::RawSize => self.fload(f.size),
+            Attr::Volume => self.fload(f.volume),
+            Attr::Costume => { self.iload(f.costume); self.ic(1); self.op(o::I_ADD); self.op(o::F_FROM_I) }
+        }
+    }
+    /// JS の Math.round
+    fn round(&mut self) {
+        let (x, r) = (self.lf(), self.lf());
+        self.tee(x);
+        self.op(o::F_FLOOR);
+        self.tee(r);
+        self.fc(1f64.to_bits()); self.fc(0);
+        self.get(x); self.get(r); self.op(o::F_SUB); self.fc(0.5f64.to_bits()); self.op(o::F_GE);
+        self.op(o::SELECT);
+        self.op(o::F_ADD);
+        // -0 の符号。整数に丸めた値の符号は 0 のときだけ x と異なり得る
+        self.tee(r);
+        self.get(r); self.get(x); self.op(o::F_COPYSIGN);
+        self.get(r); self.fc(0); self.op(o::F_NE);
+        self.op(o::SELECT);
+        self.ff(x); self.ff(r);
+    }
+    fn nan0(&mut self) {
+        let t = self.lf();
+        self.tee(t); self.fc(0); self.get(t); self.get(t); self.op(o::F_EQ); self.op(o::SELECT);
+        self.ff(t);
+    }
+    /// スタック上の値(型 t)を正しい数値へ
+    fn cast(&mut self, t: u8) {
+        if t == NUM { return }
+        if t & (BOOL | STR) == 0 { return self.nan0() }
+        if t & NUM == 0 { self.op(o::I64_BITS); return self.call(rid!("tonum")) }
+        let l = self.lf();
+        self.tee(l); self.get(l); self.op(o::F_EQ);
+        self.open(o::IF, F64);
+        self.get(l);
+        self.op(o::ELSE);
+        self.get(l); self.op(o::I64_BITS); self.call(rid!("tonum"));
+        self.end();
+        self.ff(l);
+    }
+
+    fn arith(&mut self, e: Eid) {
+        match self.ex(e) {
+            E::Bin(b, _, y) => match b {
+                Bin::Add => self.op(o::F_ADD), Bin::Sub => self.op(o::F_SUB), Bin::Mul => self.op(o::F_MUL), Bin::Div => self.op(o::F_DIV),
+                _ => self.modulo(y),
+            },
+            E::Un(u, _) => match u {
+                Un::Round => self.round(), Un::Abs => self.op(o::F_ABS), Un::Floor => self.op(o::F_FLOOR), Un::Ceil => self.op(o::F_CEIL), Un::Sqrt => self.op(o::F_SQRT),
+                Un::Sin => self.call(rid!("sin")), Un::Cos => self.call(rid!("cos")), Un::Tan => self.call(rid!("tan")),
+                Un::Asin => self.call(rid!("asin")), Un::Acos => self.call(rid!("acos")), Un::Atan => self.call(rid!("atan")),
+                Un::Ln => self.call(rid!("ln")), Un::Log => self.call(rid!("log")), Un::Exp => self.call(rid!("exp")), Un::Pow10 => self.call(rid!("pow10")),
+                Un::Not => unreachable!(),
+            },
+            _ => unreachable!(),
+        }
+    }
+    fn modulo(&mut self, y: Eid) {
+        let k = if let E::Const(c) = self.ex(y) { to_num(c) } else { 0.0 };
+        let (a, b) = (self.lf(), self.lf());
+        if k >= 1.0 && k <= 9007199254740992.0 && k.log2().fract() == 0.0 {
+            // 2の冪: a - floor(a/k)*k。結果が0なら a*0 で符号を合わせる
+            self.op(o::DROP);
+            self.tee(a);
+            if k == 1.0 { self.get(a); self.op(o::F_FLOOR) } else {
+                self.get(a); self.fc((1.0 / k).to_bits()); self.op(o::F_MUL); self.op(o::F_FLOOR); self.fc(k.to_bits()); self.op(o::F_MUL);
+            }
+            self.op(o::F_SUB); self.tee(b);
+            self.get(a); self.fc(0); self.op(o::F_MUL);
+            self.get(b); self.fc(0); self.op(o::F_NE); self.op(o::SELECT);
+        } else {
+            let (x, z) = (self.li(), self.li());
+            self.set(b); self.set(a);
+            self.open(o::BLOCK, F64);
+            self.open(o::BLOCK, VOID);
+            // 両方が正の32bit整数なら整数剰余
+            self.get(a); self.trunc(); self.tee(x); self.op(o::F_FROM_I); self.get(a); self.op(o::F_NE); self.u(o::BR_IF, 0);
+            self.get(x); self.ic(0); self.op(0x48); self.u(o::BR_IF, 0);
+            if k >= 1.0 && k < 2147483648.0 && k.fract() == 0.0 {
+                self.get(x); self.ic(k as i32);
+            } else {
+                self.get(b); self.trunc(); self.tee(z); self.op(o::F_FROM_I); self.get(b); self.op(o::F_NE); self.u(o::BR_IF, 0);
+                self.get(z); self.ic(1); self.op(0x48); self.u(o::BR_IF, 0);
+                self.get(x); self.get(z);
+            }
+            self.op(o::I_REMU); self.op(o::F_FROM_I); self.get(a); self.op(o::F_COPYSIGN);
+            self.u(o::BR, 1);
+            self.end();
+            self.get(a); self.get(b); self.call(rid!("fmod"));
+            self.end();
+            self.fi(x); self.fi(z);
+        }
+        self.ff(a); self.ff(b);
+    }
+
+    /// 投機的な数値。途中に変換が必要な値があれば必ず NaN になる
+    fn raw(&mut self, e: Eid) {
+        match self.ex(e) {
+            E::Const(v) => { let n = to_num(v); self.fc(n.to_bits()) }
+            E::Bin(_, x, y) if self.is_arith(e) => { self.raw(x); self.raw(y); self.arith(e) }
+            E::Un(_, x) if self.is_arith(e) => { self.raw(x); self.arith(e) }
+            E::Var(_) | E::OfVar(_) | E::Param(_) | E::Attr(_) | E::OfAttr(..) if self.ty(e) & NUM != 0 => self.val(e),
+            _ => {
+                let t = self.ty(e);
+                if t == BOOL { self.bool(e); self.op(o::F_FROM_U) }
+                else if t == STR { self.val(e); self.cast(STR) }
+                else if let (E::ListGet(l, i), true) = (self.ex(e), self.num_item(e)) { self.item(l, i, true) }
+                else { self.val(e) }
+                let l = self.lf();
+                self.tee(l);
+                self.saved.push((e, l));
+            }
+        }
+    }
+    /// 正確な数値 (変換あり)。raw の後に使う
+    fn exact(&mut self, e: Eid) {
+        match self.ex(e) {
+            E::Const(_) => self.raw(e),
+            _ if self.is_arith(e) => {
+                self.exact_op(e);
+                if self.ty(e) & NANT != 0 { self.nan0() }
+            }
+            _ => {
+                let t = self.ty(e);
+                if let Some(&(_, l)) = self.saved.iter().rev().find(|s| s.0 == e) {
+                    self.get(l);
+                    if t == BOOL || t == STR || self.num_item(e) { return }
+                } else { self.val(e) }
+                if t != NUM {
+                    if t & (BOOL | STR) == 0 { self.nan0() } else { self.op(o::I64_BITS); self.call(rid!("tonum")) }
+                }
+            }
+        }
+    }
+    /// 演算子の正確な結果 (NaN のまま)
+    fn exact_op(&mut self, e: Eid) {
+        match self.ex(e) { E::Bin(_, x, y) => { self.exact(x); self.exact(y) } E::Un(_, x) => self.exact(x), _ => {} }
+        self.arith(e);
+    }
+    fn restore(&mut self, n: usize) { while self.saved.len() > n { let l = self.saved.pop().unwrap().1; self.ff(l) } }
+
+    /// 演算式を評価。num なら NaN→0 も行う
+    fn root(&mut self, e: Eid, cast: bool) {
+        let n = self.saved.len();
+        let own = self.ty(e) & NANT != 0;
+        if !self.kids_risky(e) {
+            self.raw(e);
+            if cast && own { self.nan0() }
+        } else {
+            let t = self.lf();
+            self.open(o::BLOCK, F64);
+            self.raw(e);
+            self.tee(t); self.get(t); self.get(t); self.op(o::F_EQ); self.u(o::BR_IF, 0); self.op(o::DROP);
+            self.exact_op(e);
+            if cast && own { self.nan0() }
+            self.end();
+            self.ff(t);
+        }
+        self.restore(n);
+    }
+
+    /// 正しい数値 (NaN にならない)
+    fn num(&mut self, e: Eid) {
+        if self.is_arith(e) { return self.root(e, true) }
+        match self.ex(e) {
+            E::Const(_) => self.raw(e),
+            E::ListGet(l, i) if self.num_item(e) => self.item(l, i, true),
+            _ => {
+                let t = self.ty(e);
+                if t == BOOL { self.bool(e); self.op(o::F_FROM_U) } else { self.val(e); self.cast(t) }
+            }
+        }
+    }
+    /// 値 (boxed)
+    fn val(&mut self, e: Eid) {
+        match self.ex(e) {
+            E::Const(v) => self.fc(v),
+            E::Var(v) => self.var_get(v),
+            E::OfVar(v) => {
+                if let Some(p) = self.prom_of(v) { if !self.ir.targets[self.ir.vars[v as usize].target as usize].cloneable { let l = self.prom[p].local; return self.get(l) } }
+                self.ic(0);
+                let x = &self.ir.vars[v as usize];
+                let a = self.env.targets[x.target as usize] + x.off;
+                self.fload(a)
+            }
+            E::Param(p) => self.param(p),
+            E::ListGet(l, i) => self.item(l, i, false),
+            E::ListLen(l) => { self.list_len(l); self.op(o::F_FROM_U) }
+            E::ListFind(l, x) => { self.list_addr(l); self.boxed(x); self.call(rid!("list_find")); self.op(o::F_FROM_I) }
+            E::ListText(l) => { self.list_addr(l); self.call(rid!("list_text")); self.op(o::F_BITS) }
+            E::Attr(a) => { self.get_target(); self.attr(a) }
+            E::OfAttr(t, a) => { let p = self.env.targets[t as usize]; self.ic(p as i32); self.attr(a) }
+            E::Call(p, a) => {
+                self.ic(0); self.fc(EMPTY); let r = self.env.ret; self.fstore(r);
+                if !self.ir.funcs[p as usize].yields { self.plain_call(p, a) }
+                self.ic(0); self.fload(r);
+            }
+            E::Rt(r, a) if RT[r as usize].2 != 'b' => {
+                self.rt_args(r, a);
+                self.call(r as u32);
+                match RT[r as usize].2 { 'v' => self.op(o::F_BITS), 'i' => self.op(o::F_FROM_I), _ => {} }
+            }
+            _ if self.is_arith(e) => self.root(e, false),
+            _ => { // 真偽値 → boxed
+                self.bool(e);
+                self.op(0xAD); // i64.extend_i32_u
+                self.op(0x42); sleb(&mut self.c, FALSE as i64);
+                self.op(0x84); self.op(o::F_BITS);
+            }
+        }
+    }
+    fn boxed(&mut self, e: Eid) {
+        if let E::Const(v) = self.ex(e) { self.op(0x42); return sleb(&mut self.c, v as i64) }
+        self.val(e);
+        self.op(o::I64_BITS)
+    }
+    fn rt_args(&mut self, r: u16, a: Args) {
+        let mut i = a.0;
+        for k in RT[r as usize].1.bytes() {
+            if k == b't' { self.get_target(); continue }
+            let e = self.ir.args[i as usize];
+            i += 1;
+            match k { b'n' => self.num(e), b'm' => if self.is_arith(e) { self.root(e, false) } else { self.num(e) }, b'b' => self.bool(e), _ => self.boxed(e) }
+        }
+    }
+
+    /// 添字 (i32) を評価。0 は「範囲外または要変換」
+    fn index(&mut self, i: Eid) {
+        if let E::Const(v) = self.ex(i) { if is_num(v) { return self.ic(f(v) as i32) } }
+        self.raw(i);
+        self.trunc();
+    }
+    fn index_slow(&mut self, i: Eid) {
+        // 添字の正確な値 (boxed)
+        if self.is_arith(i) { self.exact_op(i) }
+        else if let Some(&(_, l)) = self.saved.iter().rev().find(|s| s.0 == i) {
+            self.get(l);
+        } else { self.val(i) }
+        self.op(o::I64_BITS);
+    }
+    fn idx_risky(&self, i: Eid) -> bool {
+        // 文字列定数 "last" なども遅い経路へ
+        match self.ex(i) { E::Const(v) => !is_num(v), _ => self.risky(i) || self.ty(i) == STR }
+    }
+    fn item(&mut self, l: u32, i: Eid, as_num: bool) {
+        let n = self.saved.len();
+        let string_idx = matches!(self.ex(i), E::Const(v) if !is_num(v)) || (self.ty(i) == STR);
+        if string_idx {
+            self.list_addr(l); self.boxed(i);
+            if as_num { self.call(rid!("list_get_num")) } else { self.call(rid!("list_get")); self.op(o::F_BITS) }
+            return;
+        }
+        let x = self.li();
+        self.open(o::BLOCK, F64);
+        self.open(o::BLOCK, VOID);
+        self.index(i);
+        self.ic(1); self.op(o::I_SUB); self.tee(x);
+        self.list_len(l);
+        self.op(o::I_GEU); self.u(o::BR_IF, 0);
+        self.list_ptr(l); self.get(x); self.ic(3); self.op(o::I_SHL); self.op(o::I_ADD); self.fload(0);
+        self.u(o::BR, 1);
+        self.end();
+        if self.idx_risky(i) {
+            self.list_addr(l); self.index_slow(i);
+            if as_num { self.call(rid!("list_get_num")) } else { self.call(rid!("list_get")); self.op(o::F_BITS) }
+        } else { self.fc(if as_num { 0 } else { EMPTY }) }
+        self.end();
+        self.fi(x);
+        self.restore(n);
+    }
+
+    fn bool(&mut self, e: Eid) {
+        match self.ex(e) {
+            E::Const(v) => self.ic(to_bool(v) as i32),
+            E::Un(Un::Not, x) => { self.bool(x); self.op(o::I_EQZ) }
+            E::Bin(b @ (Bin::And | Bin::Or), x, y) => {
+                self.bool(x);
+                if self.cheap(y) { self.bool(y); self.op(if b == Bin::And { o::I_AND } else { o::I_OR }); return }
+                self.open(o::IF, I32);
+                if b == Bin::And { self.bool(y) } else { self.ic(1) }
+                self.op(o::ELSE);
+                if b == Bin::And { self.ic(0) } else { self.bool(y) }
+                self.end();
+            }
+            E::Bin(b @ (Bin::Eq | Bin::Lt), x, y) => self.cmp(b, x, y),
+            E::ListHas(l, x) => { self.list_addr(l); self.boxed(x); self.call(rid!("list_has")) }
+            E::Rt(r, a) if RT[r as usize].2 == 'b' => { self.rt_args(r, a); self.call(r as u32) }
+            _ => {
+                let t = self.ty(e);
+                self.val(e);
+                if t & (BOOL | STR) == 0 {
+                    // 0 と NaN は偽
+                    self.op(o::F_ABS); self.fc(0); self.op(o::F_GT);
+                } else { self.op(o::I64_BITS); self.call(rid!("tobool")) }
+            }
+        }
+    }
+    fn cheap(&self, e: Eid) -> bool {
+        match self.ex(e) {
+            E::Un(Un::Not, x) => self.cheap(x),
+            E::Bin(Bin::Eq | Bin::Lt, x, y) => {
+                let ok = |e| matches!(self.ex(e), E::Const(_) | E::Param(_) | E::Var(_) | E::Attr(Attr::Dir | Attr::Costume | Attr::RawX)) && self.ty(e) == NUM;
+                ok(x) && ok(y)
+            }
+            _ => false,
+        }
+    }
+    fn cmp(&mut self, b: Bin, x: Eid, y: Eid) {
+        let r = if b == Bin::Eq { rid!("eq") } else { rid!("lt") };
+        let (tx, ty) = (self.ty(x), self.ty(y));
+        if b == Bin::Eq {
+            for (c, z, tz) in [(x, y, ty), (y, x, tx)] {
+                if let E::Const(v) = self.ex(c) {
+                    let s = cmp_num(v);
+                    if s != s && is_str(v) && tz & NUM != 0 {
+                        let l = to_string(v).to_lowercase();
+                        if l == "infinity" || l == "-infinity" || l == "nan" { break }
+                        if tz & (BOOL | STR) == 0 { self.val(z); self.op(o::DROP); return self.ic(0) }
+                        // 数値なら必ず偽
+                        let t = self.lf();
+                        self.val(z); self.tee(t); self.get(t); self.op(o::F_EQ);
+                        self.open(o::IF, I32); self.ic(0); self.op(o::ELSE);
+                        self.get(t); self.op(o::I64_BITS); self.op(0x42); sleb(&mut self.c, v as i64); self.call(r);
+                        self.end();
+                        self.ff(t);
+                        return;
+                    }
+                }
+            }
+        }
+        let nonnum = |g: &Self, e: Eid, t: u8| t & NUM == 0 && !matches!(g.ex(e), E::Const(v) if cmp_num(v) == cmp_num(v));
+        if nonnum(self, x, tx) || nonnum(self, y, ty) { self.boxed(x); self.boxed(y); return self.call(r) }
+        let n = self.saved.len();
+        let safe = |g: &Self, e: Eid| match g.ex(e) { E::Const(_) => true, _ => (if g.is_arith(e) { !g.kids_risky(e) } else { true }) && g.ty(e) == NUM };
+        let (sx, sy) = (safe(self, x), safe(self, y));
+        let (a, c) = (self.lf(), self.lf());
+        if !(sx && sy) { self.open(o::BLOCK, I32) }
+        for (e, l, s) in [(x, a, sx), (y, c, sy)] {
+            if self.is_arith(e) || matches!(self.ex(e), E::Const(_)) { self.raw(e) } else { self.val(e) }
+            if !s || !(sx && sy) && b == Bin::Lt { self.tee(l) }
+        }
+        self.op(if b == Bin::Eq { o::F_EQ } else { o::F_LT });
+        if !(sx && sy) {
+            let q = self.li();
+            self.tee(q);
+            self.get(q);
+            if b == Bin::Lt { self.get(a); self.get(c); self.op(o::F_GE) } else {
+                if !sx { self.get(a); self.get(a); self.op(o::F_EQ) }
+                if !sy { self.get(c); self.get(c); self.op(o::F_EQ) }
+                if !sx && !sy { self.op(o::I_AND) }
+            }
+            self.op(o::I_OR);
+            self.u(o::BR_IF, 0);
+            self.op(o::DROP);
+            for (e, l) in [(x, a), (y, c)] {
+                if let E::Const(v) = self.ex(e) { self.op(0x42); sleb(&mut self.c, v as i64); continue }
+                if self.is_arith(e) { self.exact_op(e) } else if safe(self, e) && b == Bin::Eq { self.val_again(e) } else { self.get(l) }
+                self.op(o::I64_BITS);
+            }
+            self.call(r);
+            self.end();
+            self.fi(q);
+        }
+        self.ff(a); self.ff(c);
+        self.restore(n);
+    }
+    /// 副作用のない葉をもう一度読む
+    fn val_again(&mut self, e: Eid) { self.val(e) }
+
+    // ---- 文 ----
+
+    fn stmt_y(&self, i: u32) -> bool { self.coro && self.an.sy[i as usize] }
+
+    fn var_set(&mut self, v: u32, e: Eid) {
+        if let Some(p) = self.prom_of(v) {
+            self.val(e);
+            let l = self.prom[p].local;
+            if self.prom[p].through {
+                self.set(l);
+                let a = self.addr(v); self.get(l); self.fstore(a);
+            } else { self.set(l) }
+        } else {
+            let a = self.addr(v); self.val(e); self.fstore(a);
+        }
+        if self.ir.vars[v as usize].cloud { self.ic(v as i32); self.call(rid!("cloud")) }
+    }
+    fn flush(&mut self, only: Option<u32>) {
+        for i in 0..self.prom.len() {
+            let p = &self.prom[i];
+            if !p.dirty || p.through { continue }
+            if let Some(f) = only { if !has(&self.an.reads[f as usize], p.var) && !has(&self.an.writes[f as usize], p.var) { continue } }
+            let (v, l) = (p.var, p.local);
+            let a = self.addr(v); self.get(l); self.fstore(a);
+        }
+    }
+    fn reload(&mut self, f: u32) {
+        for i in 0..self.prom.len() {
+            let p = &self.prom[i];
+            let (v, l) = (p.var, p.local);
+            if self.ir.vars[v as usize].list || !has(&self.an.writes[f as usize], v) { continue }
+            let a = self.addr(v); self.fload(a); self.set(l);
+        }
+    }
+    /// 関数を抜ける。code: 状態機械の戻り値 (native では retires のとき 0/1)
+    fn leave(&mut self, code: i32) {
+        self.flush(None);
+        if self.ss != u32::MAX { let (s, l) = (self.env.shadow, self.ss); self.ic(0); self.get(l); self.istore(s) }
+        if self.coro { self.ic(code) } else if self.ir.funcs[self.f].retires { self.ic((code == 3) as i32) }
+        self.op(o::RETURN);
+    }
+    fn plain_call(&mut self, p: u32, a: Args) {
+        self.get_target_for(p);
+        for i in 0..a.1 { let e = self.ir.args[(a.0 + i) as usize]; self.val(e) }
+        // 引数の評価後に書き戻す
+        self.flush(Some(p));
+        self.c.push(0x10);
+        self.c.extend_from_slice(&func_index(p));
+        if self.ir.funcs[p as usize].retires {
+            self.open(o::IF, VOID);
+            // 呼び出し先が変えた変数は既にメモリにあるので、書き戻しで壊さないよう読み直す
+            self.reload(p);
+            self.leave(3);
+            self.end();
+        }
+        self.reload(p);
+    }
+    fn get_target_for(&mut self, _p: u32) { self.get_target() }
+    fn gc_check(&mut self) {
+        if self.ir.has_return { return }
+        let a = self.env.gc_flag;
+        self.ic(0); self.iload(a);
+        self.open(o::IF, VOID); self.call(rid!("gc")); self.end();
+    }
+
+    fn block(&mut self, b: Block, last: bool) {
+        for i in b.a..b.a + b.n {
+            let s = self.ir.st[i as usize];
+            let l = last && i + 1 == b.a + b.n;
+            if self.stmt_y(i) { self.ystmt(s, l) } else { self.stmt(s) }
+        }
+    }
+    fn stmt(&mut self, s: S) {
+        match s {
+            S::Set(v, e) => self.var_set(v, e),
+            S::Add(l, e) => {
+                if matches!(self.ex(e), E::Const(_) | E::Var(_) | E::Param(_)) || true {
+                    let (n, v, h) = (self.li(), self.lf(), self.li());
+                    self.val(e); self.set(v);
+                    self.list_addr(l); self.tee(h); self.iload(4); self.tee(n);
+                    self.get(h); self.iload(8); self.op(o::I_LTU);
+                    self.open(o::IF, VOID);
+                    self.get(h); self.iload(0); self.get(n); self.ic(3); self.op(o::I_SHL); self.op(o::I_ADD); self.get(v); self.fstore(0);
+                    self.get(h); self.get(n); self.ic(1); self.op(o::I_ADD); self.istore(4);
+                    self.op(o::ELSE);
+                    self.get(h); self.get(v); self.op(o::I64_BITS); self.call(rid!("list_add"));
+                    self.end();
+                    self.fi(n); self.ff(v); self.fi(h);
+                }
+            }
+            S::Del(l, e) => { self.list_addr(l); self.boxed(e); self.call(rid!("list_del")) }
+            S::Clear(l) => { self.list_addr(l); self.call(rid!("list_clear")) }
+            S::Ins(l, i, e) => { self.list_addr(l); self.boxed(i); self.boxed(e); self.call(rid!("list_ins")) }
+            S::Rep(l, i, e) => {
+                if self.ty(i) == STR || matches!(self.ex(i), E::Const(v) if !is_num(v)) {
+                    self.list_addr(l); self.boxed(i); self.boxed(e); return self.call(rid!("list_set"));
+                }
+                let n = self.saved.len();
+                let (x, v) = (self.li(), self.lf());
+                self.val(e); self.set(v);
+                self.index(i); self.ic(1); self.op(o::I_SUB); self.tee(x); self.list_len(l); self.op(o::I_LTU);
+                self.open(o::IF, VOID);
+                self.list_ptr(l); self.get(x); self.ic(3); self.op(o::I_SHL); self.op(o::I_ADD); self.get(v); self.fstore(0);
+                if self.idx_risky(i) {
+                    self.op(o::ELSE);
+                    self.list_addr(l); self.index_slow(i); self.get(v); self.op(o::I64_BITS); self.call(rid!("list_set"));
+                }
+                self.end();
+                self.fi(x); self.ff(v);
+                self.restore(n);
+            }
+            S::If(c, a, b) => {
+                if let E::Const(v) = self.ex(c) { return self.block(if to_bool(v) { a } else { b }, false) }
+                self.bool(c);
+                self.open(o::IF, VOID);
+                self.block(a, false);
+                if b.n > 0 { self.op(o::ELSE); self.block(b, false) }
+                self.end();
+            }
+            S::Repeat(c, b) => {
+                let n = self.lf();
+                self.num(c); self.round(); self.set(n);
+                let np = self.promote(b, None);
+                self.open(o::BLOCK, VOID);
+                self.get(n); self.fc(0); self.op(o::F_GT); self.op(o::I_EQZ); self.u(o::BR_IF, 0);
+                self.open(o::LOOP, VOID);
+                self.block(b, false);
+                self.backedge(b, None);
+                self.get(n); self.fc((-1f64).to_bits()); self.op(o::F_ADD); self.tee(n); self.fc(0); self.op(o::F_GT); self.u(o::BR_IF, 0);
+                self.end();
+                self.end();
+                self.demote(np);
+                self.ff(n);
+            }
+            S::While(c, b, _) => {
+                let np = self.promote(b, Some(c));
+                self.open(o::BLOCK, VOID);
+                self.open(o::LOOP, VOID);
+                if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.op(o::I_EQZ); self.u(o::BR_IF, 1) }
+                self.block(b, false);
+                self.backedge(b, Some(c));
+                self.u(o::BR, 0);
+                self.end();
+                self.end();
+                self.demote(np);
+            }
+            S::ForEach(v, c, b) => {
+                let n = self.lf();
+                self.fc(0); self.set(n);
+                self.open(o::BLOCK, VOID);
+                self.open(o::LOOP, VOID);
+                self.get(n); self.num(c); self.op(o::F_LT); self.op(o::I_EQZ); self.u(o::BR_IF, 1);
+                self.inc_foreach(v, n);
+                self.block(b, false);
+                self.backedge(b, Some(c));
+                self.u(o::BR, 0);
+                self.end();
+                self.end();
+                self.ff(n);
+            }
+            S::Call(p, a) => self.plain_call(p, a),
+            S::Return(e) => {
+                if let Some(e) = e { self.ic(0); self.val(e); let r = self.env.ret; self.fstore(r) }
+                self.leave(0)
+            }
+            S::StopAll => { self.flush(None); self.c.push(0x10); leb(&mut self.c, RT.len() as u32); self.leave(3) }
+            S::DeleteClone => {
+                self.flush(None);
+                self.get_target(); self.c.push(0x10); leb(&mut self.c, RT.len() as u32 + 1);
+                self.open(o::IF, VOID); self.leave(3); self.end();
+            }
+            S::Rt(r, a) => { if reads_all(r) { self.flush(None) } self.rt_args(r, a); self.call(r as u32) }
+            _ => {}
+        }
+    }
+    fn inc_foreach(&mut self, v: u32, n: u32) {
+        self.get(n); self.fc(1f64.to_bits()); self.op(o::F_ADD); self.set(n);
+        if let Some(p) = self.prom_of(v) { let l = self.prom[p].local; self.get(n); self.set(l); if self.prom[p].through { let a = self.addr(v); self.get(n); self.fstore(a) } }
+        else { let a = self.addr(v); self.get(n); self.fstore(a) }
+    }
+    fn backedge(&mut self, b: Block, c: Option<Eid>) {
+        if self.block_allocs(b) || c.map_or(false, |c| self.ex_allocs(c)) { self.gc_check() }
+    }
+    fn ex_allocs(&self, e: Eid) -> bool {
+        let mut r = match self.ex(e) { E::Rt(r, _) => RT[r as usize].2 == 'v', E::ListText(_) => true, E::Call(p, _) => self.ir.funcs[p as usize].allocs, _ => false };
+        each_child(self.ir, e, &mut |c| r = r || self.ex_allocs(c));
+        r
+    }
+    fn block_allocs(&self, b: Block) -> bool {
+        (b.a..b.a + b.n).any(|i| {
+            let s = self.ir.st[i as usize];
+            // 呼び出し先が割り当てるなら、その関数の入口で検査される
+            let mut r = stmt_blocks(s).iter().any(|&b| self.block_allocs(b));
+            stmt_exprs(self.ir, s, &mut |e| r = r || self.ex_allocs(e));
+            r
+        })
+    }
+
+    // ---- 変数のローカル昇格 ----
+
+    fn promote(&mut self, b: Block, cond: Option<Eid>) -> usize {
+        let start = self.prom.len();
+        let mut w: Vec<(u32, f64, bool, bool)> = Vec::new(); // var, 利得, 書く, リストの構造が変わる
+        let mut calls: Vec<(u32, f64)> = Vec::new();
+        let mut all_flush = 0.0;
+        if let Some(c) = cond { self.count_ex(c, 1.0, &mut w, &mut calls, &mut all_flush) }
+        self.count(b, 1.0, &mut w, &mut calls, &mut all_flush);
+        for (v, mut gain, wr, resized) in w {
+            if self.prom_of(v).is_some() { continue }
+            let x = &self.ir.vars[v as usize];
+            if x.cloud { continue }
+            if x.list {
+                if resized || calls.iter().any(|c| has(&self.an.writes[c.0 as usize], v)) { continue }
+            } else {
+                for c in &calls {
+                    let (r, wt) = (has(&self.an.reads[c.0 as usize], v), has(&self.an.writes[c.0 as usize], v));
+                    if wt { gain -= c.1 }
+                    if wr && (r || wt) { gain -= c.1 }
+                }
+                if wr { gain -= all_flush }
+            }
+            if gain <= 0.3 { continue }
+            let through = x.ty & STR != 0;
+            let a = self.addr(v);
+            if x.list {
+                let (p, n) = (self.li(), self.li());
+                self.iload(a); self.set(p);
+                let a = self.addr(v); self.iload(a + 4); self.set(n);
+                self.prom.push(Prom { var: v, local: p, len: n, dirty: false, through: false });
+            } else {
+                let l = self.lf();
+                self.fload(a); self.set(l);
+                self.prom.push(Prom { var: v, local: l, len: 0, dirty: wr, through });
+            }
+        }
+        start
+    }
+    fn demote(&mut self, start: usize) {
+        for i in start..self.prom.len() {
+            let p = &self.prom[i];
+            let (v, l, d) = (p.var, p.local, p.dirty && !p.through);
+            if d { let a = self.addr(v); self.get(l); self.fstore(a) }
+        }
+        while self.prom.len() > start {
+            let p = self.prom.pop().unwrap();
+            if self.ir.vars[p.var as usize].list { self.fi(p.local); self.fi(p.len) } else { self.ff(p.local) }
+        }
+    }
+    fn count_ex(&self, e: Eid, k: f64, w: &mut Vec<(u32, f64, bool, bool)>, calls: &mut Vec<(u32, f64)>, fl: &mut f64) {
+        match self.ex(e) {
+            E::Var(v) => bump(w, v, k, false, false),
+            E::ListGet(l, _) => bump(w, l, k * 2.0, false, false),
+            E::ListLen(l) => bump(w, l, k, false, false),
+            E::Call(p, _) => calls.push((p, k)),
+            E::Rt(r, _) if reads_all(r) => *fl += k,
+            _ => {}
+        }
+        each_child(self.ir, e, &mut |c| self.count_ex(c, k, w, calls, fl));
+    }
+    fn count(&self, b: Block, k: f64, w: &mut Vec<(u32, f64, bool, bool)>, calls: &mut Vec<(u32, f64)>, fl: &mut f64) {
+        for i in b.a..b.a + b.n {
+            let s = self.ir.st[i as usize];
+            let mut kk = k;
+            match s {
+                S::Set(v, _) => bump(w, v, k, true, false),
+                S::ForEach(v, ..) => { bump(w, v, k * 8.0, true, false); kk = k * 8.0 }
+                S::Rep(l, ..) => bump(w, l, k * 2.0, false, false),
+                S::Add(l, _) | S::Del(l, _) | S::Clear(l) | S::Ins(l, ..) => bump(w, l, 0.0, false, true),
+                S::Repeat(..) | S::While(..) => kk = k * 8.0,
+                S::If(..) => kk = k * 0.5,
+                S::Call(p, _) => calls.push((p, k)),
+                S::Rt(r, _) if reads_all(r) => *fl += k,
+                S::DeleteClone | S::StopAll => *fl += k * 0.01,
+                _ => {}
+            }
+            let ek = if matches!(s, S::While(..) | S::ForEach(..)) { kk } else { k };
+            stmt_exprs(self.ir, s, &mut |e| self.count_ex(e, ek, w, calls, fl));
+            for c in stmt_blocks(s) { self.count(c, kk, w, calls, fl) }
+        }
+    }
+
+    // ---- 状態機械 ----
+
+    fn label(&mut self) -> u32 { self.labels.push(u32::MAX); self.labels.len() as u32 - 1 }
+    fn bind(&mut self, l: u32) {
+        self.op(o::END);
+        self.labels[l as usize] = self.seg_starts.len() as u32;
+        self.seg_starts.push(self.c.len());
+    }
+    fn state_const(&mut self, l: u32) {
+        self.op(0x41);
+        self.fix_const.push((self.c.len(), l));
+        self.c.extend_from_slice(&[0x80, 0x80, 0]);
+    }
+    fn goto(&mut self, l: u32) {
+        self.state_const(l);
+        let s = self.st;
+        self.set(s);
+        self.op(o::BR);
+        self.fix_br.push((self.c.len(), self.seg_starts.len() as u32, self.depth));
+        self.c.extend_from_slice(&[0x80, 0x80, 0]);
+    }
+    fn yield_to(&mut self, l: u32, code: i32) {
+        self.get(0); self.state_const(l); self.istore(4);
+        self.ic(code); self.op(o::RETURN);
+    }
+    fn slot(&mut self) -> u32 { self.nslots += 1; (self.nslots - 1) * 8 }
+    fn unless_goto(&mut self, l: u32) { self.op(o::I_EQZ); self.open(o::IF, VOID); self.goto(l); self.end() }
+
+    fn loop_back(&mut self, top: u32) {
+        if self.ir.funcs[self.f].warp { self.goto(top) } else { self.yield_to(top, 1) }
+    }
+    fn ystmt(&mut self, s: S, last: bool) {
+        match s {
+            S::If(c, a, b) => {
+                let (l1, l2) = (self.label(), self.label());
+                self.bool(c);
+                self.unless_goto(l1);
+                self.block(a, last);
+                if b.n > 0 { self.goto(l2) }
+                self.bind(l1);
+                self.block(b, last);
+                self.bind(l2);
+            }
+            S::Repeat(c, b) => {
+                let (top, end, cont, n) = (self.label(), self.label(), self.label(), self.slot());
+                self.get(0); self.num(c); self.round(); self.fstore(n);
+                self.bind(top);
+                self.get(0); self.fload(n); self.fc(0); self.op(o::F_GT);
+                self.unless_goto(end);
+                self.cont.push(cont);
+                self.block(b, true);
+                self.cont.pop();
+                let dec = |g: &mut Self| { g.get(0); g.get(0); g.fload(n); g.fc((-1f64).to_bits()); g.op(o::F_ADD); g.fstore(n) };
+                dec(self);
+                self.loop_back(top);
+                self.bind(cont);
+                dec(self);
+                self.goto(top);
+                self.bind(end);
+            }
+            S::While(c, b, stuck) => {
+                let (top, end, cont) = (self.label(), self.label(), self.label());
+                self.bind(top);
+                if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.unless_goto(end) }
+                self.cont.push(cont);
+                self.block(b, true);
+                self.cont.pop();
+                if stuck && self.ir.funcs[self.f].warp {
+                    self.call(rid!("is_stuck"));
+                    self.open(o::IF, VOID); self.yield_to(top, 1); self.end();
+                }
+                self.loop_back(top);
+                self.bind(cont);
+                self.goto(top);
+                self.bind(end);
+            }
+            S::ForEach(v, c, b) => {
+                let (top, end, cont, n) = (self.label(), self.label(), self.label(), self.slot());
+                self.get(0); self.fc(0); self.fstore(n);
+                self.bind(top);
+                self.get(0); self.fload(n); self.num(c); self.op(o::F_LT);
+                self.unless_goto(end);
+                let l = self.lf();
+                self.get(0); self.fload(n); self.set(l);
+                self.inc_foreach(v, l);
+                self.get(0); self.get(l); self.fstore(n);
+                self.ff(l);
+                self.cont.push(cont);
+                self.block(b, true);
+                self.cont.pop();
+                self.loop_back(top);
+                self.bind(cont);
+                self.goto(top);
+                self.bind(end);
+            }
+            S::Wait(e) => {
+                let (top, end, s, d) = (self.label(), self.label(), self.slot(), self.slot());
+                self.get(0); self.fc(0); self.fc(1000f64.to_bits()); self.num(e); self.op(o::F_MUL); self.op(0xA5); self.fstore(d);
+                self.get(0); self.call(rid!("wait_begin")); self.fstore(s);
+                if !self.ir.funcs[self.f].warp { self.yield_to(top, 1) }
+                self.bind(top);
+                self.call(rid!("now")); self.get(0); self.fload(s); self.op(o::F_SUB); self.get(0); self.fload(d); self.op(o::F_LT);
+                self.unless_goto(end);
+                self.yield_to(top, 1);
+                self.bind(end);
+            }
+            S::WaitUntil(c) => {
+                let (top, end) = (self.label(), self.label());
+                self.bind(top);
+                self.bool(c); self.op(o::I_EQZ);
+                self.unless_goto(end);
+                self.yield_to(top, 1);
+                self.bind(end);
+            }
+            S::Poll(r, a) => {
+                let (top, end) = (self.label(), self.label());
+                self.rt_args(r, a); self.call(r as u32);
+                self.unless_goto(end);
+                self.yield_to(top, 1);
+                self.bind(top);
+                self.get_target(); self.call(rid!("poll"));
+                self.unless_goto(end);
+                self.yield_to(top, 1);
+                self.bind(end);
+            }
+            S::Promise(r, a) => {
+                let (top, end) = (self.label(), self.label());
+                self.rt_args(r, a); self.call(r as u32);
+                self.unless_goto(end);
+                self.yield_to(top, 1);
+                self.bind(top);
+                if last { if let Some(&c) = self.cont.last() { self.goto(c) } }
+                self.bind(end);
+            }
+            S::Call(p, a) => {
+                let after = self.label();
+                let mut ls = Vec::new();
+                for i in 0..a.1 { let e = self.ir.args[(a.0 + i) as usize]; let l = self.lf(); self.val(e); self.set(l); ls.push(l) }
+                self.get(0); self.state_const(after); self.istore(4);
+                let recursive = p as usize == self.f && !self.ir.funcs[self.f].warp;
+                let fp = self.li();
+                // テーブル番号。スロット数は後から実行時に引く
+                self.ic((self.table + p) as i32); self.ic(p as i32); self.call(rid!("push")); self.set(fp);
+                for (i, l) in ls.into_iter().enumerate() { self.get(fp); self.get(l); self.fstore(16 + 8 * i as u32); self.ff(l) }
+                self.fi(fp);
+                self.ic(if recursive { 1 } else { 2 }); self.op(o::RETURN);
+                self.bind(after);
+            }
+            _ => self.stmt(s),
+        }
+    }
+}
+fn bump(w: &mut Vec<(u32, f64, bool, bool)>, v: u32, k: f64, wr: bool, rs: bool) {
+    if let Some(x) = w.iter_mut().find(|x| x.0 == v) { x.1 += k; x.2 |= wr; x.3 |= rs } else { w.push((v, k, wr, rs)) }
+}
+/// 関数番号 (固定長LEB)
+fn func_index(p: u32) -> [u8; 5] { leb5(RT.len() as u32 + 2 + p) }
+fn leb5(n: u32) -> [u8; 5] { [n as u8 | 128, (n >> 7) as u8 | 128, (n >> 14) as u8 | 128, (n >> 21) as u8 | 128, (n >> 28) as u8] }
+fn leb3(n: u32) -> [u8; 3] { [n as u8 | 128, (n >> 7) as u8 | 128, (n >> 14) as u8] }
+
+fn section(out: &mut Vec<u8>, id: u8, body: Vec<u8>) { out.push(id); leb(out, body.len() as u32); out.extend(body) }
+
+pub struct Output { pub wasm: Vec<u8>, pub slots: Vec<u32> }
+
+/// 全関数を生成。table: 関数テーブルの開始位置
+pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
+    // 型: 0=(i32 i32)->i32 状態機械, 以降は必要に応じて
+    let mut types: Vec<Vec<u8>> = vec![vec![0x60, 2, I32, I32, 1, I32]];
+    let mut type_of = |t: Vec<u8>| -> u32 { types.iter().position(|x| *x == t).unwrap_or_else(|| { types.push(t); types.len() - 1 }) as u32 };
+    let mut imports = Vec::new();
+    let mut imp = |imports: &mut Vec<u8>, name: &str, t: u32| { imports.extend_from_slice(b"\x01r"); leb(imports, name.len() as u32); imports.extend_from_slice(name.as_bytes()); imports.push(0); leb(imports, t) };
+    leb(&mut imports, RT.len() as u32 + 4);
+    for (name, args, ret, _) in RT {
+        let mut t = vec![0x60, args.len() as u8];
+        t.extend(args.bytes().map(|c| match c { b't' | b'i' | b'b' => I32, b'v' => I64, _ => F64 }));
+        match ret { ' ' => t.push(0), 'v' => t.extend([1, I64]), 'b' | 'i' => t.extend([1, I32]), _ => t.extend([1, F64]) }
+        let t = type_of(t);
+        imp(&mut imports, name, t);
+    }
+    let t = type_of(vec![0x60, 0, 0]); imp(&mut imports, "stop_all", t);
+    let t = type_of(vec![0x60, 1, I32, 1, I32]); imp(&mut imports, "delete_clone", t);
+    imports.extend_from_slice(b"\x01r\x06memory\x02\x00\x01");
+    imports.extend_from_slice(b"\x01r\x05table\x01\x70\x00\x01");
+
+    let mut funcs = Vec::new();
+    let mut code = Vec::new();
+    let nf = ir.funcs.len();
+    let npred = ir.hats.iter().filter(|h| h.pred.is_some()).count();
+    leb(&mut funcs, (nf + npred) as u32);
+    leb(&mut code, (nf + npred) as u32);
+    let mut slots = Vec::with_capacity(nf);
+    let mut g = G {
+        ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
+        coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
+    };
+    let finish = |g: &G, code: &mut Vec<u8>, head: &[u8]| {
+        let mut l = Vec::new();
+        let mut runs: Vec<(u32, u8)> = Vec::new();
+        for &t in &g.locals { match runs.last_mut() { Some(r) if r.1 == t => r.0 += 1, _ => runs.push((1, t)) } }
+        leb(&mut l, runs.len() as u32);
+        for (n, t) in runs { leb(&mut l, n); l.push(t) }
+        leb(code, (l.len() + head.len() + g.c.len()) as u32);
+        code.extend_from_slice(&l); code.extend_from_slice(head); code.extend_from_slice(&g.c);
+    };
+    let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
+        g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
+        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear();
+    };
+    for f in 0..nf {
+        let fun = &ir.funcs[f];
+        if fun.yields {
+            leb(&mut funcs, 0);
+            reset(&mut g, f, 2, true);
+            g.nslots = 2 + fun.nparams;
+            g.st = g.li();
+            g.block(fun.body, false);
+            g.leave(0);
+            g.op(o::END); // 最後の区間の loop を閉じる
+            g.op(0x00);
+            g.op(o::END);
+            // 先頭の分岐表を作り、ジャンプ先を埋める
+            let n = g.seg_starts.len() as u32; // 区間0の後ろにある区間の数
+            let segs = std::mem::take(&mut g.labels);
+            for &(at, l) in &g.fix_const { let s = leb3(segs[l as usize] + 1); g.c[at..at + 3].copy_from_slice(&s) }
+            for &(at, seg, d) in &g.fix_br { let s = leb3(d + n - seg); g.c[at..at + 3].copy_from_slice(&s) }
+            let mut head = Vec::new();
+            head.extend_from_slice(&[0x20, 0, 0x28, 2, 4, 0x21]); leb(&mut head, g.st);
+            head.extend_from_slice(&[o::LOOP, VOID]);
+            for _ in 0..n + 1 { head.extend_from_slice(&[o::BLOCK, VOID]) }
+            head.push(0x20); leb(&mut head, g.st);
+            head.push(0x0E); leb(&mut head, n);
+            for i in 0..=n { leb(&mut head, i) }
+            head.push(o::END);
+            finish(&g, &mut code, &head);
+            slots.push(g.nslots);
+        } else {
+            let mut t = vec![0x60];
+            leb(&mut t, 1 + fun.nparams);
+            t.push(I32);
+            t.extend(std::iter::repeat(F64).take(fun.nparams as usize));
+            if fun.retires { t.extend([1, I32]) } else { t.push(0) }
+            leb(&mut funcs, type_of(t));
+            reset(&mut g, f, 1 + fun.nparams, false);
+            if fun.allocs && !ir.has_return {
+                let strs: Vec<u32> = (0..fun.nparams).filter(|&i| fun.params[i as usize] & STR != 0).collect();
+                if !strs.is_empty() {
+                    let s = g.li();
+                    g.ss = s;
+                    g.ic(0); g.iload(env.shadow); g.set(s);
+                    for (k, &p) in strs.iter().enumerate() { g.get(s); g.get(1 + p); g.fstore(k as u32 * 8) }
+                    g.ic(0); g.get(s); g.ic(strs.len() as i32 * 8); g.op(o::I_ADD); g.istore(env.shadow);
+                }
+                g.gc_check();
+            }
+            g.block(fun.body, false);
+            g.leave(0);
+            g.op(o::END);
+            finish(&g, &mut code, &[]);
+            slots.push(0);
+        }
+    }
+    let pt = type_of(vec![0x60, 1, I32, 1, I32]);
+    for h in &ir.hats {
+        if let Some(p) = h.pred {
+            leb(&mut funcs, pt);
+            reset(&mut g, h.func as usize, 1, false);
+            g.bool(p);
+            g.op(o::END);
+            finish(&g, &mut code, &[]);
+        }
+    }
+    let mut out = b"\0asm\x01\0\0\0".to_vec();
+    let mut ts = Vec::new();
+    leb(&mut ts, types.len() as u32);
+    for t in types { ts.extend(t) }
+    section(&mut out, 1, ts);
+    section(&mut out, 2, imports);
+    section(&mut out, 3, funcs);
+    let mut el = vec![1, 0, 0x41];
+    sleb(&mut el, table as i64);
+    el.push(o::END);
+    leb(&mut el, (nf + npred) as u32);
+    for i in 0..(nf + npred) as u32 { leb(&mut el, RT.len() as u32 + 2 + i) }
+    section(&mut out, 9, el);
+    section(&mut out, 10, code);
+    Output { wasm: out, slots }
+}
