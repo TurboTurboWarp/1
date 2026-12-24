@@ -104,6 +104,8 @@ struct G<'a, 'b> {
     // 状態機械
     seg_starts: Vec<usize>, labels: Vec<u32>, fix_br: Vec<(usize, u32, u32)>, fix_const: Vec<(usize, u32)>, st: u32,
     nslots: u32, cont: Vec<u32>, table: u32,
+    /// 展開中の手続き: (引数のローカル, 抜けるときのブロック深さ)
+    inl: Vec<(Vec<u32>, u32, usize)>, inl_f: Vec<usize>, budget: u32,
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
 }
 
@@ -111,7 +113,9 @@ pub struct Analysis {
     pub sy: Vec<bool>, // 文が yield するか
     pub reads: Vec<Vec<u64>>, pub writes: Vec<Vec<u64>>,
     pub items: Vec<Vec<u64>>, // 要素の置き換えも含めて変わるリスト
-    pub canon: Vec<u32>, pub deps: Vec<u64>, pub has_random: bool,
+    pub canon: Vec<u32>, pub deps: Vec<u64>, pub has_param: Vec<bool>,
+    /// 呼び出し箇所に展開する手続きと、その大きさ
+    pub inline: Vec<bool>, pub size: Vec<u32>, pub has_random: bool,
 }
 #[inline(always)]
 fn has(s: &[u64], i: u32) -> bool { s[i as usize / 64] >> (i % 64) & 1 == 1 }
@@ -321,7 +325,7 @@ pub fn analyze(ir: &mut Ir) -> Analysis {
     }
     // yield / retire / alloc / 読み書き集合
     let words = ir.vars.len() / 64 + 1;
-    let mut an = Analysis { sy: vec![false; ir.st.len()], reads: vec![vec![0; words]; nf], writes: vec![vec![0; words]; nf], items: vec![vec![0; words]; nf], canon: Vec::new(), deps: Vec::new(), has_random: false };
+    let mut an = Analysis { sy: vec![false; ir.st.len()], reads: vec![vec![0; words]; nf], writes: vec![vec![0; words]; nf], items: vec![vec![0; words]; nf], canon: Vec::new(), deps: Vec::new(), has_param: Vec::new(), inline: Vec::new(), size: Vec::new(), has_random: false };
     let mut calls: Vec<Vec<u32>> = vec![Vec::new(); nf];
     for f in 0..nf {
         let (mut ret, mut al) = (false, false);
@@ -389,6 +393,22 @@ pub fn analyze(ir: &mut Ir) -> Analysis {
         if !changed { break }
     }
     canonicalize(ir, &mut an);
+    // 展開する手続きを選ぶ
+    let mut sites = vec![0u32; nf];
+    for f in 0..nf {
+        let mut n = 0;
+        let mut stack: Vec<Eid> = Vec::new();
+        for &si in &flat[f] {
+            n += 1;
+            if let S::Call(p, _) = ir.st[si as usize] { sites[p as usize] += 1; n += 2 }
+            stmt_exprs(ir, ir.st[si as usize], &mut |e| stack.push(e));
+            while let Some(e) = stack.pop() { n += 1; each_child(ir, e, &mut |c| stack.push(c)) }
+        }
+        an.size.push(n);
+    }
+    for (f, x) in ir.funcs.iter().enumerate() {
+        an.inline.push(x.proc && !x.yields && !x.retires && !x.allocs && !ir.has_return && (an.size[f] <= 90 || sites[f] == 1 && an.size[f] <= 500));
+    }
     an
 }
 
@@ -419,7 +439,12 @@ fn canonicalize(ir: &Ir, an: &mut Analysis) {
         };
         let n = map.len() as u32;
         let id = *map.entry(k).or_insert(n);
-        if id == n { an.deps.push(dep) }
+        if id == n {
+            an.deps.push(dep);
+            let hp = |x: Eid| an.has_param[an.canon[x as usize] as usize];
+            let p = match e { E::Param(_) => true, E::Bin(_, x, y) => hp(x) || hp(y), E::Un(_, x) | E::ListGet(_, x) => hp(x), _ => false };
+            an.has_param.push(p);
+        }
         an.canon[i] = id;
     }
 }
@@ -621,6 +646,7 @@ impl G<'_, '_> {
         self.keep(k, 0);
     }
     fn param(&mut self, p: u32) {
+        if let Some(i) = self.inl.last() { let l = i.0[p as usize]; return self.get(l) }
         if self.coro { self.get(0); self.fload(16 + 8 * p) } else { self.get(1 + p) }
     }
     fn list_ptr(&mut self, l: u32) {
@@ -1153,8 +1179,9 @@ impl G<'_, '_> {
         }
         if self.ir.vars[v as usize].cloud { self.ic(v as i32); self.call(rid!("cloud")) }
     }
-    fn flush(&mut self, only: Option<u32>) {
-        for i in 0..self.prom.len() {
+    fn flush(&mut self, only: Option<u32>) { self.flush_from(0, only) }
+    fn flush_from(&mut self, from: usize, only: Option<u32>) {
+        for i in from..self.prom.len() {
             let p = &self.prom[i];
             if !p.dirty || p.through { continue }
             if let Some(f) = only { if !has(&self.an.reads[f as usize], p.var) && !has(&self.an.writes[f as usize], p.var) { continue } }
@@ -1177,7 +1204,45 @@ impl G<'_, '_> {
         if self.coro { self.ic(code) } else if self.ir.funcs[self.f].retires { self.ic((code == 3) as i32) }
         self.op(o::RETURN);
     }
+    fn can_inline(&self, p: u32) -> bool {
+        self.an.inline[p as usize] && self.f != p as usize && !self.inl_f.contains(&(p as usize)) && self.inl.len() < 6 && self.budget >= self.an.size[p as usize]
+    }
+    fn inline_call(&mut self, p: u32, a: Args) {
+        self.budget -= self.an.size[p as usize];
+        let mut ls = Vec::new();
+        for i in 0..a.1 { self.arg(p, a, i); let l = self.lf(); self.set(l); ls.push(l) }
+        self.kill_params();
+        let body = self.ir.funcs[p as usize].body;
+        let early = self.has_return(body);
+        let base = if early { self.enter() } else { Vec::new() };
+        if early { self.open(o::BLOCK, VOID) }
+        self.inl.push((ls, self.depth, self.prom.len()));
+        self.inl_f.push(self.f);
+        let f = std::mem::replace(&mut self.f, p as usize);
+        self.block(body, false);
+        self.f = f;
+        self.inl_f.pop();
+        let ls = self.inl.pop().unwrap().0;
+        if early {
+            self.end();
+            self.rejoin(&base);
+            self.exit();
+            // 途中で抜けた場合に古くなり得るものを捨てる
+            let m = self.callee_mask(p);
+            self.kill(m);
+        }
+        self.kill_params();
+        for l in ls { self.ff(l) }
+    }
+    fn kill_params(&mut self) {
+        let mut i = 0;
+        while i < self.avail.len() { if self.an.has_param[self.avail[i].key as usize] { let a = self.avail.remove(i); self.drop_av(a) } else { i += 1 } }
+    }
+    fn has_return(&self, b: Block) -> bool {
+        (b.a..b.a + b.n).any(|i| { let s = self.ir.st[i as usize]; matches!(s, S::Return(_)) || stmt_blocks(s).iter().any(|&c| self.has_return(c)) })
+    }
     fn plain_call(&mut self, p: u32, a: Args) {
+        if self.can_inline(p) { return self.inline_call(p, a) }
         self.get_target_for(p);
         for i in 0..a.1 { self.arg(p, a, i) }
         // 引数の評価後に書き戻す
@@ -1339,6 +1404,7 @@ impl G<'_, '_> {
                 self.ff(n);
             }
             S::Call(p, a) => self.plain_call(p, a),
+            S::Return(_) if !self.inl.is_empty() => { let &(_, d, from) = self.inl.last().unwrap(); self.flush_from(from, None); let n = self.depth - d; self.u(o::BR, n) }
             S::Return(e) => {
                 if let Some(e) = e { self.ic(0); self.val(e); let r = self.env.ret; self.fstore(r) }
                 self.leave(0)
@@ -1412,6 +1478,8 @@ impl G<'_, '_> {
             } else {
                 let l = self.lf();
                 self.fload(a); self.set(l);
+                // 呼び出しのつもりで数えた手続きが展開されることもあるので、その書き込みも考慮する
+                let wr = wr || calls.iter().any(|c| has(&self.an.writes[c.0 as usize], v));
                 self.prom.push(Prom { var: v, local: l, len: 0, dirty: wr, through });
             }
         }
@@ -1440,7 +1508,8 @@ impl G<'_, '_> {
         }
         each_child(self.ir, e, &mut |c| self.count_ex(c, k, w, calls, fl));
     }
-    fn count(&self, b: Block, k: f64, w: &mut Vec<(u32, f64, bool, bool)>, calls: &mut Vec<(u32, f64)>, fl: &mut f64) {
+    fn count(&self, b: Block, k: f64, w: &mut Vec<(u32, f64, bool, bool)>, calls: &mut Vec<(u32, f64)>, fl: &mut f64) { self.count_d(b, k, w, calls, fl, 0) }
+    fn count_d(&self, b: Block, k: f64, w: &mut Vec<(u32, f64, bool, bool)>, calls: &mut Vec<(u32, f64)>, fl: &mut f64, depth: u32) {
         for i in b.a..b.a + b.n {
             let s = self.ir.st[i as usize];
             let mut kk = k;
@@ -1451,6 +1520,7 @@ impl G<'_, '_> {
                 S::Add(l, _) | S::Del(l, _) | S::Clear(l) | S::Ins(l, ..) => bump(w, l, 0.0, false, true),
                 S::Repeat(..) | S::While(..) => kk = k * 8.0,
                 S::If(..) => kk = k * 0.5,
+                S::Call(p, _) if self.can_inline(p) && depth < 4 => self.count_d(self.ir.funcs[p as usize].body, k, w, calls, fl, depth + 1),
                 S::Call(p, _) => calls.push((p, k)),
                 S::Rt(r, _) if reads_all(r) => *fl += k,
                 S::DeleteClone | S::StopAll => *fl += k * 0.01,
@@ -1458,7 +1528,7 @@ impl G<'_, '_> {
             }
             let ek = if matches!(s, S::While(..) | S::ForEach(..)) { kk } else { k };
             stmt_exprs(self.ir, s, &mut |e| self.count_ex(e, ek, w, calls, fl));
-            for c in stmt_blocks(s) { self.count(c, kk, w, calls, fl) }
+            for c in stmt_blocks(s) { self.count_d(c, kk, w, calls, fl, depth) }
         }
     }
 
@@ -1661,6 +1731,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
+        inl: Vec::new(), inl_f: Vec::new(), budget: 0,
         avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(),
     };
     let finish = |g: &G, code: &mut Vec<u8>, head: &[u8]| {
@@ -1674,7 +1745,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     };
     let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
         g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
-        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear();
+        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500;
     };
     for f in 0..nf {
         let fun = &ir.funcs[f];
