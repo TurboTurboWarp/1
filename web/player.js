@@ -21,6 +21,7 @@ export class Player {
         const {costumes, sounds, width, height} = c.info;
         p.width = width; p.height = height; p.pointer = [0, 0];
         const r = p.renderer = new Renderer(canvas, width, height);
+        r.exact = c.info.colors;
         const cache = new Map();
         await Promise.all(costumes.map(async (info, i) => {
             const key = `${info.file} ${info.x} ${info.y} ${info.res}`;
@@ -51,7 +52,7 @@ export class Player {
             js_pen_read: at => r().penRead(c().u8, at >>> 0),
             js_pen_lines: (at, n) => r().penLines(c().f32, at, n),
             js_pen_clear: () => r().penClear(),
-            js_pen_stamp: (at, l, right, b, t) => r().penStamp(c().f32, at >>> 2, l, right, b, t),
+            js_pen_stamps: (at, n) => r().penStamps(c().f32, at >>> 2, n),
             js_bubble: (id, think, at, n, right, size) => {
                 const s = r().bubble(id, c().text(at, n), think, right);
                 new Float64Array(c().memory.buffer, size >>> 0, 2).set(s);

@@ -10,6 +10,7 @@ mod ir;
 mod json;
 mod list;
 mod math;
+mod memo;
 mod rt;
 mod value;
 
@@ -161,7 +162,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         size: std::mem::offset_of!(Target, size) as u32, volume: std::mem::offset_of!(Target, volume) as u32, costume: std::mem::offset_of!(Target, costume) as u32,
     };
     let env = codegen::Env {
-        gc_flag: &raw const GC_FLAG as u32, shadow: &raw const SHADOW_PTR as u32, ret: &raw const RET as u32,
+        gc_flag: &raw const GC_FLAG as u32, shadow: &raw const SHADOW_PTR as u32, ret: &raw const RET as u32, args: &raw const memo::ARGS as u32,
         targets: r.targets.iter().map(|&t| t as u32).collect(), off,
     };
     unsafe { js_mark(3) }
@@ -177,7 +178,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     }
     info.push_str("],\"sprites\":[");
     for (i, s) in r.sprites.iter().enumerate() { if i > 0 { info.push(',') } esc(&mut info, &s.name) }
-    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
+    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"colors\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching_color" | "color_touching"))), codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
     unsafe { INFO = info }

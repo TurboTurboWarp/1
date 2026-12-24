@@ -31,7 +31,11 @@ const find = () => {
     const s = path.join(d, v, fs.readdirSync(path.join(d, v))[0]);
     return path.join(s, 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
 };
-const browser = await puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]});
+const launch = () => puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]});
+
+let browser = await launch();
+// この作品は60フレーム台で TurboWarp の1フレームが数分になる
+const LIMIT = {1236379243: 60};
 
 const run = async (fn, id, opt) => {
     const page = await browser.newPage();
@@ -51,7 +55,11 @@ const run = async (fn, id, opt) => {
         profile.samples.forEach((s, i) => t.set(at.get(s), (t.get(at.get(s)) || 0) + profile.timeDeltas[i] / 1000));
         for (const [k, v] of [...t].sort((a, b) => b[1] - a[1]).slice(0, 14)) console.log(`  ${v.toFixed(1).padStart(8)}ms ${k}`);
         return res;
-    } catch (e) { return {error: String(e.message).split('\n')[0], logs}; } finally { page.close().catch(() => {}); }
+    } catch (e) {
+        // 終わらないページは閉じられず、後の計測まで遅くする
+        if (/timed out/.test(e.message) && jobs === 1) { browser.process().kill('SIGKILL'); browser = await launch(); }
+        return {error: String(e.message).split('\n')[0], logs};
+    } finally { page.close().catch(() => {}); }
 };
 
 /** 最初に食い違った場所 */
@@ -80,9 +88,9 @@ fs.mkdirSync('bench/out', {recursive: true});
 await Promise.all(Array.from({length: jobs}, async () => {
     while (queue.length) {
         const id = queue.shift();
-        const a = await run('runReference', id, {frames, budget, verify, shot});
+        const a = await run('runReference', id, {frames: Math.min(frames, LIMIT[id] || frames), budget, verify, shot});
         const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot, warm, rehearse});
-        const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, rehearsed: b.rehearsed, error: b.error, refError: a.error, logs: b.logs};
+        const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, rehearsed: b.rehearsed, hits: b.hits, error: b.error, refError: a.error, logs: b.logs};
         if (!a.error && !b.error && verify) r.diff = compare(a, b, a.names);
         if (shot) for (const [n, x] of [['tw', a], ['ttw', b]]) if (x.shot) fs.writeFileSync(`bench/out/${id}-${n}.png`, Buffer.from(x.shot.split(',')[1], 'base64'));
         if (a.pen && b.pen) {

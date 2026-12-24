@@ -2,6 +2,7 @@
 use crate::draw::*;
 use crate::ir::{self, HatKind};
 use crate::list::List;
+use crate::memo;
 use crate::value::*;
 use std::alloc::Layout;
 use std::cell::{RefCell, UnsafeCell};
@@ -16,8 +17,8 @@ extern "C" {
     pub fn js_pen_read(ptr: u32);
     fn js_pen_lines(ptr: u32, n: u32);
     fn js_pen_clear();
-    /// item: draw list と同じ形式の1件
-    fn js_pen_stamp(item: u32, l: f64, r: f64, b: f64, t: f64);
+    /// items: draw list と同じ形式の20個の数に、描く範囲 (左 右 下 上) を足した STAMP_LEN 個ずつ
+    fn js_pen_stamps(items: u32, n: u32);
     fn js_play(sound: u32, target: u32, volume: f64, pitch: f64, pan: f64) -> f64;
     fn js_sound(cmd: u32, target: u32, volume: f64, pitch: f64, pan: f64);
     fn js_note(kind: u32, a: f64, b: f64, volume: f64, inst: f64);
@@ -28,6 +29,8 @@ extern "C" {
     fn js_cloud(var: u32);
     fn js_debug(ptr: u32, len: u32);
     fn js_trace(n: f64);
+    /// 計測用の時計 (ms)。結果には影響させない
+    pub fn js_perf() -> f64;
     /// コンパイルの段階の区切り (計測用)
     pub fn js_mark(stage: u32);
 }
@@ -80,7 +83,7 @@ pub struct Rt {
     /// 当たり判定用のポインタ位置。最初の移動までは画面左上
     point: Option<(f64, f64)>, tempo: f64, usage: u32,
     ask: Vec<(V, Th, *mut Target, bool)>,
-    pub pen_used: bool, pub pen_dirty: bool, pub pen_skin: Skin, pub pen_draw: Draw, lines: Vec<f32>,
+    pub pen_used: bool, pub pen_dirty: bool, pen_touched: bool, pub pen_skin: Skin, pub pen_draw: Draw, lines: Vec<f32>, stamps: Vec<f32>,
     pub cfg: Cfg,
     pub hash: u32, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4],
 }
@@ -114,8 +117,9 @@ fn rand32() -> u32 {
 pub fn random() -> f64 { let a = rand32() >> 5; let b = rand32() >> 6; (a as f64 * 67108864.0 + b as f64) / 9007199254740992.0 }
 
 /// 検証用ハッシュ (JS側の実装と同じ)
-fn hash_f(n: f64) {
+pub fn hash_f(n: f64) {
     let r = rt();
+    if memo::recording() { memo::log_trace(n) }
     unsafe { js_trace(n + 0.0) }
     let b = (n + 0.0).to_bits();
     for w in [b as u32, (b >> 32) as u32] { r.hash = (r.hash ^ w).wrapping_mul(0x9E37_79B1).rotate_left(13) }
@@ -157,7 +161,7 @@ pub fn init() {
             threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
             redraw: false, over: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
             answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), point: None, tempo: 60.0, usage: 0, ask: Vec::new(),
-            pen_used: false, pen_dirty: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
+            pen_used: false, pen_dirty: false, pen_touched: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), stamps: Vec::new(), cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
         });
     }
 }
@@ -531,6 +535,7 @@ pub extern "C" fn gc() {
         while p < SHADOW_PTR { mark(*(p as *const V)); p += 8 }
         for v in [r.answer, r.username, r.last_key, RET] { mark(v) }
         for &k in &r.keys { mark(k) }
+        memo::mark_all();
         for a in &r.ask { mark(a.0) }
     }
     sweep();
@@ -899,6 +904,7 @@ extern "C" fn set_username(p: u32, n: u32) { rt().username = text_in(p, n) }
 extern "C" fn on_key(p: u32, n: u32, down: u32) {
     let r = rt();
     let raw = text_in(p, n);
+    unsafe { memo::INPUT += 1 }
     let name = to_string(raw);
     let k = if name.encode_utf16().count() == 1 { string(&name.to_uppercase()) } else { raw };
     if down != 0 {
@@ -913,6 +919,7 @@ extern "C" fn on_key(p: u32, n: u32, down: u32) {
 extern "C" fn on_mouse(x: f64, y: f64, down: u32, inside: u32) {
     let r = rt();
     let was = r.mouse.2;
+    if r.mouse != (x, y, down != 0) { unsafe { memo::INPUT += 1 } }
     r.mouse = (x, y, down != 0);
     r.point = Some((x, y));
     for i in 0..r.targets.len() {
@@ -960,19 +967,62 @@ fn pen_line(t: &Target, x0: f64, y0: f64, x1: f64, y1: f64) {
     let (dx, dy) = (x1 - x0, y1 - y0);
     let c = &t.pen.rgba;
     let l = [c[0], c[1], c[2], c[3], t.pen.size as f32, (dx * dx + dy * dy).sqrt() as f32, x0 as f32, -y0 as f32, dx as f32, -dy as f32];
+    if !r.stamps.is_empty() { flush_stamps() }
     unsafe {
         let n = r.lines.len();
         std::ptr::copy_nonoverlapping(l.as_ptr(), r.lines.as_mut_ptr().add(n), 10);
         r.lines.set_len(n + 10);
-        if n + 10 == LINE_CAP { flush_pen() }
+        if n + 10 == LINE_CAP { flush_lines() }
     }
-    r.pen_used = true; r.pen_dirty = true; r.redraw = true;
+    r.pen_used = true; r.pen_dirty = true; r.pen_touched = true; r.redraw = true;
 }
-pub fn flush_pen() {
+const STAMP_LEN: usize = 24;
+/// 溜めたスタンプを描く。線とスタンプの一方しか溜まっていないので、順序は保たれる
+#[inline(never)]
+fn flush_stamps() {
+    let r = rt();
+    if memo::recording() { memo::log_pen(true) }
+    unsafe { js_pen_stamps(r.stamps.as_ptr() as u32, (r.stamps.len() / STAMP_LEN) as u32) }
+    r.stamps.clear();
+}
+fn flush_lines() {
     let r = rt();
     if r.lines.is_empty() { return }
+    if memo::recording() { memo::log_pen(true) }
     unsafe { js_pen_lines(r.lines.as_ptr() as u32, r.lines.len() as u32 / 10) }
     r.lines.clear();
+}
+pub fn flush_pen() {
+    flush_lines();
+    if !rt().stamps.is_empty() { flush_stamps() }
+}
+/// まだ描いていない線とスタンプ
+pub fn pending() -> (&'static [f32], &'static [f32]) { let r = rt(); (&r.lines, &r.stamps) }
+/// 記録しておいたペン出力をもう一度出す
+pub fn emit_again(o: &memo::Out) {
+    let r = rt();
+    match o {
+        memo::Out::Clear => { if memo::recording() { memo::log_clear() } r.lines.clear(); r.stamps.clear(); unsafe { js_pen_clear() } }
+        memo::Out::Lines(v) => {
+            if !r.stamps.is_empty() { flush_stamps() }
+            for c in v.chunks(LINE_CAP) {
+                if r.lines.len() + c.len() >= LINE_CAP { flush_lines() }
+                if c.len() == LINE_CAP { if memo::recording() { memo::log_lines(c) } unsafe { js_pen_lines(c.as_ptr() as u32, c.len() as u32 / 10) } }
+                else { r.lines.extend_from_slice(c) }
+            }
+        }
+        memo::Out::Stamps(v) => { flush_lines(); r.stamps.extend_from_slice(v); if r.stamps.len() >= STAMP_LEN * 4096 { flush_stamps() } }
+    }
+}
+pub fn take_flags() -> (bool, bool) { let r = rt(); let f = (r.redraw, r.pen_dirty && r.pen_touched); r.redraw = false; r.pen_touched = false; f }
+/// 画面の更新要求と、ペンを使ったかを足し込む
+pub fn add_flags(redraw: bool, pen: bool) { let r = rt(); r.redraw |= redraw; if pen { r.pen_used = true; r.pen_dirty = true; r.pen_touched = true } }
+/// 位置・向き・大きさなどを直接書き換えた後、描画用の値を作り直す
+pub fn rederive(t: &mut Target) {
+    t.draw.pos = if rt().cfg.hq { [t.x as f32, t.y as f32] } else { [crate::math::round(t.x) as f32, crate::math::round(t.y) as f32] };
+    t.draw.hull_dirty = true;
+    update_scale(t);
+    t.draw.reshaped();
 }
 fn update_scale(t: &mut Target) {
     let (d, sx) = match t.style { 0 => (t.dir, t.size), 1 => (90.0, if t.dir < 0.0 { -t.size } else { t.size }), _ => (90.0, t.size) };
@@ -1120,7 +1170,7 @@ ex! {
     layers(t: T, n: f64, fwd: i32) { let t = t as *mut Target; let n = if fwd != 0 { n } else { -n }; move_draw(t, n, true); move_exec(t, n) }
     say(t: T, v: V) { say_raw(t as *mut Target, v, false) }
     think(t: T, v: V) { say_raw(t as *mut Target, v, true) }
-    pen_clear() { let r = rt(); r.lines.clear(); if r.trace { hash_f(-1.0) } unsafe { js_pen_clear() } r.pen_used = true; r.pen_dirty = true; r.redraw = true }
+    pen_clear() { let r = rt(); if memo::recording() { memo::log_clear() } r.lines.clear(); r.stamps.clear(); if r.trace { hash_f(-1.0) } unsafe { js_pen_clear() } r.pen_used = true; r.pen_dirty = true; r.pen_touched = true; r.redraw = true }
     pen_stamp(t: T) {
         let t = tg(t);
         let r = rt();
@@ -1130,12 +1180,12 @@ ex! {
         let b = fast_bounds(t).clamp_stage();
         if b.empty() { return }
         let b = b.snap();
-        flush_pen();
+        flush_lines();
         note_drawn(t);
-        r.out.clear();
-        emit(t, &mut r.out);
-        unsafe { js_pen_stamp(r.out.as_ptr() as u32, b.l, b.r, b.b, b.t) }
-        r.pen_used = true; r.pen_dirty = true;
+        emit(t, &mut r.stamps);
+        r.stamps.extend([b.l as f32, b.r as f32, b.b as f32, b.t as f32]);
+        if r.stamps.len() >= STAMP_LEN * 4096 { flush_stamps() }
+        r.pen_used = true; r.pen_dirty = true; r.pen_touched = true;
     }
     pen_down(t: T) { let t = tg(t); t.pen.down = true; pen_line(t, t.x, t.y, t.x, t.y) }
     pen_up(t: T) { tg(t).pen.down = false }

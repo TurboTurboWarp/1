@@ -14,6 +14,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("list_has", "iv", 'b', 0), ("list_find", "iv", 'i', 0), ("list_text", "i", 'v', STR),
     ("gc", "", ' ', 0), ("push", "ii", 'i', 0), ("now", "", 'n', 0), ("wait_begin", "", 'n', 0), ("poll", "t", 'i', 0),
     ("is_stuck", "", 'b', 0), ("stuck", "", ' ', 0), ("cloud", "i", ' ', 0),
+    ("memo_begin", "i", 'i', 0), ("memo_end", "i", ' ', 0),
     // ここから IR が直接使うもの
     ("random", "vv", 'm', 0), ("random_int", "nn", 'm', 0), ("random_float", "nn", 'm', 0), ("eq_s", "vv", 'b', 0), ("eq_n", "vm", 'b', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("letter2", "nvv", 'v', STR), ("contains", "vv", 'b', 0),
     ("last_key", "", 'v', STR), ("backdrop_name", "", 'v', STR), ("costume_name", "t", 'v', STR), ("answer", "", 'v', STR),
@@ -57,7 +58,7 @@ const VOID: u8 = 0x40;
 mod o {
     pub const BLOCK: u8 = 0x02; pub const LOOP: u8 = 0x03; pub const IF: u8 = 0x04; pub const ELSE: u8 = 0x05; pub const END: u8 = 0x0B;
     pub const BR: u8 = 0x0C; pub const BR_IF: u8 = 0x0D; pub const RETURN: u8 = 0x0F; pub const DROP: u8 = 0x1A; pub const SELECT: u8 = 0x1B;
-    pub const I_EQZ: u8 = 0x45; pub const I_LTU: u8 = 0x49; pub const I_GEU: u8 = 0x4F; pub const I_ADD: u8 = 0x6A;
+    pub const I_EQZ: u8 = 0x45; pub const I_NE: u8 = 0x47; pub const I_LTU: u8 = 0x49; pub const I_GEU: u8 = 0x4F; pub const I_ADD: u8 = 0x6A;
     pub const I_AND: u8 = 0x71; pub const I_OR: u8 = 0x72; pub const I_SHL: u8 = 0x74;
     pub const F_EQ: u8 = 0x61; pub const F_NE: u8 = 0x62; pub const F_LT: u8 = 0x63; pub const F_GT: u8 = 0x64; pub const F_GE: u8 = 0x66;
     pub const F_ABS: u8 = 0x99; pub const F_CEIL: u8 = 0x9B; pub const F_FLOOR: u8 = 0x9C; pub const F_SQRT: u8 = 0x9F;
@@ -79,7 +80,7 @@ fn sleb(v: &mut Vec<u8>, mut n: i64) {
 
 /// 生成コードが使う固定番地
 pub struct Env {
-    pub gc_flag: u32, pub shadow: u32, pub ret: u32,
+    pub gc_flag: u32, pub shadow: u32, pub ret: u32, pub args: u32,
     /// 各targetの実体の番地
     pub targets: Vec<u32>,
     pub off: AttrOff,
@@ -108,6 +109,8 @@ struct G<'a, 'b> {
     /// 範囲内と確認済みの添字: (リスト, 添字の変数の番号, 最小, 最大)
     checked: Vec<(u32, u32, i32, i32)>, dup: u32,
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
+    /// 結果を再利用する手続きの番号 / 呼び出しを見張る関数か / 非中断のループの深さ
+    memo: Vec<Option<u32>>, outer: Vec<bool>, loops: u32,
 }
 
 pub struct Analysis {
@@ -1365,8 +1368,10 @@ impl G<'_, '_> {
         if self.coro { self.ic(code) } else if self.ir.funcs[self.f].retires { self.ic((code == 3) as i32) }
         self.op(o::RETURN);
     }
+    /// この場所での呼び出しを再利用の対象にするなら、その番号
+    fn memo_at(&self, p: u32) -> Option<u32> { if self.loops == 0 && self.outer[self.f] && self.inl.is_empty() { self.memo[p as usize] } else { None } }
     fn can_inline(&self, p: u32) -> bool {
-        self.an.inline[p as usize] && self.f != p as usize && !self.inl_f.contains(&(p as usize)) && self.inl.len() < 6 && self.budget >= self.an.size[p as usize]
+        self.memo_at(p).is_none() && self.an.inline[p as usize] && self.f != p as usize && !self.inl_f.contains(&(p as usize)) && self.inl.len() < 6 && self.budget >= self.an.size[p as usize]
     }
     fn inline_call(&mut self, p: u32, a: Args) {
         self.budget -= self.an.size[p as usize];
@@ -1405,6 +1410,27 @@ impl G<'_, '_> {
     fn plain_call(&mut self, p: u32, a: Args) {
         if self.can_inline(p) { return self.inline_call(p, a) }
         self.need(p);
+        if let Some(id) = self.memo_at(p) {
+            let ls: Vec<u32> = (0..a.1).map(|i| { self.arg(p, a, i); let l = self.lf(); self.set(l); l }).collect();
+            self.flush(Some(p));
+            for (i, &l) in ls.iter().enumerate() { self.ic(0); self.get(l); let at = self.env.args + 8 * i as u32; self.fstore(at) }
+            let r = self.li();
+            self.ic(id as i32); self.call(rid!("memo_begin")); self.tee(r);
+            self.ic(1); self.op(o::I_NE);
+            self.open(o::IF, VOID);
+            self.get_target();
+            for &l in &ls { self.get(l) }
+            self.c.push(0x10);
+            self.c.extend_from_slice(&func_index(p));
+            self.get(r);
+            self.open(o::IF, VOID); self.ic(id as i32); self.call(rid!("memo_end")); self.end();
+            self.end();
+            self.fi(r);
+            for l in ls { self.ff(l) }
+            self.reload(p);
+            let m = self.callee_mask(p) | ATTR;
+            return self.kill(m);
+        }
         self.get_target();
         for i in 0..a.1 { self.arg(p, a, i) }
         // 引数の評価後に書き戻す
@@ -1443,6 +1469,12 @@ impl G<'_, '_> {
         }
     }
     fn stmt(&mut self, s: S) {
+        let l = matches!(s, S::Repeat(..) | S::While(..) | S::ForEach(..)) as u32;
+        self.loops += l;
+        self.stmt_in(s);
+        self.loops -= l;
+    }
+    fn stmt_in(&mut self, s: S) {
         match s {
             S::Set(v, e) => self.var_set(v, e),
             S::Add(l, e) => {
@@ -1883,10 +1915,11 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut text: Vec<u8> = Vec::with_capacity(1 << 16);
     leb(&mut code, (nf + npred) as u32);
     let mut slots = vec![0; nf];
+    let (memo, outer) = crate::memo::choose(ir, an.has_random, &env.targets);
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
-        inl: Vec::new(), inl_f: Vec::new(), budget: 0,
+        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, outer, loops: 0,
         avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0,
     };
     for h in ir.hats.iter().rev() { g.need(h.func) }
@@ -1901,7 +1934,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     };
     let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
         g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
-        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200;
+        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200; g.loops = 0;
     };
     let pt = type_of(vec![0x60, 1, I32, 1, I32]);
     let mut preds = Vec::new();

@@ -185,6 +185,6 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse}) => {
     if (shot) { p.draw(); res.shot = canvas.toDataURL(); }
     res.tlog = tlog.slice(0, 3000000);
     if (shot) res.plog = plog.join();
-    return {...res, rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
+    return {...res, hits: rt.memo_hits(), rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
 };
 window.ready = true;

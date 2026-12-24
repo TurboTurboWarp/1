@@ -74,6 +74,27 @@ void main() {
   if ((bits & 64) != 0) o *= e[6];
 }`;
 
+// スタンプはまとめて1回で描く。端で切れる絵の補間が GPU の丸めで ±1 階調ずれることがあるので、色を判定に使う作品 (exact) では
+// scratch-render と同じく1件ずつ描く。1件ごとの uniform を頂点属性に移し、直前まで1件ずつ使っていた小さな viewport での計算を
+// 同じ順序で行ってからペン画面の座標へ移す
+const SLOTS = 16;
+const STAMP_VS = (W, H) => `#version 300 es
+precision mediump float;
+layout(location=0) in vec2 p; layout(location=1) in vec2 tc;
+layout(location=2) in vec4 head; layout(location=3) in vec4 m; layout(location=4) in vec2 at; layout(location=5) in vec4 ea; layout(location=6) in vec3 eb; layout(location=7) in vec2 sz; layout(location=8) in vec4 box;
+out vec2 uv; flat out int slot; flat out int bits; flat out float e[7]; flat out vec2 size;
+void main() {
+  float l = box.x, r = box.y, b = box.z, t = box.w;
+  mat4 proj = mat4(2.0 / (r - l), 0, 0, 0, 0, 2.0 / (b - t), 0, 0, 0, 0, -1, 0, (l + r) / (l - r), (t + b) / (t - b), 0, 1);
+  mat4 model = mat4(m.x, m.y, 0, 0, m.z, m.w, 0, 0, 0, 0, 1, 0, at, 0, 1);
+  vec4 q = proj * model * vec4(p, 0, 1);
+  gl_Position = head.x < 0.0 ? vec4(2, 2, 2, 1) : vec4((q.x * (r - l) + (l + r)) / ${W}.0, (q.y * (t - b) - (t + b)) / ${H}.0, 0, 1);
+  uv = tc; slot = int(head.x); bits = int(head.z); size = sz;
+  e = float[7](ea.x, ea.y, ea.z, ea.w, eb.x, eb.y, eb.z);
+}`;
+const STAMP_FS = FS.replace('uniform sampler2D s; uniform int bits; uniform float e[7]; uniform vec2 size;', `uniform sampler2D s[${SLOTS}]; flat in int slot; flat in int bits; flat in float e[7]; flat in vec2 size;
+vec4 pick(vec2 c) { switch (slot) { ${Array.from({length: SLOTS}, (_, i) => `case ${i}: return textureLod(s[${i}], c, 0.0);`).join(' ')} } return vec4(0); }`).replace('texture(s, c)', 'pick(c)');
+
 export class Renderer {
     constructor (canvas, W = 480, H = 360) {
         this.canvas = canvas; this.W = W; this.H = H;
@@ -106,6 +127,19 @@ export class Renderer {
         [[1, 4, 0], [2, 2, 16], [3, 4, 24]].forEach(([l, n, o]) => {
             gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 40, o); gl.vertexAttribDivisor(l, 1);
         });
+        this.stamp = this.program(STAMP_VS(W, H), STAMP_FS);
+        gl.useProgram(this.stamp);
+        gl.uniform1iv(gl.getUniformLocation(this.stamp, 's'), Int32Array.from({length: SLOTS}, (_, i) => i));
+        this.stampVao = gl.createVertexArray();
+        gl.bindVertexArray(this.stampVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, sq);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+        this.stamps = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.stamps);
+        [[2, 4, 0], [3, 4, 4], [4, 2, 8], [5, 4, 10], [6, 3, 14], [7, 2, 17], [8, 4, 20]].forEach(([l, n, o]) => {
+            gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 96, o * 4); gl.vertexAttribDivisor(l, 1);
+        });
         this.penTex = this.texture(null, W, H);
         this.penFb = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb);
@@ -119,6 +153,7 @@ export class Renderer {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         this.skins = [];
+        this.exact = false;
         this.bubbles = new Map();
         // 輪郭のアンチエイリアスまで TurboWarp と揃えるため、描画用と読み出し用を分ける
         this.scratch = document.createElement('canvas').getContext('2d');
@@ -192,11 +227,48 @@ export class Renderer {
         gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, ptr >>> 2, n * 10);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     }
-    penStamp (f32, i, l, r, b, t) {
+    /** f32[i..] から24個ずつ n 件。先頭の数はここで使うテクスチャの番号に書き換える */
+    penStamps (f32, i, n) {
+        const gl = this.gl, texs = [], nears = [];
         this.toPen();
-        this.gl.viewport(this.W / 2 + l, this.H / 2 - t, r - l, t - b);
-        this.begin(ortho(l, r, t, b), 1);
-        this.item(f32, i);
+        if (this.exact) {
+            for (let j = i; n--; j += 24) {
+                const l = f32[j + 20], r = f32[j + 21], b = f32[j + 22], t = f32[j + 23];
+                gl.viewport(this.W / 2 + l, this.H / 2 - t, r - l, t - b);
+                this.begin(ortho(l, r, t, b), 1);
+                this.item(f32, j);
+            }
+            return;
+        }
+        const flush = (from, to) => {
+            if (from === to) return;
+            for (let k = 0; k < texs.length; k++) { gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, texs[k]); gl.bindSampler(k, this.samplers[nears[k]]); }
+            gl.activeTexture(gl.TEXTURE0);
+            gl.useProgram(this.stamp);
+            gl.bindVertexArray(this.stampVao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.stamps);
+            gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, i + from * 24, (to - from) * 24);
+            gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, to - from);
+            texs.length = nears.length = 0;
+        };
+        let from = 0, id = -1, scale = 0, near = 0, slot = -1;
+        for (let k = 0, j = i; k < n; k++, j += 24) {
+            if (f32[j + 1] !== id || f32[j + 19] !== scale || f32[j + 3] !== near) {
+                id = f32[j + 1]; scale = f32[j + 19]; near = f32[j + 3];
+                const tex = this.skinTexture(this.skins[id], scale);
+                slot = -1;
+                if (tex) {
+                    slot = texs.indexOf(tex);
+                    while (slot >= 0 && nears[slot] !== near) slot = texs.indexOf(tex, slot + 1);
+                    if (slot < 0) {
+                        if (texs.length === SLOTS) { flush(from, k); from = k; }
+                        slot = texs.length; texs.push(tex); nears.push(near);
+                    }
+                }
+            }
+            f32[j] = slot;
+        }
+        flush(from, n);
     }
     penRead (u8, ptr) { const gl = this.gl; this.toPen(); gl.readPixels(0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
 
