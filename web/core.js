@@ -4,7 +4,7 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 /** host: env.* の実装 (下の noopHost を上書きする) */
 export const noopHost = {
     js_now: () => Date.now(), js_elapsed: () => 0, js_load_skin: () => 0, js_pen_read () {}, js_pen_lines () {}, js_pen_clear () {},
-    js_pen_stamp () {}, js_play: () => 0, js_sound () {}, js_note () {}, js_bubble () {}, js_ask () {}, js_loudness: () => -1, js_cloud () {}, js_debug () {}, js_trace () {},
+    js_pen_stamp () {}, js_play: () => 0, js_sound () {}, js_note () {}, js_bubble () {}, js_ask () {}, js_loudness: () => -1, js_cloud () {}, js_debug () {}, js_trace () {}, js_mark () {},
     js_date: k => { const d = new Date(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
 };
 
@@ -12,8 +12,8 @@ export class Core {
     /** @param {WebAssembly.Module} module ttw.wasm */
     static async load (module, json, host) {
         const c = new Core();
-        const t0 = performance.now();
-        c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, ...host}, math: Math})).exports;
+        const t0 = performance.now(), marks = [];
+        c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, js_mark: i => { marks[i] = performance.now(); }, ...host}, math: Math})).exports;
         c.memory = c.rt.memory;
         const table = c.rt.__indirect_function_table;
         if (host.debug) c.rt.debug_loops();
@@ -32,7 +32,8 @@ export class Core {
         const imports = {...c.rt};
         host.wrap?.(imports); // 調査用
         c.program = await WebAssembly.instantiate(c.code, {r: {...imports, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
-        c.times = {init: t1 - t0, codegen: t2 - t1, engine: performance.now() - t2};
+        // 段階別: 解析 / IR / 解析パス / 実体の用意 / 生成
+        c.times = {init: t1 - t0, codegen: t2 - t1, engine: performance.now() - t2, stages: marks.map((m, i) => m - (i ? marks[i - 1] : t1))};
         return c;
     }
     get u8 () { return this._u && this._u.buffer === this.memory.buffer ? this._u : (this._u = new Uint8Array(this.memory.buffer)); }

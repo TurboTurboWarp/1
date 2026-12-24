@@ -34,9 +34,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("pen_size", "tn", ' ', 0), ("pen_size_by", "tn", ' ', 0), ("pen_param", "tvnb", ' ', 0), ("pen_legacy", "tnn", ' ', 0),
     ("play_drum", "nn", 'i', 0), ("play_note", "nn", 'i', 0), ("rest", "n", 'i', 0), ("instrument", "n", ' ', 0), ("set_tempo", "nb", ' ', 0),
 ];
-pub fn rt_id(n: &str) -> u16 { RT.iter().position(|r| r.0 == n).unwrap_or_else(|| panic!("{n}")) as u16 }
-
-const fn id(n: &str) -> u32 {
+pub const fn id(n: &str) -> u32 {
     let mut i = 0;
     while i < RT.len() {
         let (a, b) = (RT[i].0.as_bytes(), n.as_bytes());
@@ -49,7 +47,6 @@ const fn id(n: &str) -> u32 {
     }
     panic!()
 }
-macro_rules! rid { ($n:literal) => {{ const I: u32 = id($n); I }} }
 
 const I32: u8 = 0x7F;
 const I64: u8 = 0x7E;
@@ -60,8 +57,8 @@ const VOID: u8 = 0x40;
 mod o {
     pub const BLOCK: u8 = 0x02; pub const LOOP: u8 = 0x03; pub const IF: u8 = 0x04; pub const ELSE: u8 = 0x05; pub const END: u8 = 0x0B;
     pub const BR: u8 = 0x0C; pub const BR_IF: u8 = 0x0D; pub const RETURN: u8 = 0x0F; pub const DROP: u8 = 0x1A; pub const SELECT: u8 = 0x1B;
-    pub const I_EQZ: u8 = 0x45; pub const I_LTU: u8 = 0x49; pub const I_GEU: u8 = 0x4F; pub const I_ADD: u8 = 0x6A; pub const I_SUB: u8 = 0x6B;
-    pub const I_AND: u8 = 0x71; pub const I_OR: u8 = 0x72; pub const I_SHL: u8 = 0x74; pub const I_REMU: u8 = 0x70;
+    pub const I_EQZ: u8 = 0x45; pub const I_LTU: u8 = 0x49; pub const I_GEU: u8 = 0x4F; pub const I_ADD: u8 = 0x6A;
+    pub const I_AND: u8 = 0x71; pub const I_OR: u8 = 0x72; pub const I_SHL: u8 = 0x74;
     pub const F_EQ: u8 = 0x61; pub const F_NE: u8 = 0x62; pub const F_LT: u8 = 0x63; pub const F_GT: u8 = 0x64; pub const F_GE: u8 = 0x66;
     pub const F_ABS: u8 = 0x99; pub const F_CEIL: u8 = 0x9B; pub const F_FLOOR: u8 = 0x9C; pub const F_SQRT: u8 = 0x9F;
     pub const F_ADD: u8 = 0xA0; pub const F_SUB: u8 = 0xA1; pub const F_MUL: u8 = 0xA2; pub const F_DIV: u8 = 0xA3; pub const F_COPYSIGN: u8 = 0xA6;
@@ -106,6 +103,8 @@ struct G<'a, 'b> {
     nslots: u32, cont: Vec<u32>, table: u32,
     /// 展開中の手続き: (引数のローカル, 抜けるときのブロック深さ)
     inl: Vec<(Vec<u32>, u32, usize)>, inl_f: Vec<usize>, budget: u32,
+    /// 実際に呼び出しが生成された関数 (全て展開されたものは本体を作らない)
+    called: Vec<bool>, todo: Vec<u32>,
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
 }
 
@@ -116,6 +115,8 @@ pub struct Analysis {
     pub canon: Vec<u32>, pub deps: Vec<u64>, pub has_param: Vec<bool>,
     /// 呼び出し箇所に展開する手続きと、その大きさ
     pub inline: Vec<bool>, pub size: Vec<u32>, pub has_random: bool,
+    /// 呼び出すと変わり得るものの集合 (deps と同じ形)
+    pub mask: Vec<u64>,
 }
 #[inline(always)]
 fn has(s: &[u64], i: u32) -> bool { s[i as usize / 64] >> (i % 64) & 1 == 1 }
@@ -129,16 +130,11 @@ pub fn ty(ir: &Ir, func: usize, e: Eid) -> u8 {
         E::Const(v) => ty_of(v),
         E::Var(v) | E::OfVar(v) => ir.vars[v as usize].ty,
         E::Param(p) => ir.funcs[func].params.get(p as usize).copied().unwrap_or(NUM),
-        E::Bin(b, x, y) => match b {
+        E::Bin(b, ..) => match b {
             Bin::Eq | Bin::Lt | Bin::And | Bin::Or => BOOL,
-            _ => if nanable(ir, b, x, y) { NUM | NANT } else { NUM },
+            _ => if ir.nan[e as usize] { NUM | NANT } else { NUM },
         },
-        E::Un(u, x) => match u {
-            Un::Not => BOOL,
-            Un::Round | Un::Abs | Un::Floor | Un::Ceil | Un::Atan | Un::Exp | Un::Pow10 => NUM,
-            Un::Sin | Un::Cos | Un::Tan => if bound(ir, x) < f64::INFINITY { NUM } else { NUM | NANT },
-            _ => NUM | NANT,
-        },
+        E::Un(u, _) => if u == Un::Not { BOOL } else if ir.nan[e as usize] { NUM | NANT } else { NUM },
         E::ListGet(l, _) => ir.vars[l as usize].ty | STR,
         E::ListLen(_) | E::ListFind(..) | E::Attr(_) | E::OfAttr(..) => NUM,
         E::ListHas(..) => BOOL,
@@ -147,40 +143,36 @@ pub fn ty(ir: &Ir, func: usize, e: Eid) -> u8 {
         E::Rt(r, _) => match RT[r as usize].2 { 'n' => NUM, 'm' => NUM | NANT, 'b' => BOOL, _ => RT[r as usize].3 },
     }
 }
-fn bound(ir: &Ir, e: Eid) -> f64 {
-    match ir.ex[e as usize] {
-        E::Const(v) => to_num(v).abs(),
-        E::ListLen(_) | E::ListFind(..) => 4294967296.0,
-        E::Attr(Attr::Dir) | E::OfAttr(_, Attr::Dir) => 360.0,
-        E::Attr(Attr::Costume) | E::OfAttr(_, Attr::Costume) => 1e9,
+/// 式の (絶対値の上限, NaN になり得るか)。変数の型によらない。部品の上限は bnd にある
+pub fn range(ir: &Ir, bnd: &[f64], e: usize) -> (f64, bool) {
+    const INF: f64 = f64::INFINITY;
+    let bound = |e: Eid| bnd[e as usize];
+    let inf = |e: Eid| bound(e) == INF;
+    let nz = |e: Eid| matches!(ir.ex[e as usize], E::Const(c) if to_num(c) != 0.0 && to_num(c).is_finite());
+    match ir.ex[e] {
+        E::Const(v) => (to_num(v).abs(), false),
+        E::ListLen(_) | E::ListFind(..) => (4294967296.0, false),
+        E::Attr(Attr::Dir) | E::OfAttr(_, Attr::Dir) => (360.0, false),
+        E::Attr(Attr::Costume) | E::OfAttr(_, Attr::Costume) => (1e9, false),
         E::Un(u, x) => match u {
-            Un::Sin | Un::Cos => if bound(ir, x) < f64::INFINITY { 1.0 } else { f64::INFINITY },
-            Un::Round | Un::Floor | Un::Ceil => bound(ir, x) + 1.0,
-            Un::Abs => bound(ir, x),
-            Un::Atan => 90.0,
-            Un::Not => 1.0,
-            _ => f64::INFINITY,
+            Un::Sin | Un::Cos => if inf(x) { (INF, true) } else { (1.0, false) },
+            Un::Tan => (INF, inf(x)),
+            Un::Round | Un::Floor | Un::Ceil => (bound(x) + 1.0, false),
+            Un::Abs => (bound(x), false),
+            Un::Atan => (90.0, false),
+            Un::Not => (1.0, false),
+            Un::Exp | Un::Pow10 => (INF, false),
+            _ => (INF, true),
         },
         E::Bin(b, x, y) => match b {
-            Bin::Add | Bin::Sub => bound(ir, x) + bound(ir, y),
-            Bin::Mul => { let r = bound(ir, x) * bound(ir, y); if r == r { r } else { f64::INFINITY } }
-            Bin::Div => match ir.ex[y as usize] { E::Const(c) if to_num(c) != 0.0 => bound(ir, x) / to_num(c).abs(), _ => f64::INFINITY },
-            Bin::Mod => match ir.ex[y as usize] { E::Const(c) if to_num(c) != 0.0 => to_num(c).abs(), _ => f64::INFINITY },
-            _ => 1.0,
+            Bin::Add | Bin::Sub => (bound(x) + bound(y), inf(x) && inf(y)),
+            Bin::Mul => { let r = bound(x) * bound(y); (if r == r { r } else { INF }, !(nz(x) || nz(y)) && (inf(x) || inf(y))) }
+            Bin::Div => (match ir.ex[y as usize] { E::Const(c) if to_num(c) != 0.0 => bound(x) / to_num(c).abs(), _ => INF }, !nz(y)),
+            Bin::Mod => (match ir.ex[y as usize] { E::Const(c) if to_num(c) != 0.0 => to_num(c).abs(), _ => INF }, inf(x) || !nz(y)),
+            _ => (1.0, false),
         },
-        E::Rt(r, _) => if matches!(RT[r as usize].0, "length" | "mouse_x" | "mouse_y" | "current" | "timer" | "days2000") { 1e15 } else { f64::INFINITY },
-        _ => f64::INFINITY,
-    }
-}
-fn nanable(ir: &Ir, b: Bin, x: Eid, y: Eid) -> bool {
-    let inf = |e| bound(ir, e) == f64::INFINITY;
-    let nz = |e: Eid| matches!(ir.ex[e as usize], E::Const(c) if to_num(c) != 0.0 && to_num(c).is_finite());
-    match b {
-        Bin::Add | Bin::Sub => inf(x) && inf(y),
-        Bin::Mul => !(nz(x) || nz(y)) && (inf(x) || inf(y)),
-        Bin::Div => !nz(y),
-        Bin::Mod => inf(x) || !nz(y),
-        _ => false,
+        E::Rt(r, _) if is!(r, "length" | "mouse_x" | "mouse_y" | "current" | "timer" | "days2000") => (1e15, false),
+        _ => (INF, false),
     }
 }
 
@@ -205,19 +197,6 @@ fn stmt_blocks(s: S) -> [Block; 2] {
     match s { S::If(_, a, b) => [a, b], S::Repeat(_, a) | S::While(_, a, _) | S::ForEach(_, _, a) => [a, Z], _ => [Z, Z] }
 }
 
-/// 関数に含まれる全ての文 (入れ子も)
-pub fn flatten(ir: &Ir, f: usize) -> Vec<u32> {
-    let mut v = Vec::new();
-    let mut stack = vec![ir.funcs[f].body];
-    while let Some(b) = stack.pop() {
-        for i in b.a..b.a + b.n {
-            v.push(i);
-            for c in stmt_blocks(ir.st[i as usize]) { if c.n > 0 { stack.push(c) } }
-        }
-    }
-    v
-}
-
 /// 数値にしたとき小数になり得るか (整数または±∞・NaN なら false)
 fn frac(ir: &Ir, f: usize, e: Eid) -> bool {
     match ir.ex[e as usize] {
@@ -227,47 +206,52 @@ fn frac(ir: &Ir, f: usize, e: Eid) -> bool {
         E::Bin(b, x, y) => match b { Bin::Div => true, Bin::Add | Bin::Sub | Bin::Mul | Bin::Mod => frac(ir, f, x) || frac(ir, f, y), _ => false },
         E::Un(u, x) => match u { Un::Abs => frac(ir, f, x), Un::Not | Un::Round | Un::Floor | Un::Ceil => false, _ => true },
         E::ListLen(_) | E::ListFind(..) | E::ListHas(..) | E::Attr(Attr::Costume | Attr::Size) | E::OfAttr(_, Attr::Costume) => false,
-        E::Rt(r, (a, _)) => match RT[r as usize].0 {
-            "letter" => false,
-            "length" | "key_down" | "touching" | "touching_color" | "color_touching" | "contains" | "mouse_down" | "current" | "counter" => false,
-            "random" => [ir.args[a as usize], ir.args[a as usize + 1]].iter().any(|&x| ty(ir, f, x) & STR != 0 || frac(ir, f, x)),
+        E::Rt(r, (a, _)) => match r {
+            _ if is!(r, "letter" | "length" | "key_down" | "touching" | "touching_color" | "color_touching" | "contains" | "mouse_down" | "current" | "counter") => false,
+            _ if is!(r, "random") => [ir.args[a as usize], ir.args[a as usize + 1]].iter().any(|&x| ty(ir, f, x) & STR != 0 || frac(ir, f, x)),
             _ => true,
         },
         _ => true,
     }
 }
-fn frac_of(v: V) -> bool { let n = to_num(v); n.fract() != 0.0 }
+fn frac_of(v: V) -> bool { to_num(v).fract() != 0.0 }
+
+fn span(r: (u32, u32)) -> std::ops::Range<usize> { r.0 as usize..r.1 as usize }
 
 /// 数値の文脈でしか読まれない引数を探す
-fn numeric_params(ir: &mut Ir, flat: &[Vec<u32>]) {
+fn numeric_params(ir: &mut Ir) {
     // "last" 等がどこかに (添字の定数以外で) 現れるなら、添字は数値の文脈とみなせない
-    let special = |v: V| is_str(v) && matches!(&*to_string(v), "last" | "random" | "any" | "all");
-    let mut lit = vec![false; ir.ex.len()];
-    for s in &ir.st { if let S::Del(_, i) | S::Ins(_, i, _) | S::Rep(_, i, _) = s { lit[*i as usize] = true } }
-    for e in &ir.ex { if let E::ListGet(_, i) = e { lit[*i as usize] = true } }
-    let index_num = !ir.ex.iter().enumerate().any(|(i, e)| matches!(e, E::Const(v) if special(*v)) && !lit[i])
-        && !ir.vars.iter().any(|v| special(v.init) || v.items.iter().any(|&x| special(x)));
-    let mut ok: Vec<Vec<bool>> = ir.funcs.iter().map(|f| vec![true; f.nparams as usize]).collect();
-    if ir.has_return { ok.iter_mut().flatten().for_each(|b| *b = false) }
-    loop {
-        let mut ch = false;
+    let special = |v: V| [&b"last"[..], b"random", b"any", b"all"].iter().any(|s| v == latin(s));
+    let index_num = !ir.vars.iter().any(|v| v.special) && {
+        let mut lit = vec![false; ir.ex.len()];
+        for s in &ir.st { if let S::Del(_, i) | S::Ins(_, i, _) | S::Rep(_, i, _) = s { lit[*i as usize] = true } }
+        for e in &ir.ex { if let E::ListGet(_, i) = e { lit[*i as usize] = true } }
+        !ir.ex.iter().enumerate().any(|(i, e)| matches!(e, E::Const(v) if special(*v)) && !lit[i])
+    };
+    let mut ok: Vec<Vec<bool>> = ir.funcs.iter().map(|f| vec![!ir.has_return; f.nparams as usize]).collect();
+    // 引数がそのまま別の手続きの引数へ渡る箇所: (渡す側, 渡される側)
+    let mut pass: Vec<((usize, u32), (u32, u32))> = Vec::new();
+    // (式, 数値の文脈か)
+    let mut q: Vec<(Eid, bool)> = Vec::new();
+    if !ir.has_return {
         for f in 0..ir.funcs.len() {
-            // (式, 数値の文脈か)
-            let mut q: Vec<(Eid, bool)> = Vec::new();
-            for &si in &flat[f] {
-                let s = ir.st[si as usize];
-                match s {
+            if ok[f].is_empty() { continue }
+            for s in &ir.st[span(ir.funcs[f].st)] {
+                match *s {
                     S::Repeat(e, _) | S::ForEach(_, e, _) | S::Wait(e) => q.push((e, true)),
                     S::Ins(_, i, e) | S::Rep(_, i, e) => { q.push((i, index_num)); q.push((e, false)) }
                     S::Del(_, i) => q.push((i, index_num)),
-                    S::Call(p, (a, n)) => for i in 0..n { q.push((ir.args[(a + i) as usize], ok[p as usize][i as usize])) },
+                    S::Call(p, (a, n)) => for i in 0..n {
+                        let e = ir.args[(a + i) as usize];
+                        if let E::Param(x) = ir.ex[e as usize] { pass.push(((f, x), (p, i))) } else { q.push((e, false)) }
+                    },
                     S::Rt(r, a) | S::Poll(r, a) | S::Promise(r, a) => rt_ctx(ir, r, a, &mut q),
-                    _ => stmt_exprs(ir, s, &mut |e| q.push((e, false))),
+                    s => stmt_exprs(ir, s, &mut |e| q.push((e, false))),
                 }
             }
             while let Some((e, num)) = q.pop() {
                 match ir.ex[e as usize] {
-                    E::Param(p) => if !num && ok[f][p as usize] { ok[f][p as usize] = false; ch = true },
+                    E::Param(p) => if !num { ok[f][p as usize] = false },
                     E::Bin(b, x, y) => { let n = matches!(b, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Mod); q.push((x, n)); q.push((y, n)) }
                     E::Un(u, x) => q.push((x, u != Un::Not)),
                     E::ListGet(_, i) => q.push((i, index_num)),
@@ -276,7 +260,11 @@ fn numeric_params(ir: &mut Ir, flat: &[Vec<u32>]) {
                 }
             }
         }
-        if !ch { break }
+        loop {
+            let mut ch = false;
+            for &((f, x), (p, i)) in pass.iter().rev() { if ok[f][x as usize] && !ok[p as usize][i as usize] { ok[f][x as usize] = false; ch = true } }
+            if !ch { break }
+        }
     }
     for (f, o) in ir.funcs.iter_mut().zip(ok) { f.pnum = o }
 }
@@ -285,127 +273,125 @@ fn rt_ctx(ir: &Ir, r: u16, a: Args, q: &mut Vec<(Eid, bool)>) {
 }
 
 pub fn analyze(ir: &mut Ir) -> Analysis {
-    // 型: 書き込まれる値の和集合の不動点
-    for v in &mut ir.vars {
-        v.ty = if v.list { v.items.iter().fold(0, |a, &x| a | ty_of(x)) } else { ty_of(v.init) };
-        v.frac = if v.list { v.items.iter().any(|&x| frac_of(x)) } else { frac_of(v.init) };
-        if v.cloud { v.ty = ANY; v.frac = true }
-    }
     let nf = ir.funcs.len();
-    let flat: Vec<Vec<u32>> = (0..nf).map(|f| flatten(ir, f)).collect();
-    numeric_params(ir, &flat);
-    loop {
-        let mut changed = false;
-        for f in 0..nf {
-            for &si in &flat[f] {
-                match ir.st[si as usize] {
-                    S::Set(v, e) | S::Add(v, e) | S::Ins(v, _, e) | S::Rep(v, _, e) => {
-                        let (t, fr) = (ty(ir, f, e), frac(ir, f, e));
-                        let v = &mut ir.vars[v as usize];
-                        if v.ty | t != v.ty { v.ty |= t; changed = true }
-                        if fr && !v.frac { v.frac = true; changed = true }
-                    }
-                    S::ForEach(v, ..) => { let v = &mut ir.vars[v as usize]; if v.ty & NUM == 0 { v.ty |= NUM; changed = true } }
-                    S::Call(p, (a, n)) => for i in 0..n {
-                        let x = ir.args[(a + i) as usize];
-                        let (mut t, fr) = (ty(ir, f, x), frac(ir, f, x));
-                        let q = &mut ir.funcs[p as usize];
-                        if q.pnum[i as usize] { t = NUM }
-                        if q.params[i as usize] | t != q.params[i as usize] { q.params[i as usize] |= t; changed = true }
-                        if fr && !q.pfrac[i as usize] { q.pfrac[i as usize] = true; changed = true }
-                    },
-                    _ => {}
-                }
+    numeric_params(ir);
+    if ir.has_return {
+        for i in 0..ir.ex.len() { if let E::Call(p, _) = ir.ex[i] { ir.funcs[p as usize].params.fill(ANY); ir.funcs[p as usize].pfrac.fill(true) } }
+    }
+    // 型: 書き込まれる値の和集合の不動点。値の出どころが他の変数や引数に依らないものは1回だけ見ればよい
+    let mut again: Vec<(u32, u32, u32, u32)> = Vec::new(); // 関数, 式, 行き先 (変数 or 手続き), 引数の番号+1
+    fn join_ty(ir: &mut Ir, (f, e, d, i): (u32, u32, u32, u32)) -> bool {
+        let (t0, f0) = if i == 0 { let v = &ir.vars[d as usize]; (v.ty, v.frac) } else { let q = &ir.funcs[d as usize]; (q.params[i as usize - 1], q.pfrac[i as usize - 1]) };
+        let mut t = t0 | if t0 == ANY { ANY } else { ty(ir, f as usize, e) };
+        if i > 0 && ir.funcs[d as usize].pnum[i as usize - 1] { t = t0 | NUM }
+        let fr = f0 || frac(ir, f as usize, e);
+        if t == t0 && fr == f0 { return false }
+        if i == 0 { let v = &mut ir.vars[d as usize]; v.ty = t; v.frac = fr } else { let q = &mut ir.funcs[d as usize]; q.params[i as usize - 1] = t; q.pfrac[i as usize - 1] = fr }
+        true
+    }
+    fn fixed(ir: &Ir, e: Eid) -> bool {
+        match ir.ex[e as usize] {
+            E::Const(_) | E::ListLen(_) | E::ListFind(..) | E::ListHas(..) | E::Attr(_) | E::OfAttr(..) | E::ListText(_) | E::Call(..) => true,
+            E::Var(_) | E::OfVar(_) | E::Param(_) | E::ListGet(..) => false,
+            E::Bin(_, x, y) => fixed(ir, x) && fixed(ir, y),
+            E::Un(_, x) => fixed(ir, x),
+            E::Rt(r, _) => !is!(r, "random"),
+        }
+    }
+    for f in 0..nf {
+        for si in span(ir.funcs[f].st) {
+            match ir.st[si] {
+                S::Set(v, e) | S::Add(v, e) | S::Ins(v, _, e) | S::Rep(v, _, e) => { let x = (f as u32, e, v, 0); join_ty(ir, x); if !fixed(ir, e) { again.push(x) } }
+                S::ForEach(v, ..) => ir.vars[v as usize].ty |= NUM,
+                S::Call(p, (a, n)) => for i in 0..n { let e = ir.args[(a + i) as usize]; let x = (f as u32, e, p, i + 1); join_ty(ir, x); if !fixed(ir, e) { again.push(x) } },
+                _ => {}
             }
         }
-        if ir.has_return {
-            for i in 0..ir.ex.len() { if let E::Call(p, _) = ir.ex[i] { ir.funcs[p as usize].params.iter_mut().for_each(|q| *q = ANY); ir.funcs[p as usize].pfrac.iter_mut().for_each(|q| *q = true) } }
-        }
+    }
+    loop {
+        let mut changed = false;
+        for &x in &again { changed |= join_ty(ir, x) }
         if !changed { break }
     }
     // yield / retire / alloc / 読み書き集合
     let words = ir.vars.len() / 64 + 1;
-    let mut an = Analysis { sy: vec![false; ir.st.len()], reads: vec![vec![0; words]; nf], writes: vec![vec![0; words]; nf], items: vec![vec![0; words]; nf], canon: Vec::new(), deps: Vec::new(), has_param: Vec::new(), inline: Vec::new(), size: Vec::new(), has_random: false };
-    let mut calls: Vec<Vec<u32>> = vec![Vec::new(); nf];
+    let mut an = Analysis { sy: vec![false; ir.st.len()], reads: vec![vec![0; words]; nf], writes: vec![vec![0; words]; nf], items: vec![vec![0; words]; nf], canon: Vec::new(), deps: Vec::new(), has_param: Vec::new(), inline: Vec::new(), size: Vec::new(), has_random: false, mask: Vec::new() };
+    let mut calls: Vec<Vec<u32>> = vec![Vec::new(); nf]; // 文としての呼び出し
+    let mut ecalls: Vec<Vec<u32>> = vec![Vec::new(); nf]; // 式としての呼び出し
+    let mut sites = vec![0u32; nf];
     for f in 0..nf {
-        let (mut ret, mut al) = (false, false);
-        let mut stack: Vec<Eid> = Vec::new();
-        for &si in &flat[f] {
-            let s = ir.st[si as usize];
-            match s {
+        let (mut ret, mut al, mut yl) = (false, false, false);
+        let warp = ir.funcs[f].warp;
+        let (st, ex) = (span(ir.funcs[f].st), span(ir.funcs[f].ex));
+        let mut n = (st.len() + ex.len()) as u32;
+        for s in &ir.st[st] {
+            match *s {
                 S::Set(v, _) => put(&mut an.writes[f], v),
-                S::ForEach(v, ..) => put(&mut an.writes[f], v),
                 S::Add(v, _) | S::Del(v, _) | S::Clear(v) | S::Ins(v, ..) => put(&mut an.writes[f], v),
                 S::Rep(v, ..) => put(&mut an.items[f], v),
-                S::Call(p, _) => calls[f].push(p),
+                S::Call(p, _) => { calls[f].push(p); sites[p as usize] += 1; n += 2; yl |= p as usize == f && !warp }
                 S::StopAll | S::DeleteClone => ret = true,
-                S::Rt(r, _) => if reads_all(r) { an.reads[f].iter_mut().for_each(|w| *w = !0) },
+                S::Rt(r, _) => if reads_all(r) { an.reads[f].fill(!0) },
+                S::ForEach(v, ..) => { put(&mut an.writes[f], v); yl |= !warp }
+                S::Repeat(..) | S::While(_, _, false) => yl |= !warp,
+                S::While(_, _, true) | S::Wait(_) | S::WaitUntil(_) | S::Poll(..) | S::Promise(..) => yl = true,
                 _ => {}
             }
-            stmt_exprs(ir, s, &mut |e| stack.push(e));
-            while let Some(e) = stack.pop() {
-                match ir.ex[e as usize] {
-                    E::Var(v) | E::OfVar(v) => put(&mut an.reads[f], v),
-                    E::Rt(r, _) => { if RT[r as usize].2 == 'v' { al = true } if reads_all(r) { an.reads[f].iter_mut().for_each(|w| *w = !0) } }
-                    E::ListText(_) => al = true,
-                    E::Call(p, _) => calls[f].push(p),
-                    _ => {}
-                }
-                each_child(ir, e, &mut |c| stack.push(c));
+        }
+        for e in &ir.ex[ex] {
+            match *e {
+                E::Var(v) | E::OfVar(v) => put(&mut an.reads[f], v),
+                E::Rt(r, _) => { al |= RT[r as usize].2 == 'v'; if reads_all(r) { an.reads[f].fill(!0) } }
+                E::ListText(_) => al = true,
+                E::Call(p, _) => ecalls[f].push(p),
+                _ => {}
             }
         }
-        if ir.funcs[f].proc { ir.funcs[f].retires = ret; ir.funcs[f].allocs = al }
+        for c in [&mut calls[f], &mut ecalls[f]] { c.sort_unstable(); c.dedup(); c.retain(|&p| p as usize != f) }
+        an.size.push(n);
+        let fun = &mut ir.funcs[f];
+        if fun.proc { fun.retires = ret; fun.allocs = al; fun.yields = yl }
     }
     loop {
         let mut changed = false;
-        for f in 0..nf {
-            for i in 0..calls[f].len() {
-                let p = calls[f][i] as usize;
-                if p == f { continue }
-                for w in 0..words {
-                    let (r, wr) = (an.reads[p][w], an.writes[p][w]);
-                    if an.reads[f][w] | r != an.reads[f][w] { an.reads[f][w] |= r; changed = true }
-                    if an.writes[f][w] | wr != an.writes[f][w] { an.writes[f][w] |= wr; changed = true }
-                    let it = an.items[p][w];
-                    if an.items[f][w] | it != an.items[f][w] { an.items[f][w] |= it; changed = true }
+        // 呼び出し先は後ろの番号になりやすいので、後ろから
+        for f in (0..nf).rev() {
+            for (i, &p) in calls[f].iter().chain(&ecalls[f]).enumerate() {
+                let p = p as usize;
+                for s in [&mut an.reads, &mut an.writes, &mut an.items] {
+                    for w in 0..words { let x = s[p][w]; if s[f][w] | x != s[f][w] { s[f][w] |= x; changed = true } }
                 }
-                let (r, a) = (ir.funcs[p].retires, ir.funcs[p].allocs);
-                if r && !ir.funcs[f].retires { ir.funcs[f].retires = true; changed = true }
-                if a && !ir.funcs[f].allocs { ir.funcs[f].allocs = true; changed = true }
+                let (r, a, y) = (ir.funcs[p].retires, ir.funcs[p].allocs, i < calls[f].len() && ir.funcs[p].yields);
+                let g = &mut ir.funcs[f];
+                if r && !g.retires || a && !g.allocs || y && !g.yields { g.retires |= r; g.allocs |= a; g.yields |= y; changed = true }
             }
-            // yield (子ブロックは後ろの番号の文から先に決まるとは限らないので逆順に走査して収束させる)
-            let warp = ir.funcs[f].warp;
-            let mut any = false;
-            for &si in flat[f].iter().rev() {
-                let s = ir.st[si as usize];
-                let kids = stmt_blocks(s).iter().any(|b| (b.a..b.a + b.n).any(|i| an.sy[i as usize]));
-                let y = kids || match s {
-                    S::Repeat(..) | S::ForEach(..) | S::While(_, _, false) => !warp,
-                    S::While(_, _, true) | S::Wait(_) | S::WaitUntil(_) | S::Poll(..) | S::Promise(..) => true,
-                    S::Call(p, _) => ir.funcs[p as usize].yields || (p as usize == f && !warp),
-                    _ => false,
-                };
-                if y && !an.sy[si as usize] { an.sy[si as usize] = true; changed = true }
-                any |= y;
-            }
-            if any && !ir.funcs[f].yields { ir.funcs[f].yields = true; changed = true }
         }
         if !changed { break }
     }
+    // 各文が yield するか。内側の文が先に並ぶので1回で決まる
+    for f in 0..nf {
+        if !ir.funcs[f].yields { continue }
+        let warp = ir.funcs[f].warp;
+        for si in span(ir.funcs[f].st) {
+            let s = ir.st[si];
+            an.sy[si] = match s {
+                S::Repeat(..) | S::ForEach(..) | S::While(_, _, false) if !warp => true,
+                S::While(_, _, true) | S::Wait(_) | S::WaitUntil(_) | S::Poll(..) | S::Promise(..) => true,
+                S::Call(p, _) => ir.funcs[p as usize].yields || (p as usize == f && !warp),
+                _ => stmt_blocks(s).iter().any(|b| (b.a..b.a + b.n).any(|i| an.sy[i as usize])),
+            };
+        }
+    }
+    // 呼び出しで変わり得る変数 (折り畳んだ集合)
+    for f in 0..nf {
+        let mut m = ATTR;
+        for s in [&an.writes[f], &an.items[f]] {
+            for (w, &b) in s.iter().enumerate() { let mut b = b; while b != 0 { m |= bit(w as u32 * 64 + b.trailing_zeros()); b &= b - 1 } }
+        }
+        an.mask.push(m);
+    }
     canonicalize(ir, &mut an);
     // 展開する手続きを選ぶ
-    let mut sites = vec![0u32; nf];
-    for f in 0..nf {
-        let mut n = 0;
-        let mut stack: Vec<Eid> = Vec::new();
-        for &si in &flat[f] {
-            n += 1;
-            if let S::Call(p, _) = ir.st[si as usize] { sites[p as usize] += 1; n += 2 }
-            stmt_exprs(ir, ir.st[si as usize], &mut |e| stack.push(e));
-            while let Some(e) = stack.pop() { n += 1; each_child(ir, e, &mut |c| stack.push(c)) }
-        }
-        an.size.push(n);
-    }
     for (f, x) in ir.funcs.iter().enumerate() {
         an.inline.push(x.proc && !x.yields && !x.retires && !x.allocs && !ir.has_return && (an.size[f] <= 90 || sites[f] == 1 && an.size[f] <= 500));
     }
@@ -417,8 +403,8 @@ const ATTR: u64 = 1 << 63;
 fn bit(v: u32) -> u64 { 1 << (v % 63) }
 /// 構造が同じ純粋な式に同じ番号を付ける。deps は依存する変数の集合 (63で折り畳んだ近似)
 fn canonicalize(ir: &Ir, an: &mut Analysis) {
-    let is_rand = |v: V| is_str(v) && matches!(length(v), 3 | 6) && { let s = to_string(v); s == "random" || s == "any" };
-    an.has_random = ir.ex.iter().any(|e| matches!(e, E::Const(v) if is_rand(*v))) || ir.vars.iter().any(|v| is_rand(v.init) || v.items.iter().any(|&x| is_rand(x)));
+    let (random, any) = (latin(b"random"), latin(b"any"));
+    an.has_random = ir.vars.iter().any(|v| v.rand) || ir.ex.iter().any(|e| matches!(*e, E::Const(v) if v == random || v == any));
     let mut map: std::collections::HashMap<(u8, u64, u32), u32, Fx> = Default::default();
     an.canon = vec![NOCACHE; ir.ex.len()];
     for (i, &e) in ir.ex.iter().enumerate() {
@@ -451,14 +437,20 @@ fn canonicalize(ir: &Ir, an: &mut Analysis) {
 #[derive(Default)]
 pub struct Fx(u64);
 impl std::hash::Hasher for Fx {
-    fn write(&mut self, b: &[u8]) { for &x in b { self.write_u64(x as u64) } }
+    fn write(&mut self, b: &[u8]) {
+        let mut c = b.chunks_exact(8);
+        for x in &mut c { self.write_u64(u64::from_le_bytes(x.try_into().unwrap())) }
+        let mut t = [0; 8];
+        t[..c.remainder().len()].copy_from_slice(c.remainder());
+        self.write_u64(u64::from_le_bytes(t));
+    }
     fn write_u8(&mut self, x: u8) { self.write_u64(x as u64) }
     fn write_u32(&mut self, x: u32) { self.write_u64(x as u64) }
     fn write_u64(&mut self, x: u64) { self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95) }
-    fn finish(&self) -> u64 { self.0 }
+    fn finish(&self) -> u64 { self.0 ^ self.0 >> 32 }
 }
 impl std::hash::BuildHasher for Fx { type Hasher = Fx; fn build_hasher(&self) -> Fx { Fx(0) } }
-fn reads_all(r: u16) -> bool { matches!(RT[r as usize].0, "clone" | "sensing_of") }
+fn reads_all(r: u16) -> bool { is!(r, "clone" | "sensing_of") }
 
 // ---- 生成 ----
 
@@ -539,13 +531,7 @@ impl G<'_, '_> {
             for (l, i) in d { if !self.avail.iter().any(|a| a.local == l) { if i { self.fi(l) } else { self.ff(l) } } }
         }
     }
-    fn callee_mask(&self, p: u32) -> u64 {
-        let mut m = ATTR;
-        for s in [&self.an.writes[p as usize], &self.an.items[p as usize]] {
-            for (w, &b) in s.iter().enumerate() { let mut b = b; while b != 0 { m |= bit(w as u32 * 64 + b.trailing_zeros()); b &= b - 1 } }
-        }
-        m
-    }
+    fn callee_mask(&self, p: u32) -> u64 { self.an.mask[p as usize] }
     fn block_mask(&self, b: Block) -> u64 {
         let mut m = 0;
         for i in b.a..b.a + b.n {
@@ -613,7 +599,7 @@ impl G<'_, '_> {
     fn risky(&self, e: Eid) -> bool {
         match self.ex(e) {
             E::Const(_) => false,
-            E::Bin(b, x, y) if self.is_arith(e) => nanable(self.ir, b, x, y) || self.risky(x) || self.risky(y),
+            E::Bin(_, x, y) if self.is_arith(e) => self.ir.nan[e as usize] || self.risky(x) || self.risky(y),
             E::Un(_, x) if self.is_arith(e) => self.ty(e) & NANT != 0 || self.risky(x),
             _ => { let t = self.ty(e); !(t == NUM || t == BOOL || t == STR || self.num_item(e)) }
         }
@@ -935,10 +921,10 @@ impl G<'_, '_> {
             E::Rt(r, a) if self.join_of(r, a).is_some() => {
                 // 連結してすぐ1文字/長さだけ使うなら、文字列を作らない
                 let (p, q) = self.join_of(r, a).unwrap();
-                if RT[r as usize].0 == "length" { self.boxed(p); self.call(r as u32); self.boxed(q); self.call(r as u32); self.op(o::F_ADD) }
+                if is!(r, "length") { self.boxed(p); self.call(r as u32); self.boxed(q); self.call(r as u32); self.op(o::F_ADD) }
                 else { let i = self.ir.args[a.0 as usize]; self.num(i); self.boxed(p); self.boxed(q); self.call(rid!("letter2")); self.op(o::F_BITS) }
             }
-            E::Rt(r, a) if RT[r as usize].0 == "random" && self.random_kind(a).is_some() => {
+            E::Rt(r, a) if is!(r, "random") && self.random_kind(a).is_some() => {
                 let k = self.random_kind(a).unwrap();
                 for i in 0..2 { let e = self.ir.args[(a.0 + i) as usize]; self.num(e) }
                 self.call(if k { rid!("random_int") } else { rid!("random_float") });
@@ -968,8 +954,8 @@ impl G<'_, '_> {
         match (k(0), k(1)) { (Some(true), Some(true)) => Some(true), (Some(false), _) | (_, Some(false)) => Some(false), _ => None }
     }
     fn join_of(&self, r: u16, a: Args) -> Option<(Eid, Eid)> {
-        let i = match RT[r as usize].0 { "length" => a.0, "letter" => a.0 + 1, _ => return None };
-        match self.ex(self.ir.args[i as usize]) { E::Rt(j, b) if RT[j as usize].0 == "join" => Some((self.ir.args[b.0 as usize], self.ir.args[b.0 as usize + 1])), _ => None }
+        let i = if is!(r, "length") { a.0 } else if is!(r, "letter") { a.0 + 1 } else { return None };
+        match self.ex(self.ir.args[i as usize]) { E::Rt(j, b) if is!(j, "join") => Some((self.ir.args[b.0 as usize], self.ir.args[b.0 as usize + 1])), _ => None }
     }
     fn boxed(&mut self, e: Eid) {
         if let E::Const(v) = self.ex(e) { self.op(0x42); return sleb(&mut self.c, v as i64) }
@@ -995,9 +981,7 @@ impl G<'_, '_> {
             _ => None,
         }
     }
-    /// 添字 (i32) を評価。0 は「範囲外または要変換」
-    fn index(&mut self, i: Eid) { self.index_off(i, 0) }
-    /// 添字 + k
+    /// 添字 (i32) + k を評価。0 は「範囲外または要変換」
     fn index_off(&mut self, i: Eid, k: i32) {
         if let E::Const(v) = self.ex(i) { if is_num(v) { return self.ic((f(v) as i32).wrapping_add(k)) } }
         if let Some((x, c)) = self.split_index(i) { return self.index_off(x, k.wrapping_add(c)) }
@@ -1250,7 +1234,8 @@ impl G<'_, '_> {
     }
     fn plain_call(&mut self, p: u32, a: Args) {
         if self.can_inline(p) { return self.inline_call(p, a) }
-        self.get_target_for(p);
+        self.need(p);
+        self.get_target();
         for i in 0..a.1 { self.arg(p, a, i) }
         // 引数の評価後に書き戻す
         self.flush(Some(p));
@@ -1271,7 +1256,8 @@ impl G<'_, '_> {
         let e = self.ir.args[(a.0 + i) as usize];
         if self.ir.funcs[p as usize].pnum[i as usize] { self.num(e) } else { self.val(e) }
     }
-    fn get_target_for(&mut self, _p: u32) { self.get_target() }
+    /// p への呼び出しを生成した
+    fn need(&mut self, p: u32) { if !self.called[p as usize] { self.called[p as usize] = true; self.todo.push(p) } }
     fn gc_check(&mut self) {
         if self.ir.has_return { return }
         let a = self.env.gc_flag;
@@ -1679,6 +1665,7 @@ impl G<'_, '_> {
                 self.bind(end);
             }
             S::Call(p, a) => {
+                self.need(p);
                 let after = self.label();
                 let mut ls = Vec::new();
                 for i in 0..a.1 { self.arg(p, a, i); let l = self.lf(); self.set(l); ls.push(l) }
@@ -1714,7 +1701,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut types: Vec<Vec<u8>> = vec![vec![0x60, 2, I32, I32, 1, I32]];
     let mut type_of = |t: Vec<u8>| -> u32 { types.iter().position(|x| *x == t).unwrap_or_else(|| { types.push(t); types.len() - 1 }) as u32 };
     let mut imports = Vec::new();
-    let mut imp = |imports: &mut Vec<u8>, name: &str, t: u32| { imports.extend_from_slice(b"\x01r"); leb(imports, name.len() as u32); imports.extend_from_slice(name.as_bytes()); imports.push(0); leb(imports, t) };
+    let imp = |imports: &mut Vec<u8>, name: &str, t: u32| { imports.extend_from_slice(b"\x01r"); leb(imports, name.len() as u32); imports.extend_from_slice(name.as_bytes()); imports.push(0); leb(imports, t) };
     leb(&mut imports, RT.len() as u32 + 4);
     for (name, args, ret, _) in RT {
         let mut t = vec![0x60, args.len() as u8];
@@ -1733,14 +1720,18 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let nf = ir.funcs.len();
     let npred = ir.hats.iter().filter(|h| h.pred.is_some()).count();
     leb(&mut funcs, (nf + npred) as u32);
+    let mut ftypes = vec![0u32; nf];
+    let mut bodies: Vec<std::ops::Range<usize>> = vec![0..0; nf]; // text の中の範囲
+    let mut text: Vec<u8> = Vec::with_capacity(1 << 16);
     leb(&mut code, (nf + npred) as u32);
-    let mut slots = Vec::with_capacity(nf);
+    let mut slots = vec![0; nf];
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
         inl: Vec::new(), inl_f: Vec::new(), budget: 0,
-        avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(),
+        avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(),
     };
+    for h in ir.hats.iter().rev() { g.need(h.func) }
     let finish = |g: &G, code: &mut Vec<u8>, head: &[u8]| {
         let mut l = Vec::new();
         let mut runs: Vec<(u32, u8)> = Vec::new();
@@ -1754,10 +1745,22 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
         g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
         g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500;
     };
-    for f in 0..nf {
+    let pt = type_of(vec![0x60, 1, I32, 1, I32]);
+    let mut preds = Vec::new();
+    // 条件の中からも手続きが呼ばれ得るので先に作る
+    for h in &ir.hats {
+        if let Some(p) = h.pred {
+            reset(&mut g, h.func as usize, 1, false);
+            g.bool(p);
+            g.op(o::END);
+            finish(&g, &mut preds, &[]);
+        }
+    }
+    while let Some(f) = g.todo.pop() {
+        let f = f as usize;
         let fun = &ir.funcs[f];
+        let at = text.len();
         if fun.yields {
-            leb(&mut funcs, 0);
             reset(&mut g, f, 2, true);
             g.nslots = 2 + fun.nparams;
             g.st = g.li();
@@ -1779,15 +1782,15 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
             head.push(0x0E); leb(&mut head, n);
             for i in 0..=n { leb(&mut head, i) }
             head.push(o::END);
-            finish(&g, &mut code, &head);
-            slots.push(g.nslots);
+            finish(&g, &mut text, &head);
+            slots[f] = g.nslots;
         } else {
             let mut t = vec![0x60];
             leb(&mut t, 1 + fun.nparams);
             t.push(I32);
             t.extend(std::iter::repeat(F64).take(fun.nparams as usize));
             if fun.retires { t.extend([1, I32]) } else { t.push(0) }
-            leb(&mut funcs, type_of(t));
+            ftypes[f] = type_of(t);
             reset(&mut g, f, 1 + fun.nparams, false);
             if fun.allocs && !ir.has_return {
                 let strs: Vec<u32> = (0..fun.nparams).filter(|&i| fun.params[i as usize] & STR != 0).collect();
@@ -1803,20 +1806,18 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
             g.block(fun.body, false);
             g.leave(0);
             g.op(o::END);
-            finish(&g, &mut code, &[]);
-            slots.push(0);
+            finish(&g, &mut text, &[]);
         }
+        bodies[f] = at..text.len();
     }
-    let pt = type_of(vec![0x60, 1, I32, 1, I32]);
-    for h in &ir.hats {
-        if let Some(p) = h.pred {
-            leb(&mut funcs, pt);
-            reset(&mut g, h.func as usize, 1, false);
-            g.bool(p);
-            g.op(o::END);
-            finish(&g, &mut code, &[]);
-        }
+    code.reserve(text.len() + preds.len() + nf * 3);
+    for f in 0..nf {
+        leb(&mut funcs, ftypes[f]);
+        // 呼ばれない関数は unreachable だけ
+        if bodies[f].is_empty() { code.extend_from_slice(&[3, 0, 0, o::END]) } else { code.extend_from_slice(&text[bodies[f].clone()]) }
     }
+    for _ in 0..npred { leb(&mut funcs, pt) }
+    code.extend_from_slice(&preds);
     let mut out = b"\0asm\x01\0\0\0".to_vec();
     let mut ts = Vec::new();
     leb(&mut ts, types.len() as u32);

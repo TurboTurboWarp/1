@@ -1,4 +1,5 @@
-// 使い方: node bench/run.mjs [--verify] [--frames N] [--budget ms] [--shot] [--jobs N] [id...]
+// 使い方: node bench/run.mjs [--verify] [--frames N] [--budget ms] [--shot] [--jobs N] [--warm] [id...]
+// --warm: 再生画面と同じく、先にコンパイラを暖める。
 // --verify: 毎回状態を比較 (時間は参考値)。省略時: 時間だけ測る。
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,7 +8,7 @@ import os from 'node:os';
 import puppeteer from 'puppeteer-core';
 
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? d : typeof d === 'boolean' ? true : Number(process.argv[i + 1]); };
-const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1);
+const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1), warm = arg('warm', false);
 const args = process.argv.slice(2);
 let ids = args.filter((a, i) => /^\d+$/.test(a) && !/^--(frames|budget|jobs)$/.test(args[i - 1] || ''));
 const titles = Object.fromEntries(JSON.parse(fs.readFileSync('bench/projects.json')).map(p => [p.id, p.title]));
@@ -78,8 +79,8 @@ await Promise.all(Array.from({length: jobs}, async () => {
     while (queue.length) {
         const id = queue.shift();
         const a = await run('runReference', id, {frames, budget, verify, shot});
-        const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot});
-        const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, ttwCompile: b.compile, error: b.error, refError: a.error, logs: b.logs};
+        const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot, warm});
+        const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, error: b.error, refError: a.error, logs: b.logs};
         if (!a.error && !b.error && verify) r.diff = compare(a, b, a.names);
         if (shot) for (const [n, x] of [['tw', a], ['ttw', b]]) if (x.shot) fs.writeFileSync(`bench/out/${id}-${n}.png`, Buffer.from(x.shot.split(',')[1], 'base64'));
         if (a.pen && b.pen) {

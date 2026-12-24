@@ -1,4 +1,9 @@
 #![allow(static_mut_refs)]
+/// ランタイム関数の番号 (コンパイル時に決まる)
+macro_rules! rid { ($n:literal) => {{ const I: u32 = crate::codegen::id($n); I }} }
+/// その番号のどれかか
+macro_rules! is { ($r:expr, $($n:literal)|+) => {{ let r = $r as u32; $(r == rid!($n))||+ }} }
+
 mod codegen;
 mod draw;
 mod ir;
@@ -43,6 +48,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     rt::init();
     let src = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
     let Some(js) = json::parse(src) else { return 0 };
+    unsafe { js_mark(0) }
     if let Some(c) = js.root().get("targets").and_then(|t| t.iter().find(|t| t.get("isStage").map_or(false, |s| s.bool()))).and_then(|t| t.get("comments")) {
         for (_, x) in c.entries() {
             let t = x.get("text").map(|t| t.str()).unwrap_or_default();
@@ -55,6 +61,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         }
     }
     let Some(mut ir) = ir::build(&js, VARS) else { return 0 };
+    unsafe { js_mark(1) }
     ir::normalize_all(&mut ir);
     // 複製され得るスプライト
     let mut dynamic = false;
@@ -73,6 +80,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     }
     for t in &mut ir.targets { t.cloneable = !t.stage && (dynamic || names.iter().any(|n| *n == t.name)) }
     let an = codegen::analyze(&mut ir);
+    unsafe { js_mark(2) }
 
     let r = rt();
     let mut info = String::from("{\"costumes\":[");
@@ -156,7 +164,9 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         gc_flag: &raw const GC_FLAG as u32, shadow: &raw const SHADOW_PTR as u32, ret: &raw const RET as u32,
         targets: r.targets.iter().map(|&t| t as u32).collect(), off,
     };
+    unsafe { js_mark(3) }
     let g = codegen::generate(&ir, &an, &env, table);
+    unsafe { js_mark(4) }
     unsafe { if DEBUG_LOOPS || KEEP_NAMES { NAMES = ir.funcs.iter().map(|f| format!("{} / {} warp={}", ir.targets[f.target as usize].name, f.name, f.warp)).collect() } }
     r.slots = g.slots;
     r.table = table;
@@ -177,7 +187,7 @@ extern "C" fn info() -> u32 { unsafe { out(std::mem::take(&mut INFO).into_bytes(
 fn write_json(o: &mut String, j: json::J) {
     match j.n() {
         json::N::Arr(..) => { o.push('['); for (i, x) in j.iter().enumerate() { if i > 0 { o.push(',') } write_json(o, x) } o.push(']') }
-        json::N::Obj(..) => { o.push('{'); for (i, (k, x)) in j.entries().enumerate() { if i > 0 { o.push(',') } esc(o, &k); o.push(':'); write_json(o, x) } o.push('}') }
+        json::N::Obj(..) => { o.push('{'); for (i, (k, x)) in j.entries().filter(|(k, _)| k != "value").enumerate() { if i > 0 { o.push(',') } esc(o, &k); o.push(':'); write_json(o, x) } o.push('}') }
         json::N::Str(..) => esc(o, &j.str()),
         json::N::Null => o.push_str("null"),
         _ => o.push_str(&j.str()),

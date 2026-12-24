@@ -1,4 +1,4 @@
-//! ゼロコピーのJSONパーサ。全ノードを1本の配列に置く。
+//! ゼロコピーのJSONパーサ。ノードは8バイトに詰め、子を親ごとに連続して1本の配列に置く。
 use crate::value::{num, string, V};
 use std::borrow::Cow;
 
@@ -7,75 +7,156 @@ pub enum N {
     Null,
     Bool(bool),
     Num(f64),
-    Str(u32, u32, bool), // 開始, 長さ, エスケープあり
+    Str(u32, u32, u8),   // 開始, 長さ, 中身の種類
     Arr(u32, u32),       // kids 内の範囲
     Obj(u32, u32),       // kids 内の範囲 (key, value の組)
     List(u32),           // "lists" の中身。値へ直接変換済み
 }
 
-pub struct Json<'a> { src: &'a [u8], nodes: Vec<N>, kids: Vec<u32>, lists: Vec<std::cell::Cell<Vec<V>>> }
+/// 文字列の中身: ASCIIのみ / 非ASCIIあり / エスケープあり
+const ASCII: u8 = 0;
+const HI: u8 = 1;
+const ESC: u8 = 2;
+
+/// 詰めたノード: 上位3ビットが種類。文字列は 種類2 + 長さ27 + 開始32、配列等は 個数29 + 開始32
+#[derive(Clone, Copy)]
+struct P8(u64);
+impl P8 {
+    #[inline(always)]
+    fn new(t: u64, n: u64, a: u32) -> P8 { P8(t << 61 | n << 32 | a as u64) }
+}
+
+pub struct Json<'a> { src: &'a [u8], root: P8, kids: Vec<P8>, nums: Vec<f64>, lists: Vec<std::cell::Cell<Vec<V>>> }
 
 #[derive(Clone, Copy)]
-pub struct J<'a> { d: &'a Json<'a>, i: u32 }
+pub struct J<'a> { d: &'a Json<'a>, v: P8 }
 
-struct P<'a> { s: &'a [u8], p: usize, nodes: Vec<N>, kids: Vec<u32>, tmp: Vec<u32>, lists: Vec<std::cell::Cell<Vec<V>>>, in_lists: bool, depth: u32 }
+struct P<'a> { s: &'a [u8], p: usize, kids: Vec<P8>, nums: Vec<f64>, tmp: Vec<P8>, lists: Vec<std::cell::Cell<Vec<V>>>, in_lists: bool, depth: u32 }
+
+/// 次の '"' か '\\' の位置。hi には途中に非ASCIIがあったかを足す
+#[inline(always)]
+fn scan(s: &[u8], mut p: usize, hi: &mut bool) -> Option<usize> {
+    use std::arch::wasm32::*;
+    while p + 16 <= s.len() {
+        let v = unsafe { v128_load(s.as_ptr().add(p) as *const v128) };
+        let m = u8x16_bitmask(v128_or(u8x16_eq(v, u8x16_splat(b'"')), u8x16_eq(v, u8x16_splat(b'\\')))) as u32;
+        let h = u8x16_bitmask(v) as u32;
+        if m != 0 { *hi |= h & (m - 1) & !m != 0; return Some(p + m.trailing_zeros() as usize) }
+        *hi |= h != 0;
+        p += 16;
+    }
+    loop { match *s.get(p)? { b'"' | b'\\' => return Some(p), c => { *hi |= c > 127; p += 1 } } }
+}
 
 impl P<'_> {
     /// リストの中身 [値, 値, ...] を値の列へ直接変換する
-    fn values(&mut self) -> Option<u32> {
+    fn values(&mut self) -> Option<P8> {
         self.p += 1;
         let mut out: Vec<V> = Vec::new();
-        loop {
+        // 小分けに呼ぶ: 長いリストの途中でも最適化済みのコードへ切り替わるようにする
+        if !self.some_values(&mut out)? {
+            out.reserve_exact(self.count());
+            while !self.some_values(&mut out)? {}
+        }
+        self.lists.push(std::cell::Cell::new(out));
+        Some(P8::new(6, 0, self.lists.len() as u32 - 1))
+    }
+    /// 残りの要素数の見積もり (最初の ']' までのカンマの数)
+    #[inline(never)]
+    fn count(&self) -> usize {
+        use std::arch::wasm32::*;
+        let (mut p, mut n) = (self.p, 1);
+        while p + 16 <= self.s.len() {
+            let v = unsafe { v128_load(self.s.as_ptr().add(p) as *const v128) };
+            n += u8x16_bitmask(u8x16_eq(v, u8x16_splat(b','))).count_ones() as usize;
+            if v128_any_true(u8x16_eq(v, u8x16_splat(b']'))) { break }
+            p += 16;
+        }
+        n
+    }
+    #[inline(never)]
+    fn some_values(&mut self, out: &mut Vec<V>) -> Option<bool> {
+        for _ in 0..2048 {
             self.ws();
             let c = *self.s.get(self.p)?;
             match c {
-                b']' => { self.p += 1; break }
-                b',' => { self.p += 1; continue }
+                b']' => { self.p += 1; return Some(true) }
+                b',' => self.p += 1,
                 b'"' => {
                     self.p += 1;
                     let a = self.p;
+                    // 6文字以下のASCIIは8バイトまとめて読み、そのまま埋め込み文字列にする
+                    if a + 8 <= self.s.len() {
+                        const L: u64 = 0x0101_0101_0101_0101;
+                        const H: u64 = L << 7;
+                        let x = unsafe { (self.s.as_ptr().add(a) as *const u64).read_unaligned() };
+                        let q = x ^ (L * b'"' as u64);
+                        let n = (q.wrapping_sub(L) & !q & H).trailing_zeros() / 8;
+                        if n <= 6 {
+                            let y = x & ((1 << (n * 8)) - 1);
+                            let b = y ^ (L * b'\\' as u64);
+                            // エスケープ・非ASCII・0 (使う範囲のみ) が無いこと
+                            if (y | (b.wrapping_sub(L) & !b) | (y.wrapping_sub(L) & ((1 << (n * 8)) - 1))) & H == 0 {
+                                out.push(crate::value::EMPTY | y);
+                                self.p = a + n as usize + 1;
+                                continue;
+                            }
+                        }
+                    }
                     let (mut esc, mut hi) = (false, false);
                     loop {
-                        match *self.s.get(self.p)? { b'"' => break, b'\\' => { esc = true; self.p += 2 } c => { hi |= c > 127; self.p += 1 } }
+                        self.p = scan(self.s, self.p, &mut hi)?;
+                        if self.s[self.p] == b'"' { break }
+                        esc = true;
+                        self.p += 2;
                     }
-                    let s = &self.s[a..self.p];
+                    let s = self.s.get(a..self.p)?;
                     self.p += 1;
                     out.push(if esc { crate::value::wide(&unescape(s)) } else if hi { string(&String::from_utf8_lossy(s)) } else { crate::value::latin(s) });
                 }
                 b't' => { self.p += 4; out.push(crate::value::TRUE) }
                 b'f' => { self.p += 5; out.push(crate::value::FALSE) }
                 b'n' => { self.p += 4; out.push(string("null")) }
-                b'0'..=b'9' | b'-' => {
-                    let a = self.p;
-                    while self.p < self.s.len() && matches!(self.s[self.p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { self.p += 1 }
-                    out.push(num(crate::value::parse(crate::value::Chars::L(&self.s[a..self.p]))));
-                }
+                b'0'..=b'9' | b'-' => { let n = self.number()?; out.push(num(n)) }
                 _ => return None,
             }
         }
-        self.lists.push(std::cell::Cell::new(out));
-        let i = self.lists.len() as u32 - 1;
-        Some(self.add(N::List(i)))
+        Some(false)
+    }
+    #[inline(always)]
+    fn number(&mut self) -> Option<f64> {
+        let a = self.p;
+        // 短い整数
+        let mut n = 0u32;
+        while let Some(d) = self.s.get(self.p).map(|c| c.wrapping_sub(b'0')).filter(|&d| d < 10) {
+            if self.p - a == 9 { break }
+            n = n * 10 + d as u32;
+            self.p += 1;
+        }
+        let more = |c: Option<&u8>| matches!(c, Some(b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'));
+        if self.p > a && !more(self.s.get(self.p)) { return Some(n as f64) }
+        while more(self.s.get(self.p)) { self.p += 1 }
+        if a == self.p { return None }
+        Some(crate::value::parse(crate::value::Chars::L(&self.s[a..self.p])))
     }
     #[inline(always)]
     fn ws(&mut self) { while self.p < self.s.len() && self.s[self.p] <= 32 { self.p += 1 } }
-    #[inline(always)]
-    fn add(&mut self, n: N) -> u32 { self.nodes.push(n); self.nodes.len() as u32 - 1 }
-    fn str(&mut self) -> Option<u32> {
+    fn str(&mut self) -> Option<P8> {
         self.p += 1;
         let a = self.p;
-        let mut esc = false;
+        let (mut esc, mut hi) = (false, false);
         loop {
-            match *self.s.get(self.p)? {
-                b'"' => break,
-                b'\\' => { esc = true; self.p += 2 }
-                _ => self.p += 1,
-            }
+            self.p = scan(self.s, self.p, &mut hi)?;
+            if self.s[self.p] == b'"' { break }
+            esc = true;
+            self.p += 2;
         }
         self.p += 1;
-        Some(self.add(N::Str(a as u32, (self.p - 1 - a) as u32, esc)))
+        let n = self.p - 1 - a;
+        if n >= 1 << 27 { return None }
+        Some(P8::new(3, (if esc { ESC } else { hi as u8 } as u64) << 27 | n as u64, a as u32))
     }
-    fn val(&mut self) -> Option<u32> {
+    fn val(&mut self) -> Option<P8> {
         self.ws();
         match *self.s.get(self.p)? {
             b'"' => self.str(),
@@ -88,14 +169,15 @@ impl P<'_> {
                 self.ws();
                 if *self.s.get(self.p)? == end { self.p += 1 } else {
                     loop {
+                        let mut lists = false;
                         if c == b'{' {
                             self.ws();
                             let k = self.str()?;
                             self.tmp.push(k);
+                            lists = !self.in_lists && k.0 >> 32 == (3 << 29 | 5) && self.s[k.0 as u32 as usize..].starts_with(b"lists");
                             self.ws();
                             self.p += 1;
                         }
-                        let lists = c == b'{' && !self.in_lists && matches!(self.nodes.last(), Some(&N::Str(a, 5, false)) if &self.s[a as usize..a as usize + 5] == b"lists");
                         if lists { self.in_lists = true; self.depth = 0 }
                         let v = self.val()?;
                         if lists { self.in_lists = false }
@@ -112,45 +194,51 @@ impl P<'_> {
                 let n = (self.tmp.len() - base) as u32;
                 self.kids.extend_from_slice(&self.tmp[base..]);
                 self.tmp.truncate(base);
-                Some(self.add(if c == b'{' { N::Obj(at, n) } else { N::Arr(at, n) }))
+                Some(P8::new(if c == b'{' { 5 } else { 4 }, n as u64, at))
             }
-            b't' => { self.p += 4; Some(self.add(N::Bool(true))) }
-            b'f' => { self.p += 5; Some(self.add(N::Bool(false))) }
-            b'n' => { self.p += 4; Some(self.add(N::Null)) }
+            b't' => { self.p += 4; Some(P8::new(1, 0, 1)) }
+            b'f' => { self.p += 5; Some(P8::new(1, 0, 0)) }
+            b'n' => { self.p += 4; Some(P8::new(0, 0, 0)) }
             _ => {
-                let a = self.p;
-                while self.p < self.s.len() && matches!(self.s[self.p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { self.p += 1 }
-                if a == self.p { return None }
-                let n = crate::value::parse(crate::value::Chars::L(&self.s[a..self.p]));
-                Some(self.add(N::Num(n)))
+                let n = self.number()?;
+                self.nums.push(n);
+                Some(P8::new(2, 0, self.nums.len() as u32 - 1))
             }
         }
     }
 }
 
 pub fn parse(s: &[u8]) -> Option<Json<'_>> {
-    let mut p = P { s, p: 0, nodes: Vec::with_capacity((s.len() / 8).min(1 << 20)), kids: Vec::with_capacity((s.len() / 8).min(1 << 20)), tmp: Vec::new(), lists: Vec::new(), in_lists: false, depth: 0 };
-    p.val()?;
-    Some(Json { src: s, nodes: p.nodes, kids: p.kids, lists: p.lists })
+    let mut p = P { s, p: 0, kids: Vec::with_capacity((s.len() / 16).min(1 << 20)), nums: Vec::new(), tmp: Vec::new(), lists: Vec::new(), in_lists: false, depth: 0 };
+    let root = p.val()?;
+    Some(Json { src: s, root, kids: p.kids, nums: p.nums, lists: p.lists })
 }
 
 impl<'a> Json<'a> {
-    pub fn root(&'a self) -> J<'a> { J { d: self, i: self.nodes.len() as u32 - 1 } }
+    pub fn root(&'a self) -> J<'a> { J { d: self, v: self.root } }
     fn raw(&self, a: u32, n: u32) -> &'a [u8] { &self.src[a as usize..(a + n) as usize] }
 }
 
 impl<'a> J<'a> {
     #[inline(always)]
-    pub fn n(&self) -> N { self.d.nodes[self.i as usize] }
+    pub fn n(&self) -> N {
+        let v = self.v.0;
+        let (a, n) = (v as u32, (v >> 32) as u32 & 0x1FFF_FFFF);
+        match v >> 61 {
+            0 => N::Null,
+            1 => N::Bool(a != 0),
+            2 => N::Num(self.d.nums[a as usize]),
+            3 => N::Str(a, n & 0x7FF_FFFF, (n >> 27) as u8),
+            4 => N::Arr(a, n),
+            5 => N::Obj(a, n),
+            _ => N::List(a),
+        }
+    }
     pub fn get(&self, k: &str) -> Option<J<'a>> {
         if let N::Obj(a, n) = self.n() {
-            for i in 0..n / 2 {
-                let key = self.d.kids[(a + i * 2) as usize];
-                if let N::Str(p, l, false) = self.d.nodes[key as usize] {
-                    if l as usize == k.len() && self.d.raw(p, l) == k.as_bytes() {
-                        return Some(J { d: self.d, i: self.d.kids[(a + i * 2 + 1) as usize] });
-                    }
-                }
+            let want = 3 << 29 | k.len() as u64;
+            for e in self.d.kids[a as usize..(a + n) as usize].chunks_exact(2) {
+                if e[0].0 >> 32 == want && self.d.raw(e[0].0 as u32, k.len() as u32) == k.as_bytes() { return Some(J { d: self.d, v: e[1] }) }
             }
         }
         None
@@ -158,7 +246,7 @@ impl<'a> J<'a> {
     pub fn len(&self) -> usize { match self.n() { N::Arr(_, n) => n as usize, N::Obj(_, n) => n as usize / 2, _ => 0 } }
     pub fn at(&self, i: usize) -> Option<J<'a>> {
         match self.n() {
-            N::Arr(a, n) if i < n as usize => Some(J { d: self.d, i: self.d.kids[a as usize + i] }),
+            N::Arr(a, n) if i < n as usize => Some(J { d: self.d, v: self.d.kids[a as usize + i] }),
             _ => None,
         }
     }
@@ -166,7 +254,7 @@ impl<'a> J<'a> {
     pub fn entries(self) -> impl Iterator<Item = (Cow<'a, str>, J<'a>)> {
         let (a, n) = if let N::Obj(a, n) = self.n() { (a, n / 2) } else { (0, 0) };
         (0..n).map(move |i| {
-            let g = |o| J { d: self.d, i: self.d.kids[(a + i * 2 + o) as usize] };
+            let g = |o| J { d: self.d, v: self.d.kids[(a + i * 2 + o) as usize] };
             (g(0).str(), g(1))
         })
     }
@@ -177,8 +265,9 @@ impl<'a> J<'a> {
     pub fn is_str(&self) -> bool { matches!(self.n(), N::Str(..)) }
     pub fn str(&self) -> Cow<'a, str> {
         match self.n() {
-            N::Str(a, n, false) => String::from_utf8_lossy(self.d.raw(a, n)),
-            N::Str(a, n, true) => Cow::Owned(String::from_utf16_lossy(&unescape(self.d.raw(a, n)))),
+            N::Str(a, n, ASCII) => Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(self.d.raw(a, n)) }),
+            N::Str(a, n, HI) => String::from_utf8_lossy(self.d.raw(a, n)),
+            N::Str(a, n, _) => Cow::Owned(String::from_utf16_lossy(&unescape(self.d.raw(a, n)))),
             N::Num(n) => Cow::Owned(ryu_js::Buffer::new().format(n).to_string()),
             N::Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
             _ => Cow::Borrowed(""),
@@ -191,11 +280,9 @@ impl<'a> J<'a> {
         match self.n() {
             N::Num(n) => num(n),
             N::Bool(b) => crate::value::boolean(b),
-            N::Str(a, n, false) => {
-                let s = self.d.raw(a, n);
-                if s.is_ascii() { crate::value::latin(s) } else { string(&String::from_utf8_lossy(s)) }
-            }
-            N::Str(a, n, true) => crate::value::wide(&unescape(self.d.raw(a, n))),
+            N::Str(a, n, ASCII) => crate::value::latin(self.d.raw(a, n)),
+            N::Str(a, n, HI) => string(&String::from_utf8_lossy(self.d.raw(a, n))),
+            N::Str(a, n, _) => crate::value::wide(&unescape(self.d.raw(a, n))),
             _ => string("null"),
         }
     }

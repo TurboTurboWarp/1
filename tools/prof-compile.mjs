@@ -1,0 +1,25 @@
+// コンパイラ自身のプロファイル (暖まった状態): node tools/prof-compile.mjs [id...]
+import fs from 'node:fs';
+import inspector from 'node:inspector';
+import {unzip} from '../web/sb3.js';
+import {Core} from '../web/core.js';
+const mod = await WebAssembly.compile(fs.readFileSync('dist/ttw.wasm'));
+let ids = process.argv.slice(2);
+if (!ids.length) ids = fs.readdirSync('projects').map(f => f.replace('.sb3', '')).filter(i => i !== '1201938491');
+const js = [];
+for (const id of ids) js.push((await unzip(new Uint8Array(fs.readFileSync(`projects/${id}.sb3`)))).get('project.json'));
+const sum = [0, 0, 0, 0, 0, 0, 0];
+const run = async n => { for (let i = 0; i < n; i++) for (const j of js) { const c = await Core.load(mod, j, {}); [c.times.codegen, c.times.engine, ...c.times.stages].forEach((v, k) => { sum[k] += v; }); } };
+const N = ids.length > 5 ? 2 : 20;
+await run(N);
+sum.fill(0);
+const s = new inspector.Session(); s.connect();
+const post = (m, p) => new Promise((ok, ng) => s.post(m, p, (e, r) => (e ? ng(e) : ok(r))));
+await post('Profiler.enable'); await post('Profiler.setSamplingInterval', {interval: 200}); await post('Profiler.start');
+await run(N);
+const {profile} = await post('Profiler.stop');
+const self = new Map(), names = new Map(profile.nodes.map(x => [x.id, x.callFrame.functionName || '(anon)']));
+profile.samples.forEach((x, i) => { const k = names.get(x); self.set(k, (self.get(k) || 0) + profile.timeDeltas[i]); });
+console.log(`平均 ${(js.reduce((a, j) => a + j.length, 0) / js.length / 1e6).toFixed(2)}MB`);
+console.log('codegen/engine/解析/IR/解析パス/実体/生成:', sum.map(v => (v / N / js.length).toFixed(2)).join(' / '));
+for (const [k, v] of [...self].sort((a, b) => b[1] - a[1]).slice(0, 30)) console.log(`${(v / 1000 / N / js.length).toFixed(3).padStart(8)}ms  ${k.slice(0, 150)}`);

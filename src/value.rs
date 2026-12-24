@@ -303,10 +303,10 @@ pub fn fmt_num(n: f64, out: &mut [u8; 32]) -> usize {
 }
 
 pub fn latin(s: &[u8]) -> V {
-    if s.len() <= 6 && !s.contains(&0) {
-        let mut v = EMPTY;
-        for (i, &c) in s.iter().enumerate() { v |= (c as u64) << (i * 8) }
-        return v;
+    if s.len() <= 6 {
+        let (mut v, mut zero) = (EMPTY, false);
+        for (i, &c) in s.iter().enumerate() { v |= (c as u64) << (i * 8); zero |= c == 0 }
+        if !zero { return v }
     }
     let o = alloc_obj(LATIN, s.len() as u32, s.len());
     unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), data(o), s.len()) }

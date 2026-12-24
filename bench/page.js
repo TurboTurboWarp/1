@@ -1,6 +1,7 @@
 // 同じ仮想時計・同じ乱数・同じ入力で TurboWarp / ttw を動かし、時間と状態を返す。
 import {unzip} from '../web/sb3.js';
 import {Player} from '../web/player.js';
+import {warmUp} from '../web/warmup.js';
 
 const RealDate = Date, realNow = () => performance.now();
 let FRAME = 1000 / 30;
@@ -81,7 +82,10 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     vm.attachRenderer(new RenderWebGL(canvas));
     vm.attachV2BitmapAdapter(new BitmapAdapter());
     const rt = vm.runtime;
-    await vm.loadProject(JSON.parse(new TextDecoder().decode(files.get('project.json'))));
+    // ttw のコンパイル時間は JSON の解析を含むので、同じ範囲で比べられるよう測っておく
+    const p0 = realNow(), json = JSON.parse(new TextDecoder().decode(files.get('project.json')));
+    const parse = realNow() - p0;
+    await vm.loadProject(json);
     for (let i = 0; i < 500 && rt.renderer._allSkins.some(k => k && k._svgImage && !k._svgImageLoaded && k._size[0] && k._size[1]); i++) await new Promise(r => setTimeout(r, 20));
     const [W, H] = [rt.stageWidth, rt.stageHeight];
     rt.renderer.resize(W, H);
@@ -146,13 +150,14 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     const names = {};
     for (const t of rt.targets) for (const v of Object.values(t.variables)) names[v.id] = v.name;
     const skins = rt.targets.filter(t => t.isOriginal).flatMap(t => t.sprite.costumes.map(c => { const k = r._allSkins[c.skinId]; return [t.sprite.name + '/' + c.name + '.' + c.dataFormat, ...k.size, k.rotationCenter[0], k.rotationCenter[1]]; }));
-    return {...res, compile, names, skins};
+    return {...res, compile, parse, names, skins};
 };
 
-window.runTtw = async (id, {frames, budget, verify, shot}) => {
+window.runTtw = async (id, {frames, budget, verify, shot, warm}) => {
     const files = await load(id);
     const canvas = document.getElementById('c');
     const module = await WebAssembly.compileStreaming(fetch('../dist/ttw.wasm'));
+    if (warm) await warmUp(module);
     now = EPOCH;
     const tlog = [], plog = [];
     const p = await Player.load(module, files, canvas, {audio: false, host: {

@@ -28,6 +28,8 @@ extern "C" {
     fn js_cloud(var: u32);
     fn js_debug(ptr: u32, len: u32);
     fn js_trace(n: f64);
+    /// コンパイルの段階の区切り (計測用)
+    pub fn js_mark(stage: u32);
 }
 
 pub struct Costume { pub key: V, pub name: String, pub skin: u32 }
