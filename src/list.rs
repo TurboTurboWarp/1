@@ -104,6 +104,10 @@ impl List {
         r.map_or(-1, |i| i as i32)
     }
     pub fn contents(&self) -> V {
+        // 1文字ずつの Latin-1 リスト
+        if self.items().iter().all(|&v| tag(v) == T_INL && v & 0xFFFF_FFFF_FF00 == 0 && v != EMPTY) {
+            return latin(&self.items().iter().map(|&v| v as u8).collect::<Vec<_>>());
+        }
         let sep = self.items().iter().any(|&v| length(v) != 1);
         let mut out: Vec<u16> = Vec::new();
         for (i, &v) in self.items().iter().enumerate() {

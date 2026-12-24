@@ -22,3 +22,11 @@ profile.samples.forEach((x, i) => { const f = byId.get(x).callFrame; let k = f.f
 console.log(`${total.toFixed(0)}ms`, c.times);
 for (const [k, v] of [...self].sort((a, b) => b[1] - a[1]).slice(0, 25)) console.log(`${(v / 1000).toFixed(1).padStart(8)}ms  ${k}`);
 fs.writeFileSync('bench/out/last.wasm', c.code);
+// ランタイム関数がどこから呼ばれているか
+const parent = new Map();
+for (const x of profile.nodes) for (const c2 of x.children || []) parent.set(c2, x);
+const nm = f => { const m = /wasm-function\[(\d+)\]/.exec(f.functionName); return m && !f.url.includes('ttw.wasm') ? `#${m[1]}` : f.functionName.replace(/^_R.*?3ttw/, ''); };
+const chain = new Map();
+profile.samples.forEach((x, i) => { let q = byId.get(x), p = [nm(q.callFrame)]; if (p[0][0] === '#') return; while ((q = parent.get(q.id)) && p.length < 5) { p.push(nm(q.callFrame)); if (p.at(-1)[0] === '#') break; } const k = p.join(' < '); chain.set(k, (chain.get(k) || 0) + dt[i]); });
+console.log('--');
+for (const [k, v] of [...chain].sort((a, b) => b[1] - a[1]).slice(0, 14)) console.log(`${(v / 1000).toFixed(1).padStart(8)}ms  ${k.slice(0, 200)}`);

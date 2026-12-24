@@ -83,6 +83,8 @@ pub struct Func {
     pub target: u32, pub warp: bool, pub nparams: u32, pub body: Block, pub proc: bool,
     pub params: Vec<u8>, // 引数の型
     pub pfrac: Vec<bool>,
+    /// 数値としてしか使われない引数。呼び出し側で数値にして渡す
+    pub pnum: Vec<bool>,
     pub yields: bool, pub retires: bool, pub allocs: bool, pub name: String,
 }
 pub enum HatKind { Flag, Key(String), Click, StageClick, Backdrop(String), Broadcast(String), Clone, EdgeGreater, EdgeTouch }
@@ -119,7 +121,7 @@ pub fn normalize(v: V, key: bool, frac: bool) -> V {
 
 /// 数値と文字列を区別するブロックへ流れ得る変数を求め、それ以外の初期値を数値化する
 pub fn normalize_all(ir: &mut Ir) {
-    // 用途: 1=キー, 2=コスチューム等の名前, 4=吹き出し
+    // 用途: 1=キー, 2=コスチューム等の名前または文字列操作 (数値にすると毎回文字列へ戻すことになる), 4=吹き出し
     let mut vars = vec![0u8; ir.vars.len()];
     let mut params: Vec<Vec<u8>> = ir.funcs.iter().map(|f| vec![0; f.nparams as usize]).collect();
     fn mark(ir: &Ir, e: Eid, f: usize, k: u8, vars: &mut [u8], params: &mut [Vec<u8>]) -> bool {
@@ -137,7 +139,6 @@ pub fn normalize_all(ir: &mut Ir) {
     let mut flat = Vec::new();
     for f in 0..ir.funcs.len() { flat.push(crate::codegen::flatten(ir, f)) }
     let uses = |n: &str| match n {
-        "key_down" => 1,
         "set_costume" | "set_backdrop" | "backdrop_wait" | "play" | "play_wait" => if ir.num_names { 2 } else { 0 },
         "say" | "think" | "say_secs" | "think_secs" => 4,
         _ => 0,
@@ -154,7 +155,10 @@ pub fn normalize_all(ir: &mut Ir) {
             let mut stack = Vec::new();
             crate::codegen::stmt_exprs(ir, s, &mut |e| stack.push(e));
             while let Some(e) = stack.pop() {
-                if let E::Rt(r, a) = ir.ex[e as usize] { if uses(crate::codegen::RT[r as usize].0) == 1 { mark(ir, at(a, 0), f, 1, &mut vars, &mut params); } }
+                if let E::Rt(r, a) = ir.ex[e as usize] {
+                    let (i, k) = match crate::codegen::RT[r as usize].0 { "key_down" => (0, 1), "letter" => (1, 2), "contains" | "length" => (0, 2), _ => (0, 0) };
+                    if k > 0 { mark(ir, at(a, i), f, k, &mut vars, &mut params); }
+                }
                 crate::codegen::each_child(ir, e, &mut |c| stack.push(c));
             }
         }
@@ -452,7 +456,7 @@ impl<'a> B<'a, '_> {
             None => {
                 let f = self.ir.funcs.len() as u32;
                 self.ir.funcs.push(Func { target: self.t as u32, warp, nparams: ids.len() as u32, body: Block { a: 0, n: 0 }, proc: true,
-                    params: vec![0; ids.len()], pfrac: vec![false; ids.len()], yields: false, retires: false, allocs: false, name: code.to_string() });
+                    params: vec![0; ids.len()], pfrac: vec![false; ids.len()], pnum: Vec::new(), yields: false, retires: false, allocs: false, name: code.to_string() });
                 self.variants.insert(key, f);
                 self.todo.push((self.t, code, warp, f));
                 f
@@ -732,7 +736,7 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
             let first = bd.next(b);
             let body = bd.stack(first);
             let func = ir.funcs.len() as u32;
-            ir.funcs.push(Func { target: ti as u32, warp: false, nparams: 0, body, proc: false, params: Vec::new(), pfrac: Vec::new(), yields: true, retires: true, allocs: true, name: o.to_string() });
+            ir.funcs.push(Func { target: ti as u32, warp: false, nparams: 0, body, proc: false, params: Vec::new(), pfrac: Vec::new(), pnum: Vec::new(), yields: true, retires: true, allocs: true, name: o.to_string() });
             ir.hats.push(Hat { target: ti as u32, func, kind, pred });
         }
         while let Some((ti, code, warp, f)) = todo.pop() {

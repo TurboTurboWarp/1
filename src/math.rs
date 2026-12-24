@@ -85,13 +85,31 @@ pub fn tan(a: f64) -> f64 {
     round10(mtan(PI * b / 180.0))
 }
 
+/// C の fmod (常に正確)
+#[inline]
 pub fn fmod(a: f64, b: f64) -> f64 {
     let (x, y) = (a.abs(), b.abs());
     if x < y { return a }
-    if x < 9007199254740992.0 && y > 0.0 {
-        if x.floor() == x && y.floor() == y { return ((x as u64 % y as u64) as f64).copysign(a) }
+    // 2^64 未満の整数どうし
+    if x < 18446744073709551616.0 && y >= 1.0 {
+        let (m, n) = (x as u64, y as u64);
+        if m as f64 == x && n as f64 == y { return ((m % n) as f64).copysign(a) }
     }
-    libm::fmod(a, b)
+    fmod_slow(a, x, y)
+}
+fn fmod_slow(a: f64, x: f64, y: f64) -> f64 {
+    let (p, q) = (x.to_bits(), y.to_bits());
+    let (e, g) = ((p >> 52) as i32, (q >> 52) as i32);
+    if e == 0 || g == 0 || e == 2047 || g == 2047 || x != x || y != y { return libm::fmod(a, y) }
+    const M: u64 = (1 << 52) - 1;
+    let (mut m, n) = (p & M | 1 << 52, q & M | 1 << 52);
+    // x = m * 2^(e-1075), y = n * 2^(g-1075)。指数の差を11ビットずつ消化する
+    let mut d = e - g;
+    m %= n;
+    while d > 0 && m != 0 { let k = d.min(11); m = (m << k) % n; d -= k }
+    // m < n < 2^53 なので m も 2^(g-1075) も正確に表せる
+    let r = if g > 53 { m as f64 * f64::from_bits(((g - 52) as u64) << 52) } else { return libm::fmod(a, y) };
+    r.copysign(a)
 }
 /// Scratch の mod
 pub fn modulo(a: f64, b: f64) -> f64 {
@@ -105,3 +123,4 @@ pub fn to_i32(n: f64) -> i32 {
     else if n.is_finite() { fmod(n, 4294967296.0) as i64 as i32 }
     else { 0 }
 }
+

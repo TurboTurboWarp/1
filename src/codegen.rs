@@ -15,7 +15,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("gc", "", ' ', 0), ("push", "ii", 'i', 0), ("now", "", 'n', 0), ("wait_begin", "", 'n', 0), ("poll", "t", 'i', 0),
     ("is_stuck", "", 'b', 0), ("stuck", "", ' ', 0), ("cloud", "i", ' ', 0),
     // ここから IR が直接使うもの
-    ("random", "vv", 'm', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("contains", "vv", 'b', 0),
+    ("random", "vv", 'm', 0), ("random_int", "nn", 'm', 0), ("random_float", "nn", 'm', 0), ("eq_s", "vv", 'b', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("letter2", "nvv", 'v', STR), ("contains", "vv", 'b', 0),
     ("last_key", "", 'v', STR), ("backdrop_name", "", 'v', STR), ("costume_name", "t", 'v', STR), ("answer", "", 'v', STR),
     ("username", "", 'v', STR), ("timer", "", 'n', 0), ("mouse_x", "", 'n', 0), ("mouse_y", "", 'n', 0), ("mouse_down", "", 'b', 0),
     ("days2000", "", 'n', 0), ("loudness", "", 'n', 0), ("counter", "", 'n', 0), ("current", "n", 'n', 0), ("distance", "tv", 'n', 0),
@@ -224,6 +224,7 @@ fn frac(ir: &Ir, f: usize, e: Eid) -> bool {
         E::Un(u, x) => match u { Un::Abs => frac(ir, f, x), Un::Not | Un::Round | Un::Floor | Un::Ceil => false, _ => true },
         E::ListLen(_) | E::ListFind(..) | E::ListHas(..) | E::Attr(Attr::Costume | Attr::Size) | E::OfAttr(_, Attr::Costume) => false,
         E::Rt(r, (a, _)) => match RT[r as usize].0 {
+            "letter" => false,
             "length" | "key_down" | "touching" | "touching_color" | "color_touching" | "contains" | "mouse_down" | "current" | "counter" => false,
             "random" => [ir.args[a as usize], ir.args[a as usize + 1]].iter().any(|&x| ty(ir, f, x) & STR != 0 || frac(ir, f, x)),
             _ => true,
@@ -232,6 +233,52 @@ fn frac(ir: &Ir, f: usize, e: Eid) -> bool {
     }
 }
 fn frac_of(v: V) -> bool { let n = to_num(v); n.fract() != 0.0 }
+
+/// 数値の文脈でしか読まれない引数を探す
+fn numeric_params(ir: &mut Ir, flat: &[Vec<u32>]) {
+    // "last" 等がどこかに (添字の定数以外で) 現れるなら、添字は数値の文脈とみなせない
+    let special = |v: V| is_str(v) && matches!(&*to_string(v), "last" | "random" | "any" | "all");
+    let mut lit = vec![false; ir.ex.len()];
+    for s in &ir.st { if let S::Del(_, i) | S::Ins(_, i, _) | S::Rep(_, i, _) = s { lit[*i as usize] = true } }
+    for e in &ir.ex { if let E::ListGet(_, i) = e { lit[*i as usize] = true } }
+    let index_num = !ir.ex.iter().enumerate().any(|(i, e)| matches!(e, E::Const(v) if special(*v)) && !lit[i])
+        && !ir.vars.iter().any(|v| special(v.init) || v.items.iter().any(|&x| special(x)));
+    let mut ok: Vec<Vec<bool>> = ir.funcs.iter().map(|f| vec![true; f.nparams as usize]).collect();
+    if ir.has_return { ok.iter_mut().flatten().for_each(|b| *b = false) }
+    loop {
+        let mut ch = false;
+        for f in 0..ir.funcs.len() {
+            // (式, 数値の文脈か)
+            let mut q: Vec<(Eid, bool)> = Vec::new();
+            for &si in &flat[f] {
+                let s = ir.st[si as usize];
+                match s {
+                    S::Repeat(e, _) | S::ForEach(_, e, _) | S::Wait(e) => q.push((e, true)),
+                    S::Ins(_, i, e) | S::Rep(_, i, e) => { q.push((i, index_num)); q.push((e, false)) }
+                    S::Del(_, i) => q.push((i, index_num)),
+                    S::Call(p, (a, n)) => for i in 0..n { q.push((ir.args[(a + i) as usize], ok[p as usize][i as usize])) },
+                    S::Rt(r, a) | S::Poll(r, a) | S::Promise(r, a) => rt_ctx(ir, r, a, &mut q),
+                    _ => stmt_exprs(ir, s, &mut |e| q.push((e, false))),
+                }
+            }
+            while let Some((e, num)) = q.pop() {
+                match ir.ex[e as usize] {
+                    E::Param(p) => if !num && ok[f][p as usize] { ok[f][p as usize] = false; ch = true },
+                    E::Bin(b, x, y) => { let n = matches!(b, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div | Bin::Mod); q.push((x, n)); q.push((y, n)) }
+                    E::Un(u, x) => q.push((x, u != Un::Not)),
+                    E::ListGet(_, i) => q.push((i, index_num)),
+                    E::Rt(r, a) => rt_ctx(ir, r, a, &mut q),
+                    _ => each_child(ir, e, &mut |c| q.push((c, false))),
+                }
+            }
+        }
+        if !ch { break }
+    }
+    for (f, o) in ir.funcs.iter_mut().zip(ok) { f.pnum = o }
+}
+fn rt_ctx(ir: &Ir, r: u16, a: Args, q: &mut Vec<(Eid, bool)>) {
+    for (i, k) in RT[r as usize].1.bytes().filter(|&k| k != b't').enumerate() { q.push((ir.args[a.0 as usize + i], k == b'n' || k == b'm')) }
+}
 
 pub fn analyze(ir: &mut Ir) -> Analysis {
     // 型: 書き込まれる値の和集合の不動点
@@ -242,6 +289,7 @@ pub fn analyze(ir: &mut Ir) -> Analysis {
     }
     let nf = ir.funcs.len();
     let flat: Vec<Vec<u32>> = (0..nf).map(|f| flatten(ir, f)).collect();
+    numeric_params(ir, &flat);
     loop {
         let mut changed = false;
         for f in 0..nf {
@@ -256,8 +304,9 @@ pub fn analyze(ir: &mut Ir) -> Analysis {
                     S::ForEach(v, ..) => { let v = &mut ir.vars[v as usize]; if v.ty & NUM == 0 { v.ty |= NUM; changed = true } }
                     S::Call(p, (a, n)) => for i in 0..n {
                         let x = ir.args[(a + i) as usize];
-                        let (t, fr) = (ty(ir, f, x), frac(ir, f, x));
+                        let (mut t, fr) = (ty(ir, f, x), frac(ir, f, x));
                         let q = &mut ir.funcs[p as usize];
+                        if q.pnum[i as usize] { t = NUM }
                         if q.params[i as usize] | t != q.params[i as usize] { q.params[i as usize] |= t; changed = true }
                         if fr && !q.pfrac[i as usize] { q.pfrac[i as usize] = true; changed = true }
                     },
@@ -686,26 +735,29 @@ impl G<'_, '_> {
             self.get(a); self.fc(0); self.op(o::F_MUL);
             self.get(b); self.fc(0); self.op(o::F_NE); self.op(o::SELECT);
         } else {
-            let (x, z) = (self.li(), self.li());
+            // 除数 y が1以上の整数で |n| < 2^53 なら、trunc(|n|/y)*y も引き算の結果も正確に表せる。
+            // 商が丸めで1大きくなった場合だけ y を足して直す
+            let (m, r) = (self.lf(), self.lf());
+            let lit = k >= 1.0 && k < 9007199254740992.0 && k.fract() == 0.0;
             self.set(b); self.set(a);
+            let y = |g: &mut Self| if lit { g.fc(k.to_bits()) } else { g.get(b) };
             self.open(o::BLOCK, F64);
-            self.open(o::BLOCK, VOID);
-            // 両方が正の32bit整数なら整数剰余
-            self.get(a); self.trunc(); self.tee(x); self.op(o::F_FROM_I); self.get(a); self.op(o::F_NE); self.u(o::BR_IF, 0);
-            self.get(x); self.ic(0); self.op(0x48); self.u(o::BR_IF, 0);
-            if k >= 1.0 && k < 2147483648.0 && k.fract() == 0.0 {
-                self.get(x); self.ic(k as i32);
-            } else {
-                self.get(b); self.trunc(); self.tee(z); self.op(o::F_FROM_I); self.get(b); self.op(o::F_NE); self.u(o::BR_IF, 0);
-                self.get(z); self.ic(1); self.op(0x48); self.u(o::BR_IF, 0);
-                self.get(x); self.get(z);
+            self.get(a); self.op(o::F_ABS); self.tee(m); self.fc(9007199254740992f64.to_bits()); self.op(o::F_LT);
+            if !lit {
+                self.get(b); self.fc(1f64.to_bits()); self.op(o::F_GE); self.op(o::I_AND);
+                self.get(b); self.op(o::F_FLOOR); self.get(b); self.op(o::F_EQ); self.op(o::I_AND);
+                self.get(b); self.fc(9007199254740992f64.to_bits()); self.op(o::F_LT); self.op(o::I_AND);
             }
-            self.op(o::I_REMU); self.op(o::F_FROM_I); self.get(a); self.op(o::F_COPYSIGN);
+            self.open(o::IF, VOID);
+            self.get(m); self.get(m); y(self); self.op(o::F_DIV); self.op(o::F_FLOOR); y(self); self.op(o::F_MUL); self.op(o::F_SUB); self.tee(r);
+            y(self); self.op(o::F_ADD); self.get(r); self.get(r); self.fc(0); self.op(o::F_LT); self.op(o::SELECT);
+            self.get(a); self.op(o::F_COPYSIGN); self.tee(r);
+            y(self); self.op(o::F_ADD); self.get(r); self.get(r); self.fc(0); self.op(o::F_LT); self.op(o::SELECT);
             self.u(o::BR, 1);
             self.end();
-            self.get(a); self.get(b); self.call(rid!("fmod"));
+            self.get(a); y(self); self.call(rid!("fmod"));
             self.end();
-            self.fi(x); self.fi(z);
+            self.ff(m); self.ff(r);
         }
         self.ff(a); self.ff(b);
     }
@@ -854,6 +906,17 @@ impl G<'_, '_> {
                 if !self.ir.funcs[p as usize].yields { self.plain_call(p, a) }
                 self.ic(0); self.fload(r);
             }
+            E::Rt(r, a) if self.join_of(r, a).is_some() => {
+                // 連結してすぐ1文字/長さだけ使うなら、文字列を作らない
+                let (p, q) = self.join_of(r, a).unwrap();
+                if RT[r as usize].0 == "length" { self.boxed(p); self.call(r as u32); self.boxed(q); self.call(r as u32); self.op(o::F_ADD) }
+                else { let i = self.ir.args[a.0 as usize]; self.num(i); self.boxed(p); self.boxed(q); self.call(rid!("letter2")); self.op(o::F_BITS) }
+            }
+            E::Rt(r, a) if RT[r as usize].0 == "random" && self.random_kind(a).is_some() => {
+                let k = self.random_kind(a).unwrap();
+                for i in 0..2 { let e = self.ir.args[(a.0 + i) as usize]; self.num(e) }
+                self.call(if k { rid!("random_int") } else { rid!("random_float") });
+            }
             E::Rt(r, a) if RT[r as usize].2 != 'b' => {
                 self.rt_args(r, a);
                 self.call(r as u32);
@@ -867,6 +930,20 @@ impl G<'_, '_> {
                 self.op(0x84); self.op(o::F_BITS);
             }
         }
+    }
+    /// 乱数の種類が静的に決まるなら 整数か否か
+    fn random_kind(&self, a: Args) -> Option<bool> {
+        let k = |i: u32| {
+            let e = self.ir.args[(a.0 + i) as usize];
+            if let E::Const(v) = self.ex(e) { return Some(if is_str(v) { !to_string(v).contains('.') } else { frac_of(v) == false }) }
+            // ±∞ や NaN は Cast.isInt でも整数扱い
+            if self.ty(e) & (STR | BOOL) == 0 && !frac(self.ir, self.f, e) { Some(true) } else { None }
+        };
+        match (k(0), k(1)) { (Some(true), Some(true)) => Some(true), (Some(false), _) | (_, Some(false)) => Some(false), _ => None }
+    }
+    fn join_of(&self, r: u16, a: Args) -> Option<(Eid, Eid)> {
+        let i = match RT[r as usize].0 { "length" => a.0, "letter" => a.0 + 1, _ => return None };
+        match self.ex(self.ir.args[i as usize]) { E::Rt(j, b) if RT[j as usize].0 == "join" => Some((self.ir.args[b.0 as usize], self.ir.args[b.0 as usize + 1])), _ => None }
     }
     fn boxed(&mut self, e: Eid) {
         if let E::Const(v) = self.ex(e) { self.op(0x42); return sleb(&mut self.c, v as i64) }
@@ -1006,7 +1083,7 @@ impl G<'_, '_> {
                         let t = self.lf();
                         self.val(z); self.tee(t); self.get(t); self.op(o::F_EQ);
                         self.open(o::IF, I32); self.ic(0); self.op(o::ELSE);
-                        self.get(t); self.op(o::I64_BITS); self.op(0x42); sleb(&mut self.c, v as i64); self.call(r);
+                        self.get(t); self.op(o::I64_BITS); self.op(0x42); sleb(&mut self.c, v as i64); self.call(rid!("eq_s"));
                         self.end();
                         self.ff(t);
                         return;
@@ -1102,7 +1179,7 @@ impl G<'_, '_> {
     }
     fn plain_call(&mut self, p: u32, a: Args) {
         self.get_target_for(p);
-        for i in 0..a.1 { let e = self.ir.args[(a.0 + i) as usize]; self.val(e) }
+        for i in 0..a.1 { self.arg(p, a, i) }
         // 引数の評価後に書き戻す
         self.flush(Some(p));
         self.c.push(0x10);
@@ -1117,6 +1194,10 @@ impl G<'_, '_> {
         self.reload(p);
         let m = self.callee_mask(p);
         self.kill(m);
+    }
+    fn arg(&mut self, p: u32, a: Args, i: u32) {
+        let e = self.ir.args[(a.0 + i) as usize];
+        if self.ir.funcs[p as usize].pnum[i as usize] { self.num(e) } else { self.val(e) }
     }
     fn get_target_for(&mut self, _p: u32) { self.get_target() }
     fn gc_check(&mut self) {
@@ -1523,7 +1604,7 @@ impl G<'_, '_> {
             S::Call(p, a) => {
                 let after = self.label();
                 let mut ls = Vec::new();
-                for i in 0..a.1 { let e = self.ir.args[(a.0 + i) as usize]; let l = self.lf(); self.val(e); self.set(l); ls.push(l) }
+                for i in 0..a.1 { self.arg(p, a, i); let l = self.lf(); self.set(l); ls.push(l) }
                 self.get(0); self.state_const(after); self.istore(4);
                 let recursive = p as usize == self.f && !self.ir.funcs[self.f].warp;
                 let fp = self.li();

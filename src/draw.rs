@@ -22,10 +22,11 @@ pub struct Draw {
     pub dirty: bool, pub inv_dirty: bool,
     pub ext: [f64; 4], // pos からの相対 AABB [左,右,下,上] (近似。フェンスの早期判定用)
     pub ext_ok: bool,
+    pub rot: (f64, f32, f32), // 直前の向きと cos, sin
     pub hull: Vec<(f64, f64)>, pub hull_dirty: bool,
 }
 impl Draw {
-    pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, inv_dirty: true, ext: [0.0; 4], ext_ok: false, hull: Vec::new(), hull_dirty: true } }
+    pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, inv_dirty: true, ext: [0.0; 4], ext_ok: false, rot: (f64::NAN, 0.0, 0.0), hull: Vec::new(), hull_dirty: true } }
     pub fn changed(&mut self) { self.dirty = true; self.inv_dirty = true }
     pub fn reshaped(&mut self) { self.changed(); self.ext_ok = false }
 }
@@ -51,9 +52,12 @@ pub fn skin_of(t: &Target) -> &'static mut Skin { &mut rt().skins[rt().sprites[t
 
 pub fn transform(d: &mut Draw, s: &Skin) {
     if !d.dirty { return }
-    let rot = (270.0 - d.dir) * PI / 180.0;
-    let (c, sn) = (crate::math::mcos(rot), crate::math::msin(rot));
-    let (r00, r01, r10, r11) = (c as f32 as f64, sn as f32 as f64, -sn as f32 as f64, c as f32 as f64);
+    if d.rot.0 != d.dir {
+        let rot = (270.0 - d.dir) * PI / 180.0;
+        d.rot = (d.dir, crate::math::mcos(rot) as f32, crate::math::msin(rot) as f32);
+    }
+    let (c, sn) = (d.rot.1 as f64, d.rot.2 as f64);
+    let (r00, r01, r10, r11) = (c, sn, -sn, c);
     let (s0, s1) = (d.scale[0] as f64, d.scale[1] as f64);
     let a0 = ((s.cx as f64 - s.w / 2.0) * s0 / 100.0) as f32 as f64;
     let a1 = ((s.cy as f64 - s.h / 2.0) * s1 / 100.0 * -1.0) as f32 as f64;

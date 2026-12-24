@@ -55,7 +55,7 @@ struct Heap {
 }
 static mut H: Heap = Heap {
     free: [0; 14], bump: [(0, 0); 14], blocks: Vec::new(), large: Vec::new(),
-    allocated: 0, limit: 16 << 20, stack: Vec::new(),
+    allocated: 0, limit: 48 << 20, stack: Vec::new(),
 };
 /// 0以外なら次のセーフポイントでGCする
 pub static mut GC_FLAG: u32 = 0;
@@ -94,7 +94,7 @@ fn alloc_obj(kind: u8, len: u32, bytes: usize) -> *mut Obj {
             };
             (p, c as u8)
         } else {
-            let p = alloc(Layout::from_size_align_unchecked(size, 16)) as u32;
+            let p = alloc(Layout::from_size_align_unchecked(size, 8)) as u32;
             if p == 0 { std::process::abort() }
             h.large.push(p);
             (p, 255)
@@ -167,7 +167,7 @@ pub fn sweep() {
             let o = p as *mut Obj;
             let size = HDR + match (*o).kind { WIDE => (*o).len as usize * 2, _ => (*o).len as usize };
             if (*o).mark == 0 {
-                dealloc(p as *mut u8, Layout::from_size_align_unchecked(size, 16));
+                dealloc(p as *mut u8, Layout::from_size_align_unchecked(size, 8));
                 return false;
             }
             if (*o).mark == 1 { (*o).mark = 0 }
@@ -175,7 +175,7 @@ pub fn sweep() {
             true
         });
         h.allocated = live;
-        h.limit = (live * 2).max(16 << 20);
+        h.limit = (live * 5 / 2).max(48 << 20);
         GC_FLAG = 0;
     }
 }
@@ -374,6 +374,18 @@ pub fn letter(i: i32, s: V) -> V {
                 let c = *data(o).add(k as usize);
                 if c != 0 { return EMPTY | c as u64 }
             }
+            // 浅いロープは平坦化せずに辿る (連結した直後に1文字読む使い方が多い)
+            if (*o).kind == ROPE {
+                if k >= (*o).len { return EMPTY }
+                let (mut p, mut k) = (o, k);
+                for _ in 0..24 {
+                    let d = data(p) as *const V;
+                    let n = length(*d);
+                    let v = if k < n { *d } else { k -= n; *d.add(1) };
+                    if tag(v) == T_HEAP && (*ptr_of(v)).kind == ROPE { p = ptr_of(v); continue }
+                    return letter(k as i32 + 1, v);
+                }
+            }
         }
     }
     let mut t = Tmp::new();
@@ -416,7 +428,7 @@ pub fn cmp_ci(a: Chars, b: Chars) -> std::cmp::Ordering {
 }
 pub fn eq_ci(a: Chars, b: Chars) -> bool {
     match (a, b) {
-        (L(x), L(y)) => x.len() == y.len() && x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q)),
+        (L(x), L(y)) => x.len() == y.len() && (x == y || x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q))),
         _ => lower(a) == lower(b),
     }
 }
@@ -429,8 +441,29 @@ pub fn same(a: V, b: V) -> bool {
     str_eq(view(a, &mut Tmp::new()), view(b, &mut Tmp::new()))
 }
 pub fn contains(a: V, b: V) -> bool {
-    let (a, b) = (lower(view(a, &mut Tmp::new())), lower(view(b, &mut Tmp::new())));
-    b.is_empty() || a.windows(b.len()).any(|w| w == &b[..])
+    if b == EMPTY { return true }
+    let (mut t, mut u) = (Tmp::new(), Tmp::new());
+    let (a, b) = (view(a, &mut t), view(b, &mut u));
+    if let (L(x), L(y)) = (a, b) {
+        if y.len() > x.len() { return false }
+        let c = lo8(y[0]);
+        let up = if lo8(c.wrapping_sub(32)) == c { c - 32 } else { c };
+        let last = x.len() - y.len();
+        let hit = |i: usize| x[i + 1..i + y.len()].iter().zip(&y[1..]).all(|(&p, &q)| lo8(p) == lo8(q));
+        let mut i = 0;
+        // 先頭の文字を16バイトずつ探す
+        use std::arch::wasm32::*;
+        while i + 16 <= last + 1 {
+            let v = unsafe { v128_load(x.as_ptr().add(i) as *const v128) };
+            let mut m = u8x16_bitmask(v128_or(u8x16_eq(v, u8x16_splat(c)), u8x16_eq(v, u8x16_splat(up))));
+            while m != 0 { if hit(i + m.trailing_zeros() as usize) { return true } m &= m - 1 }
+            i += 16;
+        }
+        while i <= last { if (x[i] == c || x[i] == up) && hit(i) { return true } i += 1 }
+        return false;
+    }
+    let (a, b) = (lower(a), lower(b));
+    a.windows(b.len()).any(|w| w == &b[..])
 }
 
 // ---- 数値変換 ----
@@ -581,7 +614,7 @@ pub fn lower_inl(v: V) -> V {
 }
 /// 文字列どうしが大文字小文字を無視して等しいか
 #[inline]
-fn eq_str(a: V, b: V) -> bool {
+pub fn eq_str(a: V, b: V) -> bool {
     if a == b { return true }
     if tag(a) == T_INL && tag(b) == T_INL { return lower_inl(a) == lower_inl(b) }
     if tag(a) == T_HEAP && tag(b) == T_HEAP {
@@ -612,5 +645,14 @@ pub fn needle(v: V) -> Needle {
 pub fn lt(a: V, b: V) -> bool {
     let (x, y) = (cmp_num(a), cmp_num(b));
     if x == x && y == y { return x < y }
+    // 有限の数の文字列表現は '-' か数字で始まる。空文字列や英字で始まる文字列との大小はそれだけで決まる
+    if is_num(a) && x.is_finite() && is_str(b) {
+        if b == EMPTY { return false }
+        if tag(b) == T_INL && (b as u8).is_ascii_alphabetic() { return true }
+    }
+    if is_num(b) && y.is_finite() && is_str(a) {
+        if a == EMPTY { return true }
+        if tag(a) == T_INL && (a as u8).is_ascii_alphabetic() { return false }
+    }
     cmp_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new())).is_lt()
 }

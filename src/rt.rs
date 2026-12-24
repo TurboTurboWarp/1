@@ -558,6 +558,18 @@ fn is_int(v: V) -> bool {
     if tag(v) == T_BOOL { return true }
     f(v) != f(v) || f(v) == f(v).floor()
 }
+#[no_mangle]
+extern "C" fn random_int(x: f64, y: f64) -> f64 {
+    let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+    if lo == hi { lo } else { lo + (random() * (hi + 1.0 - lo)).floor() }
+}
+#[no_mangle]
+extern "C" fn random_float(x: f64, y: f64) -> f64 {
+    let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+    if lo == hi { lo } else { random() * (hi - lo) + lo }
+}
+#[no_mangle]
+extern "C" fn eq_s(a: V, b: V) -> i32 { eq_str(a, b) as i32 }
 fn random_block(a: V, b: V) -> f64 {
     let (x, y) = (to_num(a), to_num(b));
     let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
@@ -668,6 +680,12 @@ extern "C" fn xlt(a: V, b: V) -> i32 { lt(a, b) as i32 }
 extern "C" fn xjoin(a: V, b: V) -> V { join(a, b) }
 #[export_name = "letter"]
 extern "C" fn xletter(i: f64, s: V) -> V { letter(crate::math::to_i32(i), s) }
+#[no_mangle]
+extern "C" fn letter2(i: f64, a: V, b: V) -> V {
+    let i = crate::math::to_i32(i);
+    let n = length(a) as i32;
+    if i <= n { letter(i, a) } else { letter(i - n, b) }
+}
 #[export_name = "length"]
 extern "C" fn xlength(s: V) -> f64 { length(s) as f64 }
 #[export_name = "contains"]
@@ -1116,19 +1134,26 @@ ex! {
     pen_size_by(t: T, s: f64) { let p = &mut tg(t).pen; p.size = pen_clamp(p.size + s) }
     pen_color(t: T, v: V) {
         let p = &mut tg(t).pen;
-        let c;
-        p.tra = 0.0;
-        if is_hex(v) { c = hex(v).unwrap_or([0; 3]) }
+        let (c, tra);
+        if is_hex(v) { c = hex(v).unwrap_or([0; 3]); tra = 0.0 }
         else {
             let n = crate::math::to_i32(to_num(v));
             let a = (n >> 24) & 255;
             c = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-            p.tra = 100.0 * (1.0 - (if a > 0 { a } else { 255 }) as f64 / 255.0);
+            tra = 100.0 * (1.0 - (if a > 0 { a } else { 255 }) as f64 / 255.0);
         }
-        let h = to_hsv(c.map(|x| x as f64));
-        p.hue = h[0] / 360.0 * 100.0; p.sat = h[1] * 100.0; p.bri = h[2] * 100.0;
+        // RGB→HSV→RGB の計算結果を覚えておく
+        let key = 1 << 31 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
+        let e = unsafe { &mut (*(&raw mut COLORS))[(key.wrapping_mul(0x9E37_79B1) >> 23) as usize] };
+        if e.0 != key {
+            let h = to_hsv(c.map(|x| x as f64));
+            let (hue, sat, bri) = (h[0] / 360.0 * 100.0, h[1] * 100.0, h[2] * 100.0);
+            *e = (key, [hue, sat, bri], to_rgb(hue * 360.0 / 100.0, sat / 100.0, bri / 100.0));
+        }
+        p.hue = e.1[0]; p.sat = e.1[1]; p.bri = e.1[2];
+        p.tra = tra;
         p.shade = p.bri / 2.0;
-        pen_update(p);
+        pen_apply(p, e.2);
     }
     pen_param(t: T, k: V, v: f64, add: i32) {
         let k = unsafe { (*(&raw mut PARAM_MEMO)).get(k, || match &*to_string(k) { "color" => 0, "saturation" => 1, "brightness" => 2, "transparency" => 3, _ => 4 }) };
@@ -1172,8 +1197,10 @@ fn param(p: &mut Pen, k: u32, v: f64, add: bool) {
     }
     pen_update(p);
 }
-fn pen_update(p: &mut Pen) {
-    let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0, p.bri / 100.0);
+static mut COLORS: [(u32, [f64; 3], [f64; 3]); 512] = [(0, [0.0; 3], [0.0; 3]); 512];
+fn pen_update(p: &mut Pen) { let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0, p.bri / 100.0); pen_apply(p, c) }
+#[inline]
+fn pen_apply(p: &mut Pen, c: [f64; 3]) {
     let a = 1.0 - p.tra / 100.0;
     p.c4 = [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, a];
     p.rgba = [(p.c4[0] * a) as f32, (p.c4[1] * a) as f32, (p.c4[2] * a) as f32, a as f32];
