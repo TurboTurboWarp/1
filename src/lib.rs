@@ -19,6 +19,9 @@ pub static mut DEBUG_LOOPS: bool = false;
 extern "C" fn debug_loops() { unsafe { DEBUG_LOOPS = true } }
 #[no_mangle]
 extern "C" fn func_name(i: u32) -> u32 { unsafe { out(NAMES.get(i as usize).cloned().unwrap_or_default().into_bytes()) } }
+static mut KEEP_NAMES: bool = false;
+#[no_mangle]
+extern "C" fn keep_names() { unsafe { KEEP_NAMES = true } }
 static mut NAMES: Vec<String> = Vec::new();
 
 static mut OUT: Vec<u8> = Vec::new();
@@ -52,13 +55,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         }
     }
     let Some(mut ir) = ir::build(&js, VARS) else { return 0 };
-    // 区別できない範囲で文字列を数値へ
-    if !ir.dyn_key && !ir.num_names {
-        let frac = !ir.dyn_say;
-        for v in &mut ir.vars {
-            if v.list { for x in &mut v.items { *x = ir::normalize(*x, frac) } } else { v.init = ir::normalize(v.init, frac) }
-        }
-    }
+    ir::normalize_all(&mut ir);
     // 複製され得るスプライト
     let mut dynamic = false;
     let mut names = Vec::new();
@@ -95,7 +92,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
             info.push_str("{\"file\":"); esc(&mut info, &file);
             let f = |k: &str| c.get(k).and_then(|x| x.f64()).filter(|x| x.is_finite()).map_or("null".into(), |x| x.to_string());
             info.push_str(&format!(",\"x\":{},\"y\":{},\"res\":{}}}", f("rotationCenterX"), f("rotationCenterY"), f("bitmapResolution")));
-            costumes.push(Costume { name, skin: id });
+            costumes.push(Costume { key: immortal(string(&name)), name, skin: id });
         }
         let mut snd = Vec::new();
         for s in j.get("sounds").into_iter().flat_map(|l| l.iter()) {
@@ -160,7 +157,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         targets: r.targets.iter().map(|&t| t as u32).collect(), off,
     };
     let g = codegen::generate(&ir, &an, &env, table);
-    unsafe { if DEBUG_LOOPS { NAMES = ir.funcs.iter().map(|f| format!("{} / {} warp={}", ir.targets[f.target as usize].name, f.name, f.warp)).collect() } }
+    unsafe { if DEBUG_LOOPS || KEEP_NAMES { NAMES = ir.funcs.iter().map(|f| format!("{} / {} warp={}", ir.targets[f.target as usize].name, f.name, f.warp)).collect() } }
     r.slots = g.slots;
     r.table = table;
     info.push_str(&format!("],\"sounds\":[{}],\"vars\":[", sounds));
@@ -255,6 +252,6 @@ extern "C" fn set_var(i: u32, p: u32, n: u32) {
     let r = rt();
     let v = &r.vars[i as usize];
     let s = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
-    let x = ir::normalize(string(&String::from_utf8_lossy(s)), true);
+    let x = ir::normalize(string(&String::from_utf8_lossy(s)), false, true);
     unsafe { *((r.targets[v.target as usize] as u32 + v.off) as *mut V) = x }
 }

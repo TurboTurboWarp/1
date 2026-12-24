@@ -79,7 +79,7 @@ impl List {
     }
     /// listIndex: 0 始まりの添字
     pub fn index(&self, i: V, len: u32) -> Option<usize> {
-        if is_str(i) {
+        if is_str(i) && !(tag(i) == T_INL && (i as u8).wrapping_sub(b'0') < 10) {
             let mut t = Tmp::new();
             match view(i, &mut t) {
                 Chars::L(b"last") => return if len > 0 { Some(len as usize - 1) } else { None },
@@ -94,28 +94,14 @@ impl List {
     }
     pub fn find(&self, item: V) -> i32 {
         let s = self.items();
-        let n = cmp_num(item);
-        if n == n {
-            for (i, &v) in s.iter().enumerate() {
-                let x = f(v);
-                if x == n { return i as i32 }
-                if x != x {
-                    if v == item { return i as i32 }
-                    let y = cmp_num(v);
-                    if if y == y { y == n } else { eq_ci(view(v, &mut Tmp::new()), view(item, &mut Tmp::new())) } { return i as i32 }
-                }
-            }
-            return -1;
-        }
-        let mut t = Tmp::new();
-        let c = view(item, &mut t);
-        for (i, &v) in s.iter().enumerate() {
-            if v == item { return i as i32 }
-            let x = f(v);
-            if x != x && length(v) as usize == c.len() && eq_ci(view(v, &mut Tmp::new()), c) { return i as i32 }
-            if x != x && matches!(c, Chars::W(_)) && eq_ci(view(v, &mut Tmp::new()), c) { return i as i32 }
-        }
-        -1
+        let r = match needle(item) {
+            Needle::Num(n) => s.iter().position(|&v| { let x = f(v); x == n || (x != x && cmp_num(v) == n) }),
+            Needle::Inl(k) => s.iter().position(|&v| {
+                if tag(v) == T_INL { v == k || lower_inl(v) == k } else if f(v) == f(v) { false } else { eq(v, item) }
+            }),
+            Needle::Str(_) => s.iter().position(|&v| if f(v) == f(v) && f(v).is_finite() { false } else { eq(v, item) }),
+        };
+        r.map_or(-1, |i| i as i32)
     }
     pub fn contents(&self) -> V {
         let sep = self.items().iter().any(|&v| length(v) != 1);

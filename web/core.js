@@ -17,6 +17,7 @@ export class Core {
         c.memory = c.rt.memory;
         const table = c.rt.__indirect_function_table;
         if (host.debug) c.rt.debug_loops();
+        if (host.names) c.rt.keep_names();
         const p = c.rt.alloc(json.length) >>> 0;
         c.u8.set(json, p);
         const t1 = performance.now();

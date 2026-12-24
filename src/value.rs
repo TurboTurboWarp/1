@@ -186,6 +186,10 @@ pub fn immortal(v: V) -> V {
     v
 }
 
+/// ビット列だけで同一性が決まり、解放されない値か
+#[inline]
+pub fn stable(v: V) -> bool { tag(v) != T_HEAP || unsafe { (*ptr_of(v)).mark == 2 } }
+
 // ---- 文字列 ----
 
 #[derive(Clone, Copy)]
@@ -341,12 +345,13 @@ pub fn join(a: V, b: V) -> V {
     }
     let (mut t, mut u) = (Tmp::new(), Tmp::new());
     match (view(a, &mut t), view(b, &mut u)) {
-        (L(x), L(y)) => {
-            let mut buf = [0u8; 128];
-            buf[..x.len()].copy_from_slice(x);
-            buf[x.len()..n].copy_from_slice(y);
-            latin(&buf[..n])
-        }
+        (L(x), L(y)) if n > 6 => unsafe {
+            let o = alloc_obj(LATIN, n as u32, n);
+            let d = data(o);
+            std::ptr::copy_nonoverlapping(x.as_ptr(), d, x.len());
+            std::ptr::copy_nonoverlapping(y.as_ptr(), d.add(x.len()), y.len());
+            from_ptr(o)
+        },
         (x, y) => {
             let mut buf = [0u16; 128];
             for i in 0..x.len() { buf[i] = x.at(i) }
@@ -359,6 +364,18 @@ pub fn join(a: V, b: V) -> V {
 /// i は 1 始まり
 #[inline]
 pub fn letter(i: i32, s: V) -> V {
+    let k = (i as u32).wrapping_sub(1);
+    if tag(s) == T_INL { return if k < 6 { EMPTY | (s >> (k * 8)) & 255 } else { EMPTY } }
+    if tag(s) == T_HEAP {
+        unsafe {
+            let o = ptr_of(s);
+            if (*o).kind == LATIN {
+                if k >= (*o).len { return EMPTY }
+                let c = *data(o).add(k as usize);
+                if c != 0 { return EMPTY | c as u64 }
+            }
+        }
+    }
     let mut t = Tmp::new();
     let c = view(s, &mut t);
     let i = (i as usize).wrapping_sub(1);
@@ -476,11 +493,35 @@ pub fn parse(c: Chars) -> f64 {
     unsafe { std::str::from_utf8_unchecked(s) }.parse().unwrap_or(f64::NAN)
 }
 
+/// 数値の先頭になり得ない文字か (空白・数字・符号・小数点・Infinity 以外)
+#[inline(always)]
+fn never_num(c: u8) -> bool { c > b'9' && c != b'I' && c != 160 || c > b' ' && c < b'+' || c == b',' || c == b'/' }
+
+/// 埋め込み文字列の数値化
+#[inline]
+fn inl_num(v: V) -> f64 {
+    let mut x = v & 0xFFFF_FFFF_FFFF;
+    if x == 0 { return 0.0 }
+    let neg = x as u8 == b'-';
+    if neg { x >>= 8 }
+    let (mut m, mut n, mut dot) = (0u32, 0u32, u32::MAX);
+    while x != 0 {
+        let d = (x as u8).wrapping_sub(b'0');
+        if d < 10 { m = m * 10 + d as u32; n += 1 }
+        else if x as u8 == b'.' && dot == u32::MAX { dot = n }
+        else { return if never_num(v as u8) { f64::NAN } else { parse(view(v, &mut Tmp::new())) } }
+        x >>= 8;
+    }
+    if n == 0 { return f64::NAN } // "-" "." "-."
+    let r = if dot == u32::MAX { m as f64 } else { m as f64 / P10[(n - dot) as usize] };
+    if neg { -r } else { r }
+}
+
 /// 数値化。変換できなければ NaN
 #[inline]
 pub fn to_num_nan(v: V) -> f64 {
     match tag(v) {
-        T_INL => parse(view(v, &mut Tmp::new())),
+        T_INL => inl_num(v),
         T_BOOL => (v & 1) as f64,
         T_HEAP => unsafe {
             let o = ptr_of(v);
@@ -519,22 +560,54 @@ fn not_zero(v: V) -> bool {
 /// 比較用の数値。数値として扱えなければ NaN
 #[inline]
 pub fn cmp_num(v: V) -> f64 {
+    if is_num(v) { return f(v) }
     let n = to_num_nan(v);
     if n == 0.0 && not_zero(v) { f64::NAN } else { n }
 }
-pub fn eq(a: V, b: V) -> bool {
-    if a == b { return true }
-    if tag(a) == T_INL && tag(b) == T_INL {
-        // 両方とも短い文字列: 数字を含まなければ文字列比較だけでよい
-        if eq_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new())) { return true }
+
+/// 埋め込み文字列を小文字に
+#[inline]
+pub fn lower_inl(v: V) -> V {
+    let x = v & 0xFFFF_FFFF_FFFF;
+    if x & 0x8080_8080_8080 != 0 {
+        let mut b = v.to_le_bytes();
+        for c in &mut b[..6] { *c = lo8(*c) }
+        return u64::from_le_bytes(b);
     }
-    let x = cmp_num(a);
-    if x == x {
-        let y = cmp_num(b);
-        if y == y { return x == y }
-        if is_num(a) && f(a) == f(a) && x.is_finite() { return false }
+    // 各バイトが 'A'..='Z' なら 0x20 を立てる
+    let ge = x + 0x3F3F_3F3F_3F3F; // 'A'以上で最上位ビット
+    let gt = x + 0x2525_2525_2525; // 'Z'より大で最上位ビット
+    v | ((ge & !gt & 0x8080_8080_8080) >> 2)
+}
+/// 文字列どうしが大文字小文字を無視して等しいか
+#[inline]
+fn eq_str(a: V, b: V) -> bool {
+    if a == b { return true }
+    if tag(a) == T_INL && tag(b) == T_INL { return lower_inl(a) == lower_inl(b) }
+    if tag(a) == T_HEAP && tag(b) == T_HEAP {
+        unsafe {
+            let (p, q) = (ptr_of(a), ptr_of(b));
+            if (*p).kind == LATIN && (*q).kind == LATIN && (*p).len != (*q).len { return false }
+        }
+    } else if is_str(a) && is_str(b) {
+        let h = if tag(a) == T_HEAP { a } else { b };
+        if unsafe { (*ptr_of(h)).kind == LATIN && (*ptr_of(h)).len > 6 } { return false }
     }
     eq_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new()))
+}
+pub fn eq(a: V, b: V) -> bool {
+    if a == b { return true }
+    let (x, y) = (cmp_num(a), cmp_num(b));
+    if x == x && y == y { return x == y }
+    // 片方だけ数値なら文字列としても等しくならない。ただし数値の Infinity と文字列 "infinity" は等しい
+    if (tag(a) != T_BOOL && x.is_finite()) || (tag(b) != T_BOOL && y.is_finite()) { return false }
+    eq_str(a, b)
+}
+/// リスト検索用に、探す値を前処理したもの
+pub enum Needle { Num(f64), Inl(V), Str(V) }
+pub fn needle(v: V) -> Needle {
+    let n = cmp_num(v);
+    if n.is_finite() && tag(v) != T_BOOL { Needle::Num(n) } else if tag(v) == T_INL { Needle::Inl(lower_inl(v)) } else { Needle::Str(v) }
 }
 pub fn lt(a: V, b: V) -> bool {
     let (x, y) = (cmp_num(a), cmp_num(b));

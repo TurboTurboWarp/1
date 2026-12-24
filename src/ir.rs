@@ -66,7 +66,8 @@ pub enum S {
 
 pub struct Var<'a> {
     pub name: Cow<'a, str>, pub target: u32, pub off: u32, pub list: bool, pub cloud: bool,
-    pub init: V, pub items: Vec<V>, pub ty: u8, pub id: Cow<'a, str>,
+    pub init: V, pub items: Vec<V>, pub ty: u8, /// 小数になり得る
+    pub frac: bool, pub id: Cow<'a, str>,
 }
 pub struct Target<'a> {
     pub name: Cow<'a, str>, pub stage: bool, pub j: J<'a>,
@@ -81,6 +82,7 @@ pub struct Target<'a> {
 pub struct Func {
     pub target: u32, pub warp: bool, pub nparams: u32, pub body: Block, pub proc: bool,
     pub params: Vec<u8>, // 引数の型
+    pub pfrac: Vec<bool>,
     pub yields: bool, pub retires: bool, pub allocs: bool, pub name: String,
 }
 pub enum HatKind { Flag, Key(String), Click, StageClick, Backdrop(String), Broadcast(String), Clone, EdgeGreater, EdgeTouch }
@@ -89,7 +91,8 @@ pub struct Hat { pub target: u32, pub func: u32, pub kind: HatKind, pub pred: Op
 pub struct Ir<'a> {
     pub targets: Vec<Target<'a>>, pub vars: Vec<Var<'a>>, pub broadcasts: Vec<(Cow<'a, str>, String)>,
     pub ex: Vec<E>, pub st: Vec<S>, pub args: Vec<Eid>, pub funcs: Vec<Func>, pub hats: Vec<Hat>,
-    pub dyn_key: bool, pub num_names: bool, pub dyn_say: bool, pub has_return: bool,
+    pub num_names: bool, /// 変数を読む式 (変数ごとに1つ)
+    pub var_ex: Vec<Eid>, pub has_return: bool,
 }
 
 pub const NUM: u8 = 1;
@@ -102,14 +105,78 @@ pub fn ty_of(v: V) -> u8 {
     if is_str(v) { STR } else if tag(v) == T_BOOL { BOOL } else if f(v) == f(v) { NUM } else { NANT }
 }
 
-/// 数値に置き換えても区別できない文字列なら数値にする
-pub fn normalize(v: V, frac: bool) -> V {
+/// 数値に置き換えても区別できない文字列なら数値にする。
+/// key: キー判定に使われ得る (キーコードと紛らわしい数は残す), frac: 小数も変換してよい
+pub fn normalize(v: V, key: bool, frac: bool) -> V {
     if !is_str(v) || length(v) > 22 { return v }
     let n = to_num_nan(v);
     if n != n || !n.is_finite() || n.abs() >= 1e21 || (!frac && n.fract() != 0.0) { return v }
+    if key && (n == 32.0 || (37.0..=40.0).contains(&n) || (48.0..=90.0).contains(&n)) { return v }
     let mut t = Tmp::new();
     let mut u = Tmp::new();
     if str_eq(view(v, &mut t), view(num(n), &mut u)) { num(n) } else { v }
+}
+
+/// 数値と文字列を区別するブロックへ流れ得る変数を求め、それ以外の初期値を数値化する
+pub fn normalize_all(ir: &mut Ir) {
+    // 用途: 1=キー, 2=コスチューム等の名前, 4=吹き出し
+    let mut vars = vec![0u8; ir.vars.len()];
+    let mut params: Vec<Vec<u8>> = ir.funcs.iter().map(|f| vec![0; f.nparams as usize]).collect();
+    fn mark(ir: &Ir, e: Eid, f: usize, k: u8, vars: &mut [u8], params: &mut [Vec<u8>]) -> bool {
+        let m = match ir.ex[e as usize] {
+            E::Var(v) | E::OfVar(v) | E::ListGet(v, _) => &mut vars[v as usize],
+            E::Param(p) => &mut params[f][p as usize],
+            // どの変数か静的に決まらない
+            E::Rt(r, _) if crate::codegen::RT[r as usize].0 == "sensing_of" => { let c = vars.iter().any(|v| v & k != k); vars.iter_mut().for_each(|v| *v |= k); return c }
+            _ => return false,
+        };
+        let c = *m & k != k;
+        *m |= k;
+        c
+    }
+    let mut flat = Vec::new();
+    for f in 0..ir.funcs.len() { flat.push(crate::codegen::flatten(ir, f)) }
+    let uses = |n: &str| match n {
+        "key_down" => 1,
+        "set_costume" | "set_backdrop" | "backdrop_wait" | "play" | "play_wait" => if ir.num_names { 2 } else { 0 },
+        "say" | "think" | "say_secs" | "think_secs" => 4,
+        _ => 0,
+    };
+    let at = |a: Args, i: u32| ir.args[(a.0 + i) as usize];
+    // 末端の用途
+    for f in 0..ir.funcs.len() {
+        for &si in &flat[f] {
+            let s = ir.st[si as usize];
+            if let S::Rt(r, a) | S::Poll(r, a) | S::Promise(r, a) = s {
+                let k = uses(crate::codegen::RT[r as usize].0);
+                if k > 0 { mark(ir, at(a, 0), f, k, &mut vars, &mut params); }
+            }
+            let mut stack = Vec::new();
+            crate::codegen::stmt_exprs(ir, s, &mut |e| stack.push(e));
+            while let Some(e) = stack.pop() {
+                if let E::Rt(r, a) = ir.ex[e as usize] { if uses(crate::codegen::RT[r as usize].0) == 1 { mark(ir, at(a, 0), f, 1, &mut vars, &mut params); } }
+                crate::codegen::each_child(ir, e, &mut |c| stack.push(c));
+            }
+        }
+    }
+    loop {
+        let mut ch = false;
+        for f in 0..ir.funcs.len() {
+            for &si in &flat[f] {
+                match ir.st[si as usize] {
+                    S::Set(v, e) | S::Add(v, e) | S::Ins(v, _, e) | S::Rep(v, _, e) => { let k = vars[v as usize]; if k > 0 { ch |= mark(ir, e, f, k, &mut vars, &mut params) } }
+                    S::Call(p, a) => for i in 0..a.1 { let k = params[p as usize][i as usize]; if k > 0 { ch |= mark(ir, at(a, i), f, k, &mut vars, &mut params) } },
+                    _ => {}
+                }
+            }
+        }
+        if !ch { break }
+    }
+    for (v, k) in ir.vars.iter_mut().zip(vars) {
+        if k & 2 != 0 { continue }
+        let (key, frac) = (k & 1 != 0, k & 4 == 0);
+        if v.list { for x in &mut v.items { if is_str(*x) { *x = normalize(*x, key, frac) } } } else { v.init = normalize(v.init, key, frac) }
+    }
 }
 
 struct B<'a, 'b> {
@@ -290,7 +357,6 @@ impl<'a> B<'a, '_> {
             "sensing_distanceto" => { let x = i!("DISTANCETOMENU"); self.rt("distance", &[x]) }
             "sensing_keypressed" => {
                 let x = self.input_k(b, "KEY_OPTION", true);
-                if self.const_of(x).is_none() { self.ir.dyn_key = true }
                 self.rt("key_down", &[x])
             }
             "sensing_touchingobject" => { let x = i!("TOUCHINGOBJECTMENU"); self.rt("touching", &[x]) }
@@ -386,7 +452,7 @@ impl<'a> B<'a, '_> {
             None => {
                 let f = self.ir.funcs.len() as u32;
                 self.ir.funcs.push(Func { target: self.t as u32, warp, nparams: ids.len() as u32, body: Block { a: 0, n: 0 }, proc: true,
-                    params: vec![0; ids.len()], yields: false, retires: false, allocs: false, name: code.to_string() });
+                    params: vec![0; ids.len()], pfrac: vec![false; ids.len()], yields: false, retires: false, allocs: false, name: code.to_string() });
                 self.variants.insert(key, f);
                 self.todo.push((self.t, code, warp, f));
                 f
@@ -490,8 +556,8 @@ impl<'a> B<'a, '_> {
             }
             "sound_cleareffects" => self.srt("clear_sound_effects", &[]),
             "sound_stopallsounds" => self.srt("stop_sounds", &[]),
-            "looks_say" => { let x = i!("MESSAGE"); if self.const_of(x).is_none() { self.ir.dyn_say = true } self.srt("say", &[x]) }
-            "looks_think" => { let x = i!("MESSAGE"); if self.const_of(x).is_none() { self.ir.dyn_say = true } self.srt("think", &[x]) }
+            "looks_say" => { let x = i!("MESSAGE"); self.srt("say", &[x]) }
+            "looks_think" => { let x = i!("MESSAGE"); self.srt("think", &[x]) }
             "looks_show" => { let x = self.c(TRUE); self.srt("set_visible", &[x]) }
             "looks_hide" => { let x = self.c(FALSE); self.srt("set_visible", &[x]) }
             "looks_nextcostume" => self.srt("next_costume", &[]),
@@ -582,7 +648,7 @@ pub fn add_var<'a>(ir: &mut Ir<'a>, t: u32, id: Cow<'a, str>, name: Cow<'a, str>
     let off = tg.nslots;
     tg.nslots += if list { 16 } else { 8 };
     tg.ids.insert(id.clone(), i);
-    ir.vars.push(Var { name, target: t, off, list, cloud, init, items, ty: 0, id });
+    ir.vars.push(Var { name, target: t, off, list, cloud, init, items, ty: 0, frac: false, id });
     i
 }
 
@@ -590,7 +656,7 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
     let root = json.root();
     let mut ir = Ir {
         targets: Vec::new(), vars: Vec::new(), broadcasts: Vec::new(), ex: Vec::new(), st: Vec::new(), args: Vec::new(),
-        funcs: Vec::new(), hats: Vec::new(), dyn_key: false, num_names: false, dyn_say: false, has_return: false,
+        funcs: Vec::new(), hats: Vec::new(), num_names: false, var_ex: Vec::new(), has_return: false,
     };
     let mut list: Vec<J> = root.get("targets")?.iter().collect();
     list.sort_by_key(|t| !t.get("isStage").map_or(false, |s| s.bool()));
@@ -614,7 +680,7 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
                 if let Some(c) = p.get("mutation").and_then(|m| m.get("proccode")) { tg.procs.entry(c.str()).or_insert((*d, *p)); }
             }
         }
-        for c in t.get("costumes")?.iter() {
+        for c in t.get("costumes")?.iter().chain(t.get("sounds").into_iter().flat_map(|s| s.iter())) {
             let n = c.get("name").map(|n| n.str()).unwrap_or_default();
             if is_num(const_val(&n, false)) { ir.num_names = true }
         }
@@ -634,7 +700,8 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
 
     let mut variants = HashMap::new();
     let mut todo = Vec::new();
-    for ti in 0..ir.targets.len() {
+    // 未定義の変数は最初に参照したスプライトに作られる。TurboWarp は手前のスプライトから順にコンパイルする
+    for ti in (0..ir.targets.len()).rev() {
         for (_, b) in std::mem::take(&mut ir.targets[ti].order) {
             let o = op(b);
             let kind = match &*o {
@@ -665,19 +732,21 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
             let first = bd.next(b);
             let body = bd.stack(first);
             let func = ir.funcs.len() as u32;
-            ir.funcs.push(Func { target: ti as u32, warp: false, nparams: 0, body, proc: false, params: Vec::new(), yields: true, retires: true, allocs: true, name: o.to_string() });
+            ir.funcs.push(Func { target: ti as u32, warp: false, nparams: 0, body, proc: false, params: Vec::new(), pfrac: Vec::new(), yields: true, retires: true, allocs: true, name: o.to_string() });
             ir.hats.push(Hat { target: ti as u32, func, kind, pred });
         }
+        while let Some((ti, code, warp, f)) = todo.pop() {
+            let (def, proto) = ir.targets[ti].procs[&code];
+            let names = proto.get("mutation").and_then(|m| m.get("argumentnames")).map(|x| x.str().into_owned()).unwrap_or_default();
+            let params = str_array(&names).into_iter().map(Cow::Owned).collect();
+            let mut bd = B { ir: &mut ir, t: ti, warp, params, code: Some(code), uses_timer: false, variants: &mut variants, todo: &mut todo };
+            let _ = &bd.code;
+            let first = bd.next(def);
+            let body = bd.stack(first);
+            ir.funcs[f as usize].body = body;
+        }
     }
-    while let Some((ti, code, warp, f)) = todo.pop() {
-        let (def, proto) = ir.targets[ti].procs[&code];
-        let names = proto.get("mutation").and_then(|m| m.get("argumentnames")).map(|x| x.str().into_owned()).unwrap_or_default();
-        let params = str_array(&names).into_iter().map(Cow::Owned).collect();
-        let mut bd = B { ir: &mut ir, t: ti, warp, params, code: Some(code), uses_timer: false, variants: &mut variants, todo: &mut todo };
-        let _ = &bd.code;
-        let first = bd.next(def);
-        let body = bd.stack(first);
-        ir.funcs[f as usize].body = body;
-    }
+    ir.var_ex = vec![u32::MAX; ir.vars.len()];
+    for i in 0..ir.ex.len() { if let E::Var(v) = ir.ex[i] { ir.var_ex[v as usize] = i as u32 } }
     Some(ir)
 }

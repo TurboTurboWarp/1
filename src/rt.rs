@@ -30,7 +30,7 @@ extern "C" {
     fn js_trace(n: f64);
 }
 
-pub struct Costume { pub name: String, pub skin: u32 }
+pub struct Costume { pub key: V, pub name: String, pub skin: u32 }
 pub struct Sound { pub name: String, pub id: u32 }
 pub struct Script { pub func: u32, pub kind: HatKind, pub msg: u32, pub pred: u32, pub edge: u32 }
 pub struct Sprite {
@@ -482,6 +482,26 @@ fn move_draw(t: *mut Target, d: f64, rel: bool) {
     r.draw_order.insert(n as usize, t as usize);
 }
 
+/// 定数や短い文字列 → 検索結果の直接写像キャッシュ
+pub struct Memo([(V, u32); 64]);
+impl Memo {
+    pub const fn new() -> Memo { Memo([(0, 0); 64]) }
+    #[inline]
+    fn get(&mut self, v: V, f: impl FnOnce() -> u32) -> u32 {
+        if !stable(v) { return f() }
+        let e = &mut self.0[(v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize];
+        if e.0 != v { *e = (v, f()) }
+        e.1
+    }
+}
+static mut NAME_MEMO: Memo = Memo::new();
+static mut MSG_MEMO: Memo = Memo::new();
+static mut PARAM_MEMO: Memo = Memo::new();
+/// その名前のスプライトの番号
+fn sprite_index(v: V) -> Option<usize> {
+    let i = unsafe { (*(&raw mut NAME_MEMO)).get(v, || { let n = to_string(v); rt().sprites.iter().skip(1).position(|s| s.name == n).map_or(0, |i| i as u32 + 1) }) };
+    if i == 0 { None } else { Some(i as usize) }
+}
 fn by_name(n: &str) -> Option<*mut Target> {
     let r = rt();
     let i = r.sprites.iter().skip(1).position(|s| s.name == n)? + 1;
@@ -575,8 +595,8 @@ ex! {
     stuck() { rt().over = true }
     cloud(v: u32) { unsafe { js_cloud(v) } }
     last_key() -> V { rt().last_key }
-    backdrop_name() -> V { let s = tg(rt().stage as u32); string(&rt().sprites[0].costumes[s.costume as usize].name) }
-    costume_name(t: T) -> V { let s = tg(t); string(&rt().sprites[s.sprite as usize].costumes[s.costume as usize].name) }
+    backdrop_name() -> V { let s = tg(rt().stage as u32); rt().sprites[0].costumes[s.costume as usize].key }
+    costume_name(t: T) -> V { let s = tg(t); rt().sprites[s.sprite as usize].costumes[s.costume as usize].key }
     answer() -> V { rt().answer }
     username() -> V { rt().username }
     timer() -> f64 { (rt().msecs - rt().timer) / 1000.0 }
@@ -608,14 +628,15 @@ ex! {
     touching(t: T, v: V) -> i32 {
         let s = tg(t);
         let r = rt();
-        let n = to_string(v);
-        (match &*n {
+        if let Some(i) = sprite_index(v) {
+            let l = &r.sprites[i].clones;
+            if l.iter().any(|&c| tg(c as u32).dragging) { let l: Vec<_> = l.iter().copied().filter(|&c| !tg(c as u32).dragging).collect(); return touching_sprites(s, &l) as i32 }
+            return touching_sprites(s, l) as i32;
+        }
+        (match &*to_string(v) {
             "_mouse_" => { let (x, y) = r.point.unwrap_or((-r.cfg.hw, r.cfg.hh)); touching_point(s, x.floor(), y.ceil()) }
             "_edge_" => { let b = exact_bounds(s, false); let c = &r.cfg; b.l < -c.hw || b.r > c.hw || b.t > c.hh || b.b < -c.hh }
-            _ => match r.sprites.iter().skip(1).find(|s| s.name == n) {
-                Some(o) => { let l: Vec<_> = o.clones.iter().copied().filter(|&c| !tg(c as u32).dragging).collect(); touching_sprites(s, &l) }
-                None => false,
-            },
+            _ => false,
         }) as i32
     }
     color_touching(t: T, a: V, b: V) -> i32 { touching_color(tg(t), rgb(a), Some(rgb(b))) as i32 }
@@ -625,7 +646,7 @@ ex! {
         let t = if n == "_stage_" { r.stage } else { match by_name(&n) { Some(t) => t, None => return num(0.0) } };
         let s = tg(t as u32);
         let p = to_string(p);
-        let cn = || string(&r.sprites[s.sprite as usize].costumes[s.costume as usize].name);
+        let cn = || r.sprites[s.sprite as usize].costumes[s.costume as usize].key;
         match (&*p, s.stage) {
             ("background #" | "backdrop #", true) | ("costume #", false) => return num(s.costume as f64 + 1.0),
             ("backdrop name", true) | ("costume name", false) => return cn(),
@@ -677,20 +698,27 @@ fn key_arg(v: V) -> V {
         Some(c) => string(&c.to_uppercase().collect::<String>()), None => EMPTY,
     }
 }
-fn hex(s: &str) -> Option<[u8; 3]> {
-    let h = &s[1..];
-    // parseInt は先頭から読める所まで
-    let good: String = h.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-    if good.is_empty() { return None }
-    let n = u32::from_str_radix(&good[..good.len().min(8)], 16).unwrap_or(0);
-    match h.encode_utf16().count() {
-        6 => Some([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
-        3 => Some([(n >> 8 & 15) as u8 * 17, (n >> 4 & 15) as u8 * 17, (n & 15) as u8 * 17]),
+/// "#rrggbb" / "#rgb"。parseInt と同じく読める所まで読む
+fn hex(v: V) -> Option<[u8; 3]> {
+    let mut t = Tmp::new();
+    let c = view(v, &mut t);
+    let (mut n, mut k) = (0u32, 0);
+    while k + 1 < c.len() {
+        let Some(d) = char::from_u32(c.at(k + 1) as u32).and_then(|c| c.to_digit(16)) else { break };
+        n = n << 4 | d;
+        k += 1;
+    }
+    if k == 0 { return None }
+    match c.len() {
+        7 => Some([(n >> 16) as u8, (n >> 8) as u8, n as u8]),
+        4 => Some([(n >> 8 & 15) as u8 * 17, (n >> 4 & 15) as u8 * 17, (n & 15) as u8 * 17]),
         _ => None,
     }
 }
+#[inline]
+fn is_hex(v: V) -> bool { is_str(v) && v != EMPTY && if tag(v) == T_INL { v as u8 == b'#' } else { view(v, &mut Tmp::new()).at(0) == b'#' as u16 } }
 fn rgb(v: V) -> [u8; 3] {
-    if is_str(v) { let s = to_string(v); if s.starts_with('#') { return hex(&s).unwrap_or([0; 3]) } }
+    if is_hex(v) { return hex(v).unwrap_or([0; 3]) }
     let n = crate::math::to_i32(to_num(v));
     [(n >> 16) as u8, (n >> 8) as u8, n as u8]
 }
@@ -704,7 +732,10 @@ fn wait_threads(l: &[Th]) -> i32 {
     if l.iter().all(waiting) { cur().st = St::YieldTick }
     1
 }
-fn msg_id(v: V) -> Option<u32> { let s = to_string(v).to_uppercase(); rt().msgs.iter().position(|m| *m == s).map(|i| i as u32) }
+fn msg_id(v: V) -> Option<u32> {
+    let i = unsafe { (*(&raw mut MSG_MEMO)).get(v, || { let s = to_string(v).to_uppercase(); rt().msgs.iter().position(|m| *m == s).map_or(u32::MAX, |i| i as u32) }) };
+    if i == u32::MAX { None } else { Some(i) }
+}
 fn poll_with(w: Wait) -> i32 { cur().wait = w; 1 }
 /// 音量などの設定は、制限ありなら次のステップまで待つ
 fn misc_wait() -> i32 { if rt().cfg.misc { promise(0.0, 0) } else { rt().redraw = true; 0 } }
@@ -944,9 +975,9 @@ fn costume(t: &mut Target, i: f64) {
 fn is_white(v: V) -> bool { let s = to_string(v); s.chars().all(|c| c.is_whitespace() || c == '\u{feff}') }
 fn pick(t: &mut Target, v: V, next: &str, prev: &str) -> bool {
     if is_num(v) { let n = f(v); costume(t, n - 1.0); return true }
+    if let Some(i) = rt().sprites[t.sprite as usize].costumes.iter().position(|c| same(c.key, v)) { costume(t, i as f64); return true }
     let n = to_string(v);
-    if let Some(i) = rt().sprites[t.sprite as usize].costumes.iter().position(|c| c.name == n) { costume(t, i as f64) }
-    else if n == next { let c = t.costume as f64; costume(t, c + 1.0) }
+    if n == next { let c = t.costume as f64; costume(t, c + 1.0) }
     else if n == prev { let c = t.costume as f64; costume(t, c - 1.0) }
     else { let k = to_num_nan(v); if k != k || (is_str(v) && is_white(v)) { return false } costume(t, k - 1.0) }
     true
@@ -1087,7 +1118,7 @@ ex! {
         let p = &mut tg(t).pen;
         let c;
         p.tra = 0.0;
-        if is_str(v) && length(v) > 0 && view(v, &mut Tmp::new()).at(0) == b'#' as u16 { c = hex(&to_string(v)).unwrap_or([0; 3]) }
+        if is_hex(v) { c = hex(v).unwrap_or([0; 3]) }
         else {
             let n = crate::math::to_i32(to_num(v));
             let a = (n >> 24) & 255;
@@ -1099,12 +1130,15 @@ ex! {
         p.shade = p.bri / 2.0;
         pen_update(p);
     }
-    pen_param(t: T, k: V, v: f64, add: i32) { let s = to_string(k); param(&mut tg(t).pen, &s, v, add != 0) }
+    pen_param(t: T, k: V, v: f64, add: i32) {
+        let k = unsafe { (*(&raw mut PARAM_MEMO)).get(k, || match &*to_string(k) { "color" => 0, "saturation" => 1, "brightness" => 2, "transparency" => 3, _ => 4 }) };
+        param(&mut tg(t).pen, k, v, add != 0)
+    }
     pen_legacy(t: T, k: f64, v: f64) {
         let p = &mut tg(t).pen;
         match k as i32 {
-            0 => { param(p, "color", v / 2.0, false); param(p, "transparency", 0.0, false) }
-            1 => param(p, "color", v / 2.0, true),
+            0 => { param(p, 0, v / 2.0, false); param(p, 3, 0.0, false) }
+            1 => param(p, 0, v / 2.0, true),
             k => { let s = if k == 3 { p.shade + v } else { v }; let n = crate::math::fmod(s, 200.0); p.shade = if n < 0.0 { n + 200.0 } else { n } }
         }
         let mut c = to_rgb(p.hue * 360.0 / 100.0, 1.0, 1.0);
@@ -1127,13 +1161,13 @@ extern "C" fn xmove(t: T, n: f64) {
 #[export_name = "goto"]
 extern "C" fn xgoto(t: T, x: f64, y: f64) { set_xy(tg(t), x, y) }
 
-fn param(p: &mut Pen, k: &str, v: f64, add: bool) {
+fn param(p: &mut Pen, k: u32, v: f64, add: bool) {
     let clamp = |v: f64| js_min(js_max(v, 0.0), 100.0);
     match k {
-        "color" => p.hue = wrap(v + if add { p.hue } else { 0.0 }, 0.0, 100.0),
-        "saturation" => p.sat = clamp(v + if add { p.sat } else { 0.0 }),
-        "brightness" => p.bri = clamp(v + if add { p.bri } else { 0.0 }),
-        "transparency" => p.tra = clamp(v + if add { p.tra } else { 0.0 }),
+        0 => p.hue = wrap(v + if add { p.hue } else { 0.0 }, 0.0, 100.0),
+        1 => p.sat = clamp(v + if add { p.sat } else { 0.0 }),
+        2 => p.bri = clamp(v + if add { p.bri } else { 0.0 }),
+        3 => p.tra = clamp(v + if add { p.tra } else { 0.0 }),
         _ => {}
     }
     pen_update(p);
