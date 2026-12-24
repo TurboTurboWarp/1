@@ -1,6 +1,8 @@
 //! IR → wasm バイト列。
 use crate::ir::*;
 use crate::value::*;
+#[path = "ints.rs"]
+mod ints;
 
 /// ランタイム関数: 名前, 引数, 戻り値。
 /// t=target n=数値(NaNでない) m=数値(NaN可) v=値 b=真偽 i=整数定数。型は戻り値 v のときの種類。
@@ -111,6 +113,8 @@ struct G<'a, 'b> {
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
     /// 結果を再利用する手続きの番号 / 呼び出しを見張る関数か / 非中断のループの深さ
     memo: crate::memo::Plan, loops: u32,
+    /// 今のループで整数として持っている変数 / 整数版を作ってよい残りの大きさ
+    im: ints::IntMode, free_l: Vec<u32>, idup: u32,
 }
 
 pub struct Analysis {
@@ -484,7 +488,7 @@ impl G<'_, '_> {
     fn end(&mut self) { self.op(o::END); self.depth -= 1 }
 
     fn local(&mut self, t: u8) -> u32 {
-        let free = if t == F64 { &mut self.free_f } else { &mut self.free_i };
+        let free = if t == F64 { &mut self.free_f } else if t == I64 { &mut self.free_l } else { &mut self.free_i };
         if let Some(l) = free.pop() { return l }
         self.locals.push(t);
         self.base + self.locals.len() as u32 - 1
@@ -528,6 +532,11 @@ impl G<'_, '_> {
     fn rejoin(&mut self, base: &[Av]) {
         let cur = std::mem::take(&mut self.avail);
         for a in cur { if base.contains(&a) { self.avail.push(a) } else { self.drop_av(a) } }
+    }
+    /// 別の道をもう一度生成する前に、分かれる前の状態へ戻す
+    fn again(&mut self, base: &[Av]) {
+        let cur = std::mem::replace(&mut self.avail, base.to_vec());
+        for a in cur { if !base.contains(&a) { self.drop_av(a) } }
     }
     fn exit(&mut self) {
         self.scope -= 1;
@@ -589,7 +598,7 @@ impl G<'_, '_> {
         self.ty(e) & (BOOL | STR) == 0 && !frac(self.ir, self.f, e) && if self.is_arith(e) { !self.risky(e) } else { true }
     }
 
-    fn ty(&self, e: Eid) -> u8 { ty(self.ir, self.f, e) }
+    fn ty(&self, e: Eid) -> u8 { if let E::Var(v) = self.ex(e) { if self.int_of(v).is_some() { return NUM } } ty(self.ir, self.f, e) }
     fn ex(&self, e: Eid) -> E { self.ir.ex[e as usize] }
     fn is_arith(&self, e: Eid) -> bool {
         match self.ex(e) {
@@ -630,6 +639,14 @@ impl G<'_, '_> {
     fn get_target(&mut self) { let l = if self.coro { 1 } else { 0 }; self.get(l) }
     fn prom_of(&self, v: u32) -> Option<usize> { self.prom.iter().position(|p| p.var == v) }
     fn var_get(&mut self, v: u32) {
+        if let Some(i) = self.int_of(v) {
+            let k = self.an.canon_var(self.ir, v);
+            if let Some(l) = self.find(k, 0) { return self.get(l) }
+            let l = self.im.vars[i].local;
+            self.get(l); self.to_f();
+            self.keep(k, 0);
+            return;
+        }
         if let Some(p) = self.prom_of(v) { let l = self.prom[p].local; return self.get(l) }
         let k = self.an.canon_var(self.ir, v);
         if let Some(l) = self.find(k, 0) { return self.get(l) }
@@ -782,6 +799,13 @@ impl G<'_, '_> {
 
     /// 投機的な数値。途中に変換が必要な値があれば必ず NaN になる
     fn raw(&mut self, e: Eid) {
+        if self.int_on() && self.is_arith(e) && self.iv(e).is_some() {
+            let k = self.key(e);
+            if let Some(l) = self.find(k, 0) { return self.get(l) }
+            self.ie(e); self.to_f();
+            self.keep(k, 0);
+            return;
+        }
         if self.is_arith(e) || self.ty(e) & NUM != 0 && self.ty(e) != BOOL {
             let k = self.key(e);
             if self.num_item(e) { if let Some(l) = self.find(k, 2) { return self.get(l) } }
@@ -895,6 +919,7 @@ impl G<'_, '_> {
         match self.ex(e) {
             E::Const(v) => self.fc(v),
             E::Var(v) => self.var_get(v),
+            E::OfVar(v) if self.int_of(v).is_some() => self.var_get(v),
             E::OfVar(v) => {
                 if let Some(p) = self.prom_of(v) { if !self.ir.targets[self.ir.vars[v as usize].target as usize].cloneable { let l = self.prom[p].local; return self.get(l) } }
                 self.ic(0);
@@ -1043,6 +1068,11 @@ impl G<'_, '_> {
     /// 添字 (i32) + k を評価。0 は「範囲外または要変換」
     fn index_off(&mut self, i: Eid, k: i32) {
         if let E::Const(v) = self.ex(i) { if is_num(v) { return self.ic((f(v) as i32).wrapping_add(k)) } }
+        if self.int_on() && self.index_int(i) {
+            self.ie(i); self.op(0xA7);
+            if k != 0 { self.ic(k); self.op(o::I_ADD) }
+            return;
+        }
         if let Some((x, c)) = self.split_index(i) { return self.index_off(x, k.wrapping_add(c)) }
         let key = self.key(i);
         if let Some(l) = self.find(key, 1) { self.get(l) } else { self.raw(i); self.trunc(); self.keep(key, 1); }
@@ -1058,6 +1088,7 @@ impl G<'_, '_> {
     }
     fn idx_risky(&self, i: Eid) -> bool {
         // 文字列定数 "last" なども遅い経路へ
+        if self.int_on() && self.index_int(i) { return false }
         match self.ex(i) {
             E::Const(v) => !is_num(v),
             // NaN は 0 と同じく範囲外なので、タグ付きの値になり得なければ遅い経路は要らない
@@ -1236,6 +1267,7 @@ impl G<'_, '_> {
         }
     }
     fn cmp(&mut self, b: Bin, x: Eid, y: Eid) {
+        if self.cmp_int(b, x, y) { return }
         let r = if b == Bin::Eq { rid!("eq") } else { rid!("lt") };
         let (tx, ty) = (self.ty(x), self.ty(y));
         if b == Bin::Eq {
@@ -1327,6 +1359,7 @@ impl G<'_, '_> {
     fn stmt_y(&self, i: u32) -> bool { self.coro && self.an.sy[i as usize] }
 
     fn var_set(&mut self, v: u32, e: Eid) {
+        if self.int_set(v, e) { return }
         if let Some(p) = self.prom_of(v) {
             self.val(e);
             let l = self.prom[p].local;
@@ -1581,28 +1614,39 @@ impl G<'_, '_> {
             S::If(c, a, b) => {
                 if let E::Const(v) = self.ex(c) { return self.block(if to_bool(v) { a } else { b }, false) }
                 self.bool(c);
+                if self.int_on() {
+                    // 整数の区間は、分かれた両方の道のものを合わせる
+                    let old = self.im.clone();
+                    let mut mid = old.clone();
+                    let m = &mut mid;
+                    self.branch(|g| { g.block(a, false); *m = std::mem::replace(&mut g.im, old) }, if b.n > 0 { Some(|g: &mut Self| g.block(b, false)) } else { None });
+                    return self.int_join(&mid);
+                }
                 self.branch(|g| g.block(a, false), if b.n > 0 { Some(|g: &mut Self| g.block(b, false)) } else { None });
             }
             S::Repeat(c, b) => {
-                let n = self.lf();
-                self.num(c); self.round(); self.set(n);
+                // 回数は丸めた整数なので i64 で数える (∞ は実質終わらない回数になる)
+                let n = self.local(I64);
+                self.num(c); self.round(); self.op(0xFC); self.op(6); self.set(n);
                 let np = self.promote(b, None);
                 let m = self.block_mask(b);
                 self.kill(m);
                 self.hoist(b, None, m);
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
-                self.get(n); self.fc(0); self.op(o::F_GT); self.op(o::I_EQZ); self.u(o::BR_IF, 0);
+                self.get(n); self.lc(1); self.op(0x53); self.u(o::BR_IF, 0);
+                let ip = self.int_plan(b, None);
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, Some(n)); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 self.body(b);
                 self.backedge(b, None);
-                self.get(n); self.fc((-1f64).to_bits()); self.op(o::F_ADD); self.tee(n); self.fc(0); self.op(o::F_GT); self.u(o::BR_IF, 0);
+                self.get(n); self.lc(-1); self.op(0x7C); self.tee(n); self.op(0x50); self.op(o::I_EQZ); self.u(o::BR_IF, 0);
                 self.end();
                 self.end();
                 self.rejoin(&base);
                 self.exit();
                 self.demote(np);
-                self.ff(n);
+                self.free_l.push(n);
             }
             S::While(c, b, _) => {
                 let np = self.promote(b, Some(c));
@@ -1611,6 +1655,8 @@ impl G<'_, '_> {
                 self.hoist(b, Some(c), m);
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
+                let ip = self.int_plan(b, Some(c));
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, Some(c), None); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.op(o::I_EQZ); self.u(o::BR_IF, 1) }
                 self.body(b);
@@ -1974,7 +2020,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
-        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0,
+        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0, im: Default::default(), free_l: Vec::new(), idup: 0,
         avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0,
     };
     for h in ir.hats.iter().rev() { g.need(h.func) }
@@ -1989,7 +2035,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     };
     let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
         g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
-        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200; g.loops = 0;
+        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200; g.loops = 0; g.free_l.clear(); g.im = Default::default(); g.idup = 1500;
     };
     let pt = type_of(vec![0x60, 1, I32, 1, I32]);
     let mut preds = Vec::new();
