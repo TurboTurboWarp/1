@@ -13,7 +13,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("list_ins", "ivv", ' ', 0), ("list_del", "iv", ' ', 0), ("list_clear", "i", ' ', 0),
     ("list_has", "iv", 'b', 0), ("list_find", "iv", 'i', 0), ("list_text", "i", 'v', STR),
     ("gc", "", ' ', 0), ("push", "ii", 'i', 0), ("now", "", 'n', 0), ("wait_begin", "", 'n', 0), ("poll", "t", 'i', 0),
-    ("is_stuck", "", 'b', 0), ("cloud", "i", ' ', 0),
+    ("is_stuck", "", 'b', 0), ("stuck", "", ' ', 0), ("cloud", "i", ' ', 0),
     // ここから IR が直接使うもの
     ("random", "vv", 'm', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("contains", "vv", 'b', 0),
     ("last_key", "", 'v', STR), ("backdrop_name", "", 'v', STR), ("costume_name", "t", 'v', STR), ("answer", "", 'v', STR),
@@ -980,6 +980,7 @@ impl G<'_, '_> {
         else { let a = self.addr(v); self.get(n); self.fstore(a) }
     }
     fn backedge(&mut self, b: Block, c: Option<Eid>) {
+        if unsafe { crate::DEBUG_LOOPS } { self.call(rid!("is_stuck")); self.open(o::IF, VOID); self.op(0); self.end() }
         if self.block_allocs(b) || c.map_or(false, |c| self.ex_allocs(c)) { self.gc_check() }
     }
     fn ex_allocs(&self, e: Eid) -> bool {
@@ -1183,6 +1184,7 @@ impl G<'_, '_> {
                 self.bind(top);
                 self.call(rid!("now")); self.get(0); self.fload(s); self.op(o::F_SUB); self.get(0); self.fload(d); self.op(o::F_LT);
                 self.unless_goto(end);
+                if self.ir.funcs[self.f].warp { self.call(rid!("stuck")) }
                 self.yield_to(top, 1);
                 self.bind(end);
             }
@@ -1191,6 +1193,7 @@ impl G<'_, '_> {
                 self.bind(top);
                 self.bool(c); self.op(o::I_EQZ);
                 self.unless_goto(end);
+                if self.ir.funcs[self.f].warp { self.call(rid!("stuck")) }
                 self.yield_to(top, 1);
                 self.bind(end);
             }

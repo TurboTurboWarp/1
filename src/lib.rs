@@ -13,6 +13,14 @@ use list::List;
 use rt::*;
 use value::*;
 
+/// デバッグ用: 500ms以上回り続けるループで trap する
+pub static mut DEBUG_LOOPS: bool = false;
+#[no_mangle]
+extern "C" fn debug_loops() { unsafe { DEBUG_LOOPS = true } }
+#[no_mangle]
+extern "C" fn func_name(i: u32) -> u32 { unsafe { out(NAMES.get(i as usize).cloned().unwrap_or_default().into_bytes()) } }
+static mut NAMES: Vec<String> = Vec::new();
+
 static mut OUT: Vec<u8> = Vec::new();
 fn out(v: Vec<u8>) -> u32 { unsafe { OUT = v; OUT.as_ptr() as u32 } }
 #[no_mangle]
@@ -138,7 +146,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     for v in &mut ir.vars {
         let p = r.targets[v.target as usize] as u32 + v.off;
         unsafe {
-            if v.list { let l = &mut *(p as *mut List); l.reserve(v.items.len()); l.len = v.items.len() as u32; l.items_mut().copy_from_slice(&v.items) }
+            if v.list { *(p as *mut List) = List::from_vec(std::mem::take(&mut v.items)) }
             else { *(p as *mut V) = v.init }
         }
         r.vars.push(VarInfo { name: v.name.to_string(), target: v.target, off: v.off, list: v.list, shown: None, id: v.id.to_string() });
@@ -152,6 +160,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         targets: r.targets.iter().map(|&t| t as u32).collect(), off,
     };
     let g = codegen::generate(&ir, &an, &env, table);
+    unsafe { if DEBUG_LOOPS { NAMES = ir.funcs.iter().map(|f| format!("{} / {} warp={}", ir.targets[f.target as usize].name, f.name, f.warp)).collect() } }
     r.slots = g.slots;
     r.table = table;
     info.push_str(&format!("],\"sounds\":[{}],\"vars\":[", sounds));
@@ -159,7 +168,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         if i > 0 { info.push(',') }
         info.push_str("["); esc(&mut info, &v.id); info.push(','); esc(&mut info, &v.name); info.push_str(&format!(",{},{}]", v.target, v.list));
     }
-    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, ir.funcs.len() as u32 + npred));
+    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
     unsafe { INFO = info }
@@ -182,28 +191,43 @@ fn write_json(o: &mut String, j: json::J) {
 #[no_mangle]
 extern "C" fn ready() { for &t in &rt().targets { update_all(unsafe { &mut *t }) } }
 
-fn put_val(o: &mut String, v: V) {
-    if is_num(v) { o.push('n') } else if is_str(v) { o.push('s') } else { o.push('b') }
-    o.push_str(&to_string(v));
-    o.push('\u{1}');
+/// 値の列を [ハッシュ, 要約] にする (bench/page.js の short と同じ)
+fn digest(o: &mut String, vals: &[V]) {
+    let mut h = 0i32;
+    let mut pre = String::new();
+    let k = 0x9E37_79B1u32 as i32;
+    let mut mix = |c: u16| h = (h ^ c as i32).wrapping_mul(k).wrapping_add((h as u32 >> 15) as i32);
+    for (j, &v) in vals.iter().enumerate() {
+        let mut t = Tmp::new();
+        match view(v, &mut t) { Chars::L(s) => for &c in s { mix(c as u16) }, Chars::W(s) => for &c in s { mix(c) } }
+        mix(1);
+        if j < 6 { if j > 0 { pre.push(',') } pre.extend(to_string(v).chars().take(40)) }
+    }
+    o.push_str(&format!("[\"{} {}\",", h as u32, vals.len()));
+    esc(o, &if vals.len() == 1 { pre } else { format!("#{}: {}", vals.len(), pre) });
+    o.push(']');
 }
-/// 検証用: 全状態を文字列にする
+/// 検証用: 全状態の要約をJSONで返す
 #[no_mangle]
 extern "C" fn dump() -> u32 {
     let r = rt();
-    let mut o = String::new();
-    for &t in &r.targets {
+    let mut o = String::from("[");
+    for (i, &t) in r.targets.iter().enumerate() {
         let t = unsafe { &*t };
         let s = &r.sprites[t.sprite as usize];
-        o.push_str(&format!("\u{2}{}|{}|", s.name, t.original));
-        for v in [t.x, t.y, t.dir, t.size, t.costume as f64, t.visible as f64].iter().chain(&t.effects) { put_val(&mut o, num(*v + 0.0)) }
+        if i > 0 { o.push(',') }
+        o.push('['); esc(&mut o, &format!("{}|{}", s.name, t.original)); o.push_str(",{\"@\":");
+        let at: Vec<V> = [t.x, t.y, t.dir, t.size, t.costume as f64, t.visible as f64].iter().chain(&t.effects).map(|v| num(*v + 0.0)).collect();
+        digest(&mut o, &at);
         for v in &r.vars {
             if v.target != t.sprite { continue }
-            o.push('\u{3}'); o.push_str(&v.id); o.push('\u{4}');
+            o.push(','); esc(&mut o, &v.id); o.push(':');
             let p = t as *const Target as u32 + v.off;
-            unsafe { if v.list { for &x in (*(p as *const List)).items() { put_val(&mut o, x) } } else { put_val(&mut o, *(p as *const V)) } }
+            unsafe { if v.list { digest(&mut o, (*(p as *const List)).items()) } else { digest(&mut o, &[*(p as *const V)]) } }
         }
+        o.push_str("}]");
     }
+    o.push(']');
     out(o.into_bytes())
 }
 #[no_mangle]

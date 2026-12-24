@@ -1,37 +1,44 @@
 // WebGL2 レンダラ。描画リストとペン頂点は wasm の線形メモリから直接読む。
+// 精度指定 (mediump) と式の形は scratch-render に合わせる。変えると画素値が±1ずれ、色の当たり判定が変わり得る
 const penVs = (W, H) => `#version 300 es
-precision highp float;
+precision mediump float;
 layout(location=0) in vec2 p; layout(location=1) in vec4 color; layout(location=2) in vec2 tl; layout(location=3) in vec4 pts;
-out vec4 vc; out vec2 uv; flat out vec2 vt;
+uniform vec2 stage;
+out vec4 vc; out float th; out float len; out vec2 uv;
 void main() {
-  float r = tl.x * 0.5 + 1.4142135623730951;
-  uv = vec2(mix(0.0, tl.y + r * 2.0, p.x) - r, (p.y - 0.5) * r + 0.5);
-  vec2 q = vec2(p.x * (tl.y + 2.0 * r), p.y * 2.0 * r) - r;
+  vec2 q = p;
+  float r = (tl.x * 0.5) + 1.4142135623730951;
+  uv.x = mix(0.0, tl.y + (r * 2.0), p.x) - r;
+  uv.y = ((p.y - 0.5) * r) + 0.5;
+  q.x *= tl.y + (2.0 * r);
+  q.y *= 2.0 * r;
+  q -= r;
   vec2 d = pts.zw;
-  if (abs(d.x) < 1e-3 && abs(d.y) < 1e-3) d.x = 1e-3;
+  d.x = (abs(d.x) < 1e-3 && abs(d.y) < 1e-3) ? 1e-3 : d.x;
   vec2 n = d / max(tl.y, 1e-3);
-  q = mat2(n.x, n.y, -n.y, n.x) * q + pts.xy;
-  gl_Position = vec4(q * 2.0 / vec2(${W.toFixed(1)}, ${H.toFixed(1)}), 0, 1);
-  vc = color; vt = tl;
+  q = mat2(n.x, n.y, -n.y, n.x) * q;
+  q += pts.xy;
+  q *= 2.0 / stage;
+  gl_Position = vec4(q, 0, 1);
+  vc = color; th = tl.x; len = tl.y;
 }`;
 const PEN_FS = `#version 300 es
-precision highp float;
-in vec4 vc; in vec2 uv; flat in vec2 vt; out vec4 o;
+precision mediump float;
+in vec4 vc; in vec2 uv; in float th; in float len; out vec4 o;
 void main() {
-  float d = (uv.x - clamp(uv.x, 0.0, vt.y)) * 0.5 + 0.5;
-  float line = distance(vec2(0.5), vec2(d, uv.y)) * 2.0 - (vt.x - 1.0) * 0.5;
+  float d = ((uv.x - clamp(uv.x, 0.0, len)) * 0.5) + 0.5;
+  float line = distance(vec2(0.5), vec2(d, uv.y)) * 2.0;
+  line -= ((th - 1.0) * 0.5);
   o = vc * clamp(1.0 - line, 0.0, 1.0);
 }`;
+// 行列の掛け順・頂点の並びは scratch-render と同じ (テクセル境界での丸めまで揃える)
 const VS = `#version 300 es
-precision highp float;
-layout(location=0) in vec2 p; uniform vec4 m; uniform vec2 t; uniform vec2 flip; out vec2 uv;
-void main() {
-  vec2 q = p - 0.5;
-  uv = vec2(0.5 - q.x, q.y + 0.5);
-  gl_Position = vec4((mat2(m.xy, m.zw) * q + t) * flip, 0, 1);
-}`;
+precision mediump float;
+layout(location=0) in vec2 p; layout(location=1) in vec2 tc; uniform mat4 proj; uniform mat4 model; out vec2 uv;
+void main() { gl_Position = proj * model * vec4(p, 0, 1); uv = tc; }`;
+const ortho = (l, r, b, t) => new Float32Array([2 / (r - l), 0, 0, 0, 0, 2 / (t - b), 0, 0, 0, 0, -1, 0, (l + r) / (l - r), (b + t) / (b - t), 0, 1]);
 const FS = `#version 300 es
-precision highp float;
+precision mediump float;
 in vec2 uv; out vec4 o; uniform sampler2D s; uniform int bits; uniform float e[7]; uniform vec2 size;
 vec3 hsv(vec3 c) {
   vec4 a = c.b > c.g ? vec4(c.bg, -1.0, 2.0 / 3.0) : vec4(c.gb, 0.0, -1.0 / 3.0);
@@ -75,13 +82,22 @@ export class Renderer {
         this.pen = this.program(penVs(W, H), PEN_FS);
         this.sprite = this.program(VS, FS);
         const u = this.u = {};
-        for (const n of ['m', 't', 'flip', 'bits', 'e', 'size']) u[n] = gl.getUniformLocation(this.sprite, n);
+        for (const n of ['proj', 'model', 'bits', 'e', 'size']) u[n] = gl.getUniformLocation(this.sprite, n);
+        gl.useProgram(this.pen);
+        gl.uniform2f(gl.getUniformLocation(this.pen, 'stage'), W, H);
         const quad = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
         this.quadVao = gl.createVertexArray();
         gl.bindVertexArray(this.quadVao);
-        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        const sq = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, sq);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-.5, -.5, 1, 0, .5, -.5, 0, 0, -.5, .5, 1, 1, -.5, .5, 1, 1, .5, -.5, 0, 0, .5, .5, 0, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
+        gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+        this.model = new Float32Array(16); this.model[10] = this.model[15] = 1;
+        this.proj = ortho(-W / 2, W / 2, -H / 2, H / 2);
         this.lineVao = gl.createVertexArray();
         gl.bindVertexArray(this.lineVao);
         gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -104,7 +120,9 @@ export class Renderer {
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         this.skins = [];
         this.bubbles = new Map();
-        this.scratch = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+        // 輪郭のアンチエイリアスまで TurboWarp と揃えるため、描画用と読み出し用を分ける
+        this.scratch = document.createElement('canvas').getContext('2d');
+        this.reader = document.createElement('canvas').getContext('2d');
         this.penClear();
     }
     program (vs, fs) {
@@ -153,12 +171,12 @@ export class Renderer {
     /** 当たり判定用のRGBA画素 */
     pixels (skin, scale) {
         if (!skin.img) return null;
-        let c = this.scratch;
-        if (skin.svg) { if (!this.raster(skin, scale)) return null; } else {
-            c.canvas.width = skin.img.width; c.canvas.height = skin.img.height;
-            c.drawImage(skin.img, 0, 0);
-        }
-        return c.getImageData(0, 0, c.canvas.width, c.canvas.height);
+        const src = skin.svg ? this.raster(skin, scale) : skin.img;
+        if (!src) return null;
+        const c = this.reader;
+        c.canvas.width = src.width; c.canvas.height = src.height;
+        c.drawImage(src, 0, 0);
+        return c.getImageData(0, 0, src.width, src.height);
     }
 
     // --- ペン ---
@@ -171,27 +189,33 @@ export class Renderer {
         gl.useProgram(this.pen);
         gl.bindVertexArray(this.lineVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.lines);
-        gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, ptr >> 2, n * 10);
+        gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, ptr >>> 2, n * 10);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     }
-    penStamp (f32, i) { this.toPen(); this.begin(-1); this.item(f32, i); }
+    penStamp (f32, i, l, r, b, t) {
+        this.toPen();
+        this.gl.viewport(this.W / 2 + l, this.H / 2 - t, r - l, t - b);
+        this.begin(ortho(l, r, t, b), 1);
+        this.item(f32, i);
+    }
     penRead (u8, ptr) { const gl = this.gl; this.toPen(); gl.readPixels(0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
 
     // --- 画面 ---
 
-    begin (flip) {
+    begin (proj, k) {
         const gl = this.gl;
         gl.useProgram(this.sprite);
         gl.bindVertexArray(this.quadVao);
-        gl.uniform2f(this.u.flip, 2 / this.W, flip * 2 / this.H);
-        this.k = flip > 0 ? this.canvas.width / this.W : 1;
+        gl.uniformMatrix4fv(this.u.proj, false, proj);
+        this.k = k;
     }
     quad (tex, near, m0, m1, m2, m3, x, y, bits) {
-        const gl = this.gl, u = this.u;
+        const gl = this.gl, u = this.u, m = this.model;
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.bindSampler(0, this.samplers[near]);
-        gl.uniform4f(u.m, m0, m1, m2, m3); gl.uniform2f(u.t, x, y); gl.uniform1i(u.bits, bits);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        m[0] = m0; m[1] = m1; m[4] = m2; m[5] = m3; m[12] = x; m[13] = y;
+        gl.uniformMatrix4fv(u.model, false, m); gl.uniform1i(u.bits, bits);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     item (f, i) {
         const tex = this.skinTexture(this.skins[f[i + 1]], f[i + 19] * this.k);
@@ -206,8 +230,8 @@ export class Renderer {
         gl.viewport(0, 0, this.canvas.width, this.canvas.height);
         gl.clearColor(1, 1, 1, 1);
         gl.clear(gl.COLOR_BUFFER_BIT);
-        this.begin(1);
-        for (let n = 0, i = ptr >> 2; n < count; n++, i += 20) {
+        this.begin(this.proj, this.canvas.width / this.W);
+        for (let n = 0, i = ptr >>> 2; n < count; n++, i += 20) {
             if (f32[i] === 0) this.item(f32, i);
             else if (f32[i] === 1) this.quad(this.penTex, 1, -this.W, 0, 0, -this.H, 0, 0, 0);
             else {

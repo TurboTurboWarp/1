@@ -1,5 +1,5 @@
 //! project.json → IR。TurboWarp の irgen と同じ解釈をする。
-use crate::json::{Json, N, J};
+use crate::json::{Json, J};
 use crate::value::{self, *};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -81,7 +81,7 @@ pub struct Target<'a> {
 pub struct Func {
     pub target: u32, pub warp: bool, pub nparams: u32, pub body: Block, pub proc: bool,
     pub params: Vec<u8>, // 引数の型
-    pub yields: bool, pub retires: bool, pub allocs: bool, pub code: u32,
+    pub yields: bool, pub retires: bool, pub allocs: bool, pub name: String,
 }
 pub enum HatKind { Flag, Key(String), Click, StageClick, Backdrop(String), Broadcast(String), Clone, EdgeGreater, EdgeTouch }
 pub struct Hat { pub target: u32, pub func: u32, pub kind: HatKind, pub pred: Option<Eid> }
@@ -386,7 +386,7 @@ impl<'a> B<'a, '_> {
             None => {
                 let f = self.ir.funcs.len() as u32;
                 self.ir.funcs.push(Func { target: self.t as u32, warp, nparams: ids.len() as u32, body: Block { a: 0, n: 0 }, proc: true,
-                    params: vec![0; ids.len()], yields: false, retires: false, allocs: false, code: 0 });
+                    params: vec![0; ids.len()], yields: false, retires: false, allocs: false, name: code.to_string() });
                 self.variants.insert(key, f);
                 self.todo.push((self.t, code, warp, f));
                 f
@@ -624,7 +624,7 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
             add_var(&mut ir, ti as u32, id, v.at(0)?.str(), false, cloud, v.at(1)?.value(), Vec::new());
         }
         for (id, v) in t.get("lists")?.entries() {
-            let items = v.at(1)?.iter().map(|x| x.value()).collect();
+            let items = v.at(1)?.take_list();
             add_var(&mut ir, ti as u32, id, v.at(0)?.str(), true, false, 0, items);
         }
         if let Some(b) = t.get("broadcasts") {
@@ -665,7 +665,7 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
             let first = bd.next(b);
             let body = bd.stack(first);
             let func = ir.funcs.len() as u32;
-            ir.funcs.push(Func { target: ti as u32, warp: false, nparams: 0, body, proc: false, params: Vec::new(), yields: true, retires: true, allocs: true, code: 0 });
+            ir.funcs.push(Func { target: ti as u32, warp: false, nparams: 0, body, proc: false, params: Vec::new(), yields: true, retires: true, allocs: true, name: o.to_string() });
             ir.hats.push(Hat { target: ti as u32, func, kind, pred });
         }
     }
@@ -679,6 +679,5 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
         let body = bd.stack(first);
         ir.funcs[f as usize].body = body;
     }
-    let _ = N::Null;
     Some(ir)
 }

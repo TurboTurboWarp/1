@@ -37,6 +37,7 @@ const run = async (fn, id, opt) => {
     try {
         await page.goto(base);
         await page.waitForFunction('window.ready');
+        if (process.env.NODRAW) await page.evaluate('window.nodraw = true');
         if (fn === 'runReference') await page.addScriptTag({url: 'out/reference.js'});
         return await page.evaluate((f, i, o) => window[f](i, o), fn, id, opt);
     } catch (e) { return {error: String(e.message).split('\n')[0], logs}; } finally { page.close().catch(() => {}); }
@@ -54,10 +55,11 @@ const compare = (a, b, names) => {
         else x.state.forEach(([n, vars], i) => {
             const [m, w] = y.state[i];
             if (n !== m) return d.push(`target ${n}/${m}`);
-            for (const k in vars) if (!w[k] || vars[k][0] !== w[k][0]) d.push(`${n}:${names[k] || k} TW=${vars[k][1]} ttw=${w[k]?.[1]}`);
+            for (const k in vars) if (!/^uid\d+$/.test(k)) if (!w[k] || vars[k][0] !== w[k][0]) d.push(`${n}:${names[k] || k} TW=${vars[k][1]} ttw=${w[k]?.[1]}`);
         });
         if (x.trace !== y.trace) d.push('ペン列');
-        if (d.length) return `${pre}f${f}: ${d.length}件 ${d.slice(0, 4).join(' / ')}`;
+        const q = a.rounds.findIndex((r, i) => r !== b.rounds[i]);
+        if (d.length) return `${q >= 0 ? `周回f${q + 1}:${a.rounds[q]}/${b.rounds[q]} ` : ''}${pre}f${f}: ${d.length}件 ${d.slice(0, 4).join(' / ')}`;
     }
     return pre || null;
 };
@@ -72,9 +74,20 @@ await Promise.all(Array.from({length: jobs}, async () => {
         const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, ttwCompile: b.compile, error: b.error, refError: a.error, logs: b.logs};
         if (!a.error && !b.error && verify) r.diff = compare(a, b, a.names);
         if (shot) for (const [n, x] of [['tw', a], ['ttw', b]]) if (x.shot) fs.writeFileSync(`bench/out/${id}-${n}.png`, Buffer.from(x.shot.split(',')[1], 'base64'));
+        if (a.pen && b.pen) {
+            // ペン画面の画素差
+            const x = Buffer.from(a.pen, 'base64'), y = Buffer.from(b.pen, 'base64');
+            let n = 0, max = 0, first;
+            for (let i = 0; i < x.length; i += 4) { const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(x[i + k] - y[i + k]))); if (d) { n++; max = Math.max(max, d); first ??= [i / 4 % 480, Math.floor(i / 1920), [...x.subarray(i, i + 4)], [...y.subarray(i, i + 4)]]; } }
+            r.pen = {n, max, first: JSON.stringify(first)};
+        }
         if (a.times && b.times) { const tail = t => { const s = t.slice(t.length >> 1).sort((p, q) => p - q); return s[s.length >> 1]; }; r.twFrame = tail(a.times); r.ttwFrame = tail(b.times); }
         results.push(r);
         const st = r.refError ? `REF-ERR ${r.refError}` : r.error ? `ERR ${r.error.slice(0, 200)}` : verify ? (r.diff ? `差異 ${r.diff}` : '一致') : '';
+        if (shot && a.plog !== b.plog && a.plog && b.plog) { const x = a.plog.split(','), y = b.plog.split(','), i = x.findIndex((v, i) => v !== y[i]); console.log('  ペン列', i, x.length, y.length, '\n   TW ', x.slice(Math.max(0, i - 12), i + 12).join(' '), '\n   ttw', y.slice(Math.max(0, i - 12), i + 12).join(' ')); }
+        if (shot && a.tlog && b.tlog) { const i = a.tlog.findIndex((t, i) => t !== b.tlog[i]); fs.writeFileSync(`bench/out/${id}-tw.log`, a.tlog.join('\n')); fs.writeFileSync(`bench/out/${id}-ttw.log`, b.tlog.join('\n'));
+            if (i >= 0) console.log('  色判定', i, a.tlog.length, b.tlog.length, '\n   TW ', a.tlog.slice(i - 6, i + 3).join(' | '), '\n   ttw', b.tlog.slice(i - 6, i + 3).join(' | ')); }
+        if (r.pen) console.log(`  ペン画素差 ${r.pen.n} 最大 ${r.pen.max} ${r.pen.first}`);
         console.log(`${id} ${String(r.title).slice(0, 28).padEnd(28)} ${String(r.frames).padStart(4)}f TW ${r.tw?.toFixed(0)}ms ttw ${r.ttw?.toFixed(0)}ms ×${(r.tw / r.ttw).toFixed(1)} ${st}`.slice(0, 460));
     }
 }));

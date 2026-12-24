@@ -17,7 +17,7 @@ extern "C" {
     fn js_pen_lines(ptr: u32, n: u32);
     fn js_pen_clear();
     /// item: draw list と同じ形式の1件
-    fn js_pen_stamp(item: u32);
+    fn js_pen_stamp(item: u32, l: f64, r: f64, b: f64, t: f64);
     fn js_play(sound: u32, target: u32, volume: f64, pitch: f64, pan: f64) -> f64;
     fn js_sound(cmd: u32, target: u32, volume: f64, pitch: f64, pan: f64);
     fn js_note(kind: u32, a: f64, b: f64, volume: f64, inst: f64);
@@ -26,6 +26,8 @@ extern "C" {
     fn js_date(kind: u32) -> f64;
     fn js_loudness() -> f64;
     fn js_cloud(var: u32);
+    fn js_debug(ptr: u32, len: u32);
+    fn js_trace(n: f64);
 }
 
 pub struct Costume { pub name: String, pub skin: u32 }
@@ -69,8 +71,10 @@ pub struct Rt {
     pub draw_order: Vec<usize>,
     threads: Rc<RefCell<Vec<Th>>>, active: Option<Th>, dead: Vec<*mut Target>,
     pub slots: Vec<u32>, pub table: u32, pub msgs: Vec<String>, pub vars: Vec<VarInfo>,
-    redraw: bool, turbo: bool, msecs: f64, timer: f64, clones: u32, counter: f64, stuck: u32, next_id: u32,
-    answer: V, username: V, last_key: V, keys: Vec<V>, pub mouse: (f64, f64, bool), tempo: f64, usage: u32,
+    redraw: bool, over: bool, turbo: bool, msecs: f64, timer: f64, clones: u32, counter: f64, stuck: u32, next_id: u32,
+    answer: V, username: V, last_key: V, keys: Vec<V>, pub mouse: (f64, f64, bool),
+    /// 当たり判定用のポインタ位置。最初の移動までは画面左上
+    point: Option<(f64, f64)>, tempo: f64, usage: u32,
     ask: Vec<(V, Th, *mut Target, bool)>,
     pub pen_used: bool, pub pen_dirty: bool, pub pen_skin: Skin, pub pen_draw: Draw, lines: Vec<f32>,
     pub cfg: Cfg,
@@ -108,6 +112,7 @@ pub fn random() -> f64 { let a = rand32() >> 5; let b = rand32() >> 6; (a as f64
 /// 検証用ハッシュ (JS側の実装と同じ)
 fn hash_f(n: f64) {
     let r = rt();
+    unsafe { js_trace(n + 0.0) }
     let b = (n + 0.0).to_bits();
     for w in [b as u32, (b >> 32) as u32] { r.hash = (r.hash ^ w).wrapping_mul(0x9E37_79B1).rotate_left(13) }
 }
@@ -146,8 +151,8 @@ pub fn init() {
         R = Some(Rt {
             targets: Vec::new(), exec: Vec::new(), stage: std::ptr::null_mut(), sprites: Vec::new(), skins: Vec::new(), draw_order: Vec::new(),
             threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
-            redraw: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
-            answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), tempo: 60.0, usage: 0, ask: Vec::new(),
+            redraw: false, over: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
+            answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), point: None, tempo: 60.0, usage: 0, ask: Vec::new(),
             pen_used: false, pen_dirty: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
         });
     }
@@ -334,7 +339,8 @@ fn step_threads() {
     unsafe { js_elapsed(1) };
     let mut active = usize::MAX;
     let mut first = true;
-    while !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 750.0 / r.cfg.fps && (r.turbo || !r.redraw) {
+    r.over = false;
+    while !r.over && !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 750.0 / r.cfg.fps && (r.turbo || !r.redraw) {
         active = 0;
         let mut stopped = false;
         let list = r.threads.clone();
@@ -565,6 +571,8 @@ ex! {
         if r.stuck == 100 { r.stuck = 0; return unsafe { js_elapsed(0) > 500.0 } as i32 }
         0
     }
+    // ワープ中の待ち。TurboWarp は500ms空回りしてから抜けるので、この周で今のステップを終える
+    stuck() { rt().over = true }
     cloud(v: u32) { unsafe { js_cloud(v) } }
     last_key() -> V { rt().last_key }
     backdrop_name() -> V { let s = tg(rt().stage as u32); string(&rt().sprites[0].costumes[s.costume as usize].name) }
@@ -602,7 +610,7 @@ ex! {
         let r = rt();
         let n = to_string(v);
         (match &*n {
-            "_mouse_" => touching_point(s, r.mouse.0.floor(), r.mouse.1.ceil()),
+            "_mouse_" => { let (x, y) = r.point.unwrap_or((-r.cfg.hw, r.cfg.hh)); touching_point(s, x.floor(), y.ceil()) }
             "_edge_" => { let b = exact_bounds(s, false); let c = &r.cfg; b.l < -c.hw || b.r > c.hw || b.t > c.hh || b.b < -c.hh }
             _ => match r.sprites.iter().skip(1).find(|s| s.name == n) {
                 Some(o) => { let l: Vec<_> = o.clones.iter().copied().filter(|&c| !tg(c as u32).dragging).collect(); touching_sprites(s, &l) }
@@ -644,7 +652,16 @@ extern "C" fn xlength(s: V) -> f64 { length(s) as f64 }
 #[export_name = "contains"]
 extern "C" fn xcontains(a: V, b: V) -> i32 { contains(a, b) as i32 }
 #[export_name = "touching_color"]
-extern "C" fn xtouching_color(t: T, a: V) -> i32 { touching_color(tg(t), rgb(a), None) as i32 }
+extern "C" fn xtouching_color(t: T, a: V) -> i32 {
+    let v = touching_color(tg(t), rgb(a), None) as i32;
+    if rt().trace {
+        let (t, c) = (tg(t), rgb(a));
+        let n = |x: f64| to_string(num(x + 0.0));
+        let s = format!("{},{},{},{},{},{},{},{},{}", rt().sprites[t.sprite as usize].name, n(t.x), n(t.y), n(t.size), t.costume, c[0], c[1], c[2], v);
+        unsafe { js_debug(s.as_ptr() as u32, s.len() as u32) }
+    }
+    v
+}
 
 fn key_arg(v: V) -> V {
     if is_num(v) {
@@ -842,6 +859,7 @@ extern "C" fn on_mouse(x: f64, y: f64, down: u32, inside: u32) {
     let r = rt();
     let was = r.mouse.2;
     r.mouse = (x, y, down != 0);
+    r.point = Some((x, y));
     for i in 0..r.targets.len() {
         let t = tg(r.targets[i] as u32);
         if t.dragging { if down == 0 { t.dragging = false } else { drag(t, x, y) } }
@@ -1049,12 +1067,17 @@ ex! {
         let t = tg(t);
         let r = rt();
         if r.trace { for v in [-2.0, t.x, t.y, t.size, t.draw.dir, t.costume as f64] { hash_f(v) } }
+        r.redraw = true;
+        note_stamp(t);
+        let b = fast_bounds(t).clamp_stage();
+        if b.empty() { return }
+        let b = b.snap();
         flush_pen();
         note_drawn(t);
         r.out.clear();
         emit(t, &mut r.out);
-        unsafe { js_pen_stamp(r.out.as_ptr() as u32) }
-        r.pen_used = true; r.pen_dirty = true; r.redraw = true;
+        unsafe { js_pen_stamp(r.out.as_ptr() as u32, b.l, b.r, b.b, b.t) }
+        r.pen_used = true; r.pen_dirty = true;
     }
     pen_down(t: T) { let t = tg(t); t.pen.down = true; pen_line(t, t.x, t.y, t.x, t.y) }
     pen_up(t: T) { tg(t).pen.down = false }
@@ -1175,7 +1198,6 @@ fn hide_bubble(t: *mut Target) {
 fn place_bubble(t: &mut Target) {
     if t.visible == 0 { return }
     let b = exact_bounds(t, true);
-    let b = if b.l.is_finite() { b } else { Rect { l: t.x, r: t.x, b: t.y, t: t.y } };
     let (w, h) = (t.bubble.w, t.bubble.h);
     let (sw, sh) = (rt().cfg.hw, rt().cfg.hh);
     if t.bubble.right && w + b.r > sw && b.l - w > -sw { t.bubble.right = false; draw_bubble(t) }

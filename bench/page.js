@@ -34,13 +34,22 @@ const script = (f, mouse, key) => {
 const NAMES = {' ': 'space', ArrowUp: 'up arrow', ArrowRight: 'right arrow'};
 const CHECK = [1, 3, 10, 25, 50, 75, 100, 150, 200, 300, 500];
 
-const hash = s => { let h = 0; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x9E3779B1) + (h >>> 15) | 0; return h; };
-const short = list => [hash(list.join('\u0001')), list.length > 1 ? `#${list.length}: ${list.slice(0, 6).join(',')}`.slice(0, 80) : String(list[0]).slice(0, 80)];
-
+// 文字列列のハッシュ (src/lib.rs の dump と同じ)
+const short = (n, get) => {
+    let h = 0, pre = '';
+    for (let j = 0; j < n; j++) {
+        const s = get(j);
+        for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x9E3779B1) + (h >>> 15) | 0;
+        h = Math.imul(h ^ 1, 0x9E3779B1) + (h >>> 15) | 0;
+        if (j < 6) pre += (j ? ',' : '') + s.slice(0, 40);
+    }
+    return [`${h >>> 0} ${n}`, n === 1 ? pre : `#${n}: ${pre}`];
+};
+const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
 const load = async id => unzip(new Uint8Array(await (await fetch(`../projects/${id}.sb3`)).arrayBuffer()));
 
 const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle}) => {
-    const checks = {}, times = [];
+    const checks = {}, times = [], rounds = [];
     let total = 0, f = 0;
     for (f = 1; f <= frames && total < budget; f++) {
         now = EPOCH + f * FRAME;
@@ -49,13 +58,13 @@ const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle
         const t = realNow();
         step();
         const d = realNow() - t;
-        total += d; times.push(+d.toFixed(3));
+        total += d; times.push(+d.toFixed(3)); rounds.push(ticks);
         if (draw) draw();
         if (dump && (CHECK.includes(f) || f === frames)) checks[f] = {trace: trace(), state: dump()};
         if (f % 20 === 0) await new Promise(r => { const m = new MessageChannel(); m.port1.onmessage = r; m.port2.postMessage(0); });
     }
     if (dump && !checks[f - 1]) checks[f - 1] = {trace: trace(), state: dump()};
-    return {frames: f - 1, total, times, checks};
+    return {frames: f - 1, total, times, checks, rounds};
 };
 
 window.runReference = async (id, {frames, budget, verify, shot}) => {
@@ -89,7 +98,8 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     rt.sequencer.timer = {start () { elapsed(1); }, timeElapsed: () => elapsed(0)};
     const h = new Float64Array(1), hu = new Uint32Array(h.buffer);
     let th = 0;
-    const add = n => { h[0] = n + 0; for (const w of hu) { th = Math.imul(th ^ w, 0x9E3779B1); th = (th << 13) | (th >>> 19); } };
+    const plog = [];
+    const add = n => { if (shot && plog.length < 2e6) plog.push(n + 0); h[0] = n + 0; for (const w of hu) { th = Math.imul(th ^ w, 0x9E3779B1); th = (th << 13) | (th >>> 19); } };
     const r = rt.renderer;
     if (verify) {
         const line = (a, x0, y0, x1, y1) => { [x0, y0, x1, y1, a.diameter, ...a.color4f].forEach(add); };
@@ -103,6 +113,8 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
             return ps.apply(this, arguments);
         };
     }
+    const tlog = window.tlog = [];
+    if (shot) { const q = r.isTouchingColor; r.isTouchingColor = function (d, c, m) { const v = q.apply(this, arguments); const t = rt.targets.find(t => t.drawableID === d); tlog.push(t.currentCostume * 1e13 + (t.x + 300 | 0) * 1e10 + (t.y + 300 | 0) * 1e7 + c[0] * 65536 * 2 / 10 + c[1] * 256 + c[2] + (v ? .5 : 0)); return v; }; }
     const draw = r.draw; r.draw = () => {};
     seed();
     const t0 = realNow();
@@ -110,7 +122,7 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     const compile = realNow() - t0;
     const res = await loop(frames, budget, {
         step: () => rt._step(),
-        draw: () => { if (shot) draw.call(r); else { r.dirty = false; r._doExitDrawRegion(); } },
+        draw: () => { if (shot && !window.nodraw) draw.call(r); else { r.dirty = false; r._doExitDrawRegion(); } },
         settle: async () => {
             for (const t of timers.filter(t => t.at <= now)) { timers.splice(timers.indexOf(t), 1); t.fn(); }
             await null; await null; await null; await null;
@@ -120,13 +132,17 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
         trace: () => th >>> 0,
         dump: verify && (() => rt.targets.map(t => {
             const o = {};
-            o['@'] = short([t.x, t.y, t.direction, t.size, t.currentCostume, t.visible ? 1 : 0, ...['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'].map(k => t.effects[k])].map(v => String(v + 0)));
-            for (const v of Object.values(t.variables)) if (v.type !== 'broadcast_msg') o[v.id] = short((v.type === 'list' ? v.value : [v.value]).map(String));
+            const at = [t.x, t.y, t.direction, t.size, t.currentCostume, t.visible ? 1 : 0, ...['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'].map(k => t.effects[k])].map(v => String(v + 0));
+            o['@'] = short(at.length, i => at[i]);
+            for (const v of Object.values(t.variables)) if (v.type !== 'broadcast_msg') o[v.id] = v.type === 'list' ? short(v.value.length, i => String(v.value[i])) : short(1, () => String(v.value));
             return [`${t.sprite.name}|${t.isOriginal}`, o];
         }))
     });
     window.setTimeout = realTimeout;
+    if (shot) { const k = r._allSkins.find(k => k && k.constructor.name && k._silhouettePixels !== undefined && k._framebuffer); if (k) { k._silhouetteDirty = true; k.updateSilhouette(); res.pen = b64(k._silhouettePixels); } }
     if (shot) { draw.call(r); res.shot = canvas.toDataURL(); }
+    res.tlog = tlog.slice(0, 3000000);
+    if (shot) res.plog = plog.join();
     const names = {};
     for (const t of rt.targets) for (const v of Object.values(t.variables)) names[v.id] = v.name;
     const skins = rt.targets.filter(t => t.isOriginal).flatMap(t => t.sprite.costumes.map(c => { const k = r._allSkins[c.skinId]; return [t.sprite.name + '/' + c.name + '.' + c.dataFormat, ...k.size, k.rotationCenter[0], k.rotationCenter[1]]; }));
@@ -138,8 +154,9 @@ window.runTtw = async (id, {frames, budget, verify, shot}) => {
     const canvas = document.getElementById('c');
     const module = await WebAssembly.compileStreaming(fetch('../dist/ttw.wasm'));
     now = EPOCH;
+    const tlog = [], plog = [];
     const p = await Player.load(module, files, canvas, {audio: false, host: {
-        js_now: () => now, js_elapsed: elapsed,
+        js_now: () => now, js_elapsed: elapsed, js_debug: (at, n) => { if (tlog.length > 3e6) throw new Error('色判定が止まらない'); if (at) { const [x, y, , k, r, g, b, v] = p.core.text(at, n).split(',').slice(-8).map(Number); tlog.push(k * 1e13 + (x + 300 | 0) * 1e10 + (y + 300 | 0) * 1e7 + r * 65536 * 2 / 10 + g * 256 + b + (v ? .5 : 0)); } else if (plog.length < 2e6) plog.push(n); }, js_trace: n => { if (plog.length < 2e6) plog.push(n); },
         js_date: k => { const d = new VDate(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
     }});
     const {rt} = p;
@@ -150,20 +167,16 @@ window.runTtw = async (id, {frames, budget, verify, shot}) => {
     p.greenFlag();
     const res = await loop(frames, budget, {
         step: () => p.step(),
-        draw: () => { if (shot) p.draw(); },
+        draw: () => { if (shot && !window.nodraw) p.draw(); },
         mouse: (x, y, d) => p.mouse(x, y, d),
         key: (k, d) => p.key(NAMES[k] || k, d),
         trace: () => rt.trace_hash() >>> 0,
-        dump: verify && (() => p.core.text(rt.dump()).split('\u0002').slice(1).map(t => {
-            const [head, ...vars] = t.split('\u0003');
-            const [, name, props] = /^([^]*\|(?:true|false))\|([^]*)$/.exec(head);
-            const vals = s => s.split('\u0001').slice(0, -1).map(x => x.slice(1));
-            const o = {'@': short(vals(props))};
-            for (const v of vars) { const k = v.indexOf('\u0004'); o[v.slice(0, k)] = short(vals(v.slice(k + 1))); }
-            return [name, o];
-        }))
+        dump: verify && (() => JSON.parse(p.core.text(rt.dump())))
     });
+    if (shot) { const n = p.width * p.height * 4, at = rt.alloc(n); p.rt.step && p.renderer.penRead(p.core.u8, at); res.pen = b64(p.core.u8.slice(at, at + n)); }
     if (shot) { p.draw(); res.shot = canvas.toDataURL(); }
+    res.tlog = tlog.slice(0, 3000000);
+    if (shot) res.plog = plog.join();
     return {...res, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
 };
 window.ready = true;

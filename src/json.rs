@@ -10,16 +10,53 @@ pub enum N {
     Str(u32, u32, bool), // 開始, 長さ, エスケープあり
     Arr(u32, u32),       // kids 内の範囲
     Obj(u32, u32),       // kids 内の範囲 (key, value の組)
+    List(u32),           // "lists" の中身。値へ直接変換済み
 }
 
-pub struct Json<'a> { src: &'a [u8], nodes: Vec<N>, kids: Vec<u32> }
+pub struct Json<'a> { src: &'a [u8], nodes: Vec<N>, kids: Vec<u32>, lists: Vec<std::cell::Cell<Vec<V>>> }
 
 #[derive(Clone, Copy)]
 pub struct J<'a> { d: &'a Json<'a>, i: u32 }
 
-struct P<'a> { s: &'a [u8], p: usize, nodes: Vec<N>, kids: Vec<u32>, tmp: Vec<u32> }
+struct P<'a> { s: &'a [u8], p: usize, nodes: Vec<N>, kids: Vec<u32>, tmp: Vec<u32>, lists: Vec<std::cell::Cell<Vec<V>>>, in_lists: bool, depth: u32 }
 
 impl P<'_> {
+    /// リストの中身 [値, 値, ...] を値の列へ直接変換する
+    fn values(&mut self) -> Option<u32> {
+        self.p += 1;
+        let mut out: Vec<V> = Vec::new();
+        loop {
+            self.ws();
+            let c = *self.s.get(self.p)?;
+            match c {
+                b']' => { self.p += 1; break }
+                b',' => { self.p += 1; continue }
+                b'"' => {
+                    self.p += 1;
+                    let a = self.p;
+                    let (mut esc, mut hi) = (false, false);
+                    loop {
+                        match *self.s.get(self.p)? { b'"' => break, b'\\' => { esc = true; self.p += 2 } c => { hi |= c > 127; self.p += 1 } }
+                    }
+                    let s = &self.s[a..self.p];
+                    self.p += 1;
+                    out.push(if esc { crate::value::wide(&unescape(s)) } else if hi { string(&String::from_utf8_lossy(s)) } else { crate::value::latin(s) });
+                }
+                b't' => { self.p += 4; out.push(crate::value::TRUE) }
+                b'f' => { self.p += 5; out.push(crate::value::FALSE) }
+                b'n' => { self.p += 4; out.push(string("null")) }
+                b'0'..=b'9' | b'-' => {
+                    let a = self.p;
+                    while self.p < self.s.len() && matches!(self.s[self.p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { self.p += 1 }
+                    out.push(num(crate::value::parse(crate::value::Chars::L(&self.s[a..self.p]))));
+                }
+                _ => return None,
+            }
+        }
+        self.lists.push(std::cell::Cell::new(out));
+        let i = self.lists.len() as u32 - 1;
+        Some(self.add(N::List(i)))
+    }
     #[inline(always)]
     fn ws(&mut self) { while self.p < self.s.len() && self.s[self.p] <= 32 { self.p += 1 } }
     #[inline(always)]
@@ -43,7 +80,9 @@ impl P<'_> {
         match *self.s.get(self.p)? {
             b'"' => self.str(),
             c @ (b'{' | b'[') => {
+                if c == b'[' && self.in_lists && self.depth > 0 { return self.values() }
                 self.p += 1;
+                self.depth += (c == b'[') as u32;
                 let base = self.tmp.len();
                 let end = if c == b'{' { b'}' } else { b']' };
                 self.ws();
@@ -56,7 +95,10 @@ impl P<'_> {
                             self.ws();
                             self.p += 1;
                         }
+                        let lists = c == b'{' && !self.in_lists && matches!(self.nodes.last(), Some(&N::Str(a, 5, false)) if &self.s[a as usize..a as usize + 5] == b"lists");
+                        if lists { self.in_lists = true; self.depth = 0 }
                         let v = self.val()?;
+                        if lists { self.in_lists = false }
                         self.tmp.push(v);
                         self.ws();
                         let e = *self.s.get(self.p)?;
@@ -65,6 +107,7 @@ impl P<'_> {
                         if e != b',' { return None }
                     }
                 }
+                self.depth = self.depth.wrapping_sub((c == b'[') as u32);
                 let at = self.kids.len() as u32;
                 let n = (self.tmp.len() - base) as u32;
                 self.kids.extend_from_slice(&self.tmp[base..]);
@@ -86,9 +129,9 @@ impl P<'_> {
 }
 
 pub fn parse(s: &[u8]) -> Option<Json<'_>> {
-    let mut p = P { s, p: 0, nodes: Vec::with_capacity(s.len() / 8), kids: Vec::with_capacity(s.len() / 8), tmp: Vec::new() };
+    let mut p = P { s, p: 0, nodes: Vec::with_capacity((s.len() / 8).min(1 << 20)), kids: Vec::with_capacity((s.len() / 8).min(1 << 20)), tmp: Vec::new(), lists: Vec::new(), in_lists: false, depth: 0 };
     p.val()?;
-    Some(Json { src: s, nodes: p.nodes, kids: p.kids })
+    Some(Json { src: s, nodes: p.nodes, kids: p.kids, lists: p.lists })
 }
 
 impl<'a> Json<'a> {
@@ -127,6 +170,8 @@ impl<'a> J<'a> {
             (g(0).str(), g(1))
         })
     }
+    /// 変換済みリストの所有権を取り出す
+    pub fn take_list(&self) -> Vec<V> { if let N::List(i) = self.n() { self.d.lists[i as usize].take() } else { Vec::new() } }
     pub fn is_arr(&self) -> bool { matches!(self.n(), N::Arr(..)) }
     pub fn is_null(&self) -> bool { matches!(self.n(), N::Null) }
     pub fn is_str(&self) -> bool { matches!(self.n(), N::Str(..)) }

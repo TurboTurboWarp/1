@@ -14,6 +14,12 @@ fn lay(n: usize) -> Layout { unsafe { Layout::from_size_align_unchecked(n * 8, 8
 
 impl List {
     pub const EMPTY: List = List { ptr: 8, len: 0, cap: 0, base: 8 };
+    pub fn from_vec(v: Vec<V>) -> List {
+        if v.capacity() == 0 { return List::EMPTY }
+        let mut v = std::mem::ManuallyDrop::new(v);
+        let p = v.as_mut_ptr() as u32;
+        List { ptr: p, len: v.len() as u32, cap: v.capacity() as u32, base: p }
+    }
     #[inline(always)]
     pub fn items(&self) -> &[V] { unsafe { std::slice::from_raw_parts(self.ptr as *const V, self.len as usize) } }
     #[inline(always)]

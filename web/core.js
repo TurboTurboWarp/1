@@ -4,7 +4,7 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 /** host: env.* の実装 (下の noopHost を上書きする) */
 export const noopHost = {
     js_now: () => Date.now(), js_elapsed: () => 0, js_load_skin: () => 0, js_pen_read () {}, js_pen_lines () {}, js_pen_clear () {},
-    js_pen_stamp () {}, js_play: () => 0, js_sound () {}, js_note () {}, js_bubble () {}, js_ask () {}, js_loudness: () => -1, js_cloud () {},
+    js_pen_stamp () {}, js_play: () => 0, js_sound () {}, js_note () {}, js_bubble () {}, js_ask () {}, js_loudness: () => -1, js_cloud () {}, js_debug () {}, js_trace () {},
     js_date: k => { const d = new Date(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
 };
 
@@ -16,7 +16,8 @@ export class Core {
         c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, ...host}, math: Math})).exports;
         c.memory = c.rt.memory;
         const table = c.rt.__indirect_function_table;
-        const p = c.rt.alloc(json.length);
+        if (host.debug) c.rt.debug_loops();
+        const p = c.rt.alloc(json.length) >>> 0;
         c.u8.set(json, p);
         const t1 = performance.now();
         const at = c.rt.compile(p, json.length, table.length);
@@ -26,14 +27,15 @@ export class Core {
         c.info = JSON.parse(dec.decode(c.take(c.rt.info())));
         const t2 = performance.now();
         table.grow(c.info.funcs);
+        c.imports = c.info.imports;
         c.program = await WebAssembly.instantiate(c.code, {r: {...c.rt, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
         c.times = {init: t1 - t0, codegen: t2 - t1, engine: performance.now() - t2};
         return c;
     }
     get u8 () { return this._u && this._u.buffer === this.memory.buffer ? this._u : (this._u = new Uint8Array(this.memory.buffer)); }
     get f32 () { return this._f && this._f.buffer === this.memory.buffer ? this._f : (this._f = new Float32Array(this.memory.buffer)); }
-    take (p) { return this.u8.slice(p, p + this.rt.out_len()); }
-    text (p, n = this.rt.out_len()) { return dec.decode(this.u8.subarray(p, p + n)); }
+    take (p) { return this.u8.slice(p >>> 0, (p >>> 0) + this.rt.out_len()); }
+    text (p, n = this.rt.out_len()) { return dec.decode(this.u8.subarray(p >>> 0, (p >>> 0) + n)); }
     /** 文字列を渡す (受け取り側が解放する) */
-    send (s) { const b = enc.encode(s), p = this.rt.alloc(b.length); this.u8.set(b, p); return [p, b.length]; }
+    send (s) { const b = enc.encode(s), p = this.rt.alloc(b.length) >>> 0; this.u8.set(b, p); return [p, b.length]; }
 }

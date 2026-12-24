@@ -41,18 +41,18 @@ export class Player {
             js_load_skin: (id, scale, dim) => {
                 const px = r().pixels(r().skins[id], scale);
                 if (!px) return 0;
-                const at = c().rt.alloc(px.data.length);
+                const at = c().rt.alloc(px.data.length) >>> 0;
                 c().u8.set(px.data, at);
-                new Uint32Array(c().memory.buffer, dim, 2).set([px.width, px.height]);
+                new Uint32Array(c().memory.buffer, dim >>> 0, 2).set([px.width, px.height]);
                 return at;
             },
-            js_pen_read: at => r().penRead(c().u8, at),
+            js_pen_read: at => r().penRead(c().u8, at >>> 0),
             js_pen_lines: (at, n) => r().penLines(c().f32, at, n),
             js_pen_clear: () => r().penClear(),
-            js_pen_stamp: at => r().penStamp(c().f32, at >> 2),
+            js_pen_stamp: (at, l, right, b, t) => r().penStamp(c().f32, at >>> 2, l, right, b, t),
             js_bubble: (id, think, at, n, right, size) => {
                 const s = r().bubble(id, c().text(at, n), think, right);
-                new Float64Array(c().memory.buffer, size, 2).set(s);
+                new Float64Array(c().memory.buffer, size >>> 0, 2).set(s);
             },
             js_ask: (at, n, show) => this.ask(show ? c().text(at, n) : null),
             js_play: (id, target, volume, pitch, pan) => {

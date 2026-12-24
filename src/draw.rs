@@ -22,7 +22,7 @@ pub struct Draw {
     pub dirty: bool, pub inv_dirty: bool,
     pub ext: [f64; 4], // pos からの相対 AABB [左,右,下,上] (近似。フェンスの早期判定用)
     pub ext_ok: bool,
-    pub hull: Vec<(i32, i32)>, pub hull_dirty: bool,
+    pub hull: Vec<(f64, f64)>, pub hull_dirty: bool,
 }
 impl Draw {
     pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, inv_dirty: true, ext: [0.0; 4], ext_ok: false, hull: Vec::new(), hull_dirty: true } }
@@ -145,6 +145,7 @@ pub fn prepare(t: &mut Target) -> Item {
     let near = !s.svg || (bits & 30 == 0 && crate::math::fmod(t.draw.dir, 90.0) == 0.0 && t.draw.scale.iter().all(|x| x.abs() > 99.0 && x.abs() < 101.0));
     Item { d: &mut t.draw, s, e: t.effects, bits, nearest: near, pre: false }
 }
+pub fn note_stamp(t: &mut Target) { let s = skin_of(t); if s.svg { s.want = s.want.max(1.0) } }
 pub fn note_drawn(t: &mut Target) { let s = skin_of(t); if s.svg { s.want = s.want.max(s.mip(t.draw.scale)) } }
 
 impl Item {
@@ -227,8 +228,8 @@ fn hull_rect(t: &mut Target, slice: Option<f64>) -> Rect {
     let m = t.draw.m.map(|x| x as f64);
     let (hx, hy) = (1.0 / s.w / 2.0, 1.0 / s.h / 2.0);
     let pts: Vec<(f64, f64)> = t.draw.hull.iter().map(|&(x, y)| {
-        let a = (0.5 + -(x as f64) / s.w - hx) as f32 as f64;
-        let b = (y as f64 / s.h - 0.5 + hy) as f32 as f64;
+        let a = (0.5 + -x / s.w - hx) as f32 as f64;
+        let b = (y / s.h - 0.5 + hy) as f32 as f64;
         ((a * m[0] + b * m[2] + m[4]) as f32 as f64, (a * m[1] + b * m[3] + m[5]) as f32 as f64)
     }).collect();
     let max = pts.iter().fold(f64::NEG_INFINITY, |a, p| a.max(p.1));
@@ -245,24 +246,21 @@ pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
         let s = skin_of(t);
         if t.visible != 0 && s.w > 0.0 && s.h > 0.0 {
             let it = prepare(t);
-            let probe = |x: i32, y: i32| {
-                let mut p = [(x as f64 / s.w) as f32, (y as f64 / s.h) as f32];
+            let probe = |x: f64, y: f64| {
+                let mut p = [(x / s.w) as f32, (y / s.h) as f32];
                 warp_point(&it.e, it.bits, s, &mut p);
                 it.touch_local(p, false)
             };
             let w = s.w.ceil() as i32;
-            let (mut left, mut right): (Vec<(i32, i32)>, Vec<(i32, i32)>) = (Vec::new(), Vec::new());
-            let det = |a: (i32, i32), b: (i32, i32), c: (i32, i32)| (b.0 - a.0) as f64 * (c.1 - a.1) as f64 - (b.1 - a.1) as f64 * (c.0 - a.0) as f64;
+            let (mut left, mut right): (Vec<(f64, f64)>, Vec<(f64, f64)>) = (Vec::new(), Vec::new());
+            let det = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
             for y in 0..s.h.ceil() as i32 {
-                let Some(x) = (0..w).find(|&x| probe(x, y)) else { continue };
+                let y = y as f64;
+                let Some(x) = (0..w).map(|x| x as f64).find(|&x| probe(x, y)) else { continue };
                 while left.len() > 1 && det(left[left.len() - 1], left[left.len() - 2], (x, y)) <= 0.0 { left.pop(); }
                 left.push((x, y));
-                let last = (0..).map(|i| s.w - 1.0 - i as f64).take_while(|&x| x >= 0.0).find(|&x| {
-                    let mut p = [(x / s.w) as f32, (y as f64 / s.h) as f32];
-                    warp_point(&it.e, it.bits, s, &mut p);
-                    it.touch_local(p, false)
-                });
-                let q = (last.unwrap_or(x as f64) as i32, y);
+                // 幅が半端なら右端の走査位置も半端になる
+                let q = ((0..w).map(|i| s.w - 1.0 - i as f64).take_while(|&x| x >= 0.0).find(|&x| probe(x, y)).unwrap_or(x), y);
                 while right.len() > 1 && det(right[right.len() - 1], right[right.len() - 2], q) >= 0.0 { right.pop(); }
                 right.push(q);
             }
@@ -270,6 +268,12 @@ pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
             t.draw.hull = left;
         }
         t.draw.hull_dirty = false;
+    }
+    if t.draw.hull.is_empty() {
+        // 見えない・中身が空: 吹き出しは位置だけ、それ以外は変形後の矩形
+        if bubble { return Rect { l: t.x, r: t.x, b: t.y, t: t.y } }
+        let s = skin_of(t);
+        return aabb(&mut t.draw, s);
     }
     hull_rect(t, if bubble { Some(8.0) } else { None })
 }
@@ -279,6 +283,7 @@ pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
 fn touching_bounds(t: &mut Target) -> Option<Rect> {
     let s = skin_of(t);
     if s.w == 0.0 || s.h == 0.0 { return None }
+    if s.svg { s.want = s.want.max(1.0) }
     let r = fast_bounds(t).clamp_stage().snap();
     if r.empty() { None } else { Some(r) }
 }
