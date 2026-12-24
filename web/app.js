@@ -56,7 +56,7 @@ const open = async get => {
         if (!files.has('project.json')) throw new Error('project.json がありません。Scratch 3 の .sb3 ではないようです');
         say('準備中…');
         canvas = document.createElement('canvas');
-        player = await Player.load(await compiled, files, canvas, {ask: q => {
+        player = await Player.load(await compiled, files, canvas, {rehearse: 1500, ask: q => {
             const was = !ask.hidden;
             ask.hidden = q === null;
             if (q === null) { if (was && document.activeElement === reply) stage.focus(); return; }

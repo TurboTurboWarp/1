@@ -153,17 +153,20 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     return {...res, compile, parse, names, skins};
 };
 
-window.runTtw = async (id, {frames, budget, verify, shot, warm}) => {
+window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse}) => {
     const files = await load(id);
     const canvas = document.getElementById('c');
     const module = await WebAssembly.compileStreaming(fetch('../dist/ttw.wasm'));
     if (warm) await warmUp(module);
     now = EPOCH;
     const tlog = [], plog = [];
-    const p = await Player.load(module, files, canvas, {audio: false, host: {
+    const p = await Player.load(module, files, canvas, {audio: false, rehearse, host: {
         js_now: () => now, js_elapsed: elapsed, js_debug: (at, n) => { if (at) { if (!shot) return; const [x, y, , k, r, g, b, v] = p.core.text(at, n).split(',').slice(-8).map(Number); tlog.push(k * 1e13 + (x + 300 | 0) * 1e10 + (y + 300 | 0) * 1e7 + r * 65536 * 2 / 10 + g * 256 + b + (v ? .5 : 0)); } else if (plog.length < 2e6) plog.push(n); }, js_trace: n => { if (plog.length < 2e6) plog.push(n); },
         js_date: k => { const d = new VDate(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
     }});
+    const r0 = realNow();
+    await p.rehearsal;
+    const rehearsed = realNow() - r0;
     const {rt} = p;
     FRAME = 1000 / p.core.info.fps;
     canvas.width = p.width; canvas.height = p.height;
@@ -182,6 +185,6 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm}) => {
     if (shot) { p.draw(); res.shot = canvas.toDataURL(); }
     res.tlog = tlog.slice(0, 3000000);
     if (shot) res.plog = plog.join();
-    return {...res, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
+    return {...res, rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
 };
 window.ready = true;

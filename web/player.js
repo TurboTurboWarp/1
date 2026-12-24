@@ -2,13 +2,14 @@
 import {Core} from './core.js';
 import {Renderer} from './render.js';
 import {loadCostume, loadSound} from './assets.js';
+import {rehearse} from './rehearse.js';
 
 export class Player {
     /**
      * @param {WebAssembly.Module} module ttw.wasm
      * @param {Map<string, Uint8Array>} files sb3 の中身
      * @param {HTMLCanvasElement} canvas
-     * @param {{host?: object, audio?: boolean, ask?: function}} opt
+     * @param {{host?: object, audio?: boolean, ask?: function, rehearse?: number}} opt rehearse: 裏で試走する時間 (ms)
      */
     static async load (module, files, canvas, opt = {}) {
         const p = new Player();
@@ -28,6 +29,7 @@ export class Player {
             c.rt.set_skin(i, s.w, s.h, s.cx, s.cy, s.svg ? 1 : 0, s.max);
         }));
         c.rt.ready();
+        p.rehearsal = opt.rehearse ? rehearse(c, files.get('project.json'), r.skins, opt.rehearse) : Promise.resolve(false);
         if (p.audio) Promise.all(sounds.map(async (f, i) => { p.sounds[i] = await loadSound(p.audio, files.get(f)); }));
         const seed = crypto.getRandomValues(new Uint32Array(4));
         c.rt.seed(...seed);

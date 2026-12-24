@@ -9,9 +9,13 @@ export const noopHost = {
 };
 
 export class Core {
-    /** @param {WebAssembly.Module} module ttw.wasm */
-    static async load (module, json, host) {
+    /**
+     * @param {WebAssembly.Module} module ttw.wasm
+     * @param {WebAssembly.Module} [program] 同じ project.json から作った生成物があれば使い回す
+     */
+    static async load (module, json, host, program) {
         const c = new Core();
+        c.rtModule = module;
         const t0 = performance.now(), marks = [];
         c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, js_mark: i => { marks[i] = performance.now(); }, ...host}, math: Math})).exports;
         c.memory = c.rt.memory;
@@ -31,7 +35,8 @@ export class Core {
         c.imports = c.info.imports;
         const imports = {...c.rt};
         host.wrap?.(imports); // 調査用
-        c.program = await WebAssembly.instantiate(c.code, {r: {...imports, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
+        c.module = program || await WebAssembly.compile(c.code);
+        c.program = await WebAssembly.instantiate(c.module, {r: {...imports, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
         // 段階別: 解析 / IR / 解析パス / 実体の用意 / 生成
         c.times = {init: t1 - t0, codegen: t2 - t1, engine: performance.now() - t2, stages: marks.map((m, i) => m - (i ? marks[i - 1] : t1))};
         return c;
