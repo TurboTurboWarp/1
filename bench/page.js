@@ -51,6 +51,8 @@ const load = async id => unzip(new Uint8Array(await (await fetch(`../projects/${
 
 const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle}) => {
     const checks = {}, times = [], rounds = [];
+    // 待ち時間の後は CPU のクロックが下がっている。両者とも同じ状態から測り始める
+    for (const t = realNow(); realNow() - t < 50;);
     let total = 0, f = 0;
     for (f = 1; f <= frames && total < budget; f++) {
         now = EPOCH + f * FRAME;

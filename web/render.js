@@ -231,7 +231,8 @@ export class Renderer {
     penStamps (f32, i, n) {
         const gl = this.gl, texs = [], nears = [];
         this.toPen();
-        if (this.exact) {
+        // 少ないときは転送の手間の方が大きい
+        if (this.exact || n < 4) {
             for (let j = i; n--; j += 24) {
                 const l = f32[j + 20], r = f32[j + 21], b = f32[j + 22], t = f32[j + 23];
                 gl.viewport(this.W / 2 + l, this.H / 2 - t, r - l, t - b);
