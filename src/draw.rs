@@ -37,8 +37,12 @@ impl Rect {
     pub fn hits(&self, o: &Rect) -> bool { self.l <= o.r && o.l <= self.r && self.t >= o.b && o.t >= self.b }
     pub fn and(self, o: Rect) -> Rect { Rect { l: self.l.max(o.l), r: self.r.min(o.r), b: self.b.max(o.b), t: self.t.min(o.t) } }
     pub fn or(self, o: Rect) -> Rect { Rect { l: self.l.min(o.l), r: self.r.max(o.r), b: self.b.min(o.b), t: self.t.max(o.t) } }
+    /// 画面内に切り詰める (フェンス無効なら画面外の判定も許す)
     pub fn clamp_stage(self) -> Rect {
-        Rect { l: self.l.max(-240.0).min(240.0), r: self.r.min(240.0).max(-240.0), b: self.b.max(-180.0).min(180.0), t: self.t.min(180.0).max(-180.0) }
+        let c = &rt().cfg;
+        if !c.fencing { return self }
+        let (w, h) = (c.hw, c.hh);
+        Rect { l: self.l.max(-w).min(w), r: self.r.min(w).max(-w), b: self.b.max(-h).min(h), t: self.t.min(h).max(-h) }
     }
     pub fn empty(&self) -> bool { self.r == self.l || self.t == self.b }
 }
@@ -48,7 +52,7 @@ pub fn skin_of(t: &Target) -> &'static mut Skin { &mut rt().skins[rt().sprites[t
 pub fn transform(d: &mut Draw, s: &Skin) {
     if !d.dirty { return }
     let rot = (270.0 - d.dir) * PI / 180.0;
-    let (c, sn) = (libm::cos(rot), libm::sin(rot));
+    let (c, sn) = (crate::math::mcos(rot), crate::math::msin(rot));
     let (r00, r01, r10, r11) = (c as f32 as f64, sn as f32 as f64, -sn as f32 as f64, c as f32 as f64);
     let (s0, s1) = (d.scale[0] as f64, d.scale[1] as f64);
     let a0 = ((s.cx as f64 - s.w / 2.0) * s0 / 100.0) as f32 as f64;
@@ -102,14 +106,14 @@ fn warp_point(e: &[f64; 7], bits: u32, s: &Skin, p: &mut [f32; 2]) {
         let (x, y) = (p[0] as f64 - 0.5, p[1] as f64 - 0.5);
         let w = (1.0 - (x * x + y * y).sqrt() / 0.5).max(0.0);
         let a = u(2) * w * w;
-        let (sn, c) = (libm::sin(a), libm::cos(a));
+        let (sn, c) = (crate::math::msin(a), crate::math::mcos(a));
         p[0] = (c * x + sn * y + 0.5) as f32;
         p[1] = (-sn * x + c * y + 0.5) as f32;
     }
     if bits & 2 != 0 {
         let (x, y) = ((p[0] as f64 - 0.5) / 0.5, (p[1] as f64 - 0.5) / 0.5);
         let l = (x * x + y * y).sqrt();
-        let r = libm::pow(l.min(1.0), u(1)) * l.max(1.0);
+        let r = crate::math::pow(l.min(1.0), u(1)) * l.max(1.0);
         p[0] = (0.5 + r * (x / l) * 0.5) as f32;
         p[1] = (0.5 + r * (y / l) * 0.5) as f32;
     }
@@ -323,9 +327,9 @@ pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool
         add(fast_bounds(o), it);
     }
     if r.pen_used {
-        if r.pen_dirty { flush_pen(); if r.pen_skin.px == 0 { r.pen_skin.px = alloc(480 * 360 * 4) } unsafe { js_pen_read(r.pen_skin.px) } r.pen_dirty = false }
+        if r.pen_dirty { flush_pen(); if r.pen_skin.px == 0 { r.pen_skin.px = alloc((r.pen_skin.iw * r.pen_skin.ih * 4) as u32) } unsafe { js_pen_read(r.pen_skin.px) } r.pen_dirty = false }
         inverse(&mut r.pen_draw, &r.pen_skin);
-        add(Rect { l: -240.0, r: 240.0, b: -180.0, t: 180.0 }, Item { d: &mut r.pen_draw, s: &mut r.pen_skin, e: [0.0; 7], bits: 0, nearest: true, pre: true });
+        add(Rect { l: -r.cfg.hw, r: r.cfg.hw, b: -r.cfg.hh, t: r.cfg.hh }, Item { d: &mut r.pen_draw, s: &mut r.pen_skin, e: [0.0; 7], bits: 0, nearest: true, pre: true });
     }
     let stage = unsafe { &mut *r.stage };
     if stage as *mut Target != me { let it = prepare(stage); add(fast_bounds(stage), it) }
@@ -363,7 +367,9 @@ pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool
 #[inline]
 pub fn fence(t: &mut Target, x: f64, y: f64) -> (f64, f64) {
     let e = t.draw.ext;
-    if t.draw.ext_ok && x + e[1] > -224.0 && x + e[0] < 224.0 && y + e[3] > -164.0 && y + e[2] < 164.0 { return (x, y) }
+    let c = &rt().cfg;
+    let e2 = (16.0 - c.hw, 16.0 - c.hh);
+    if t.draw.ext_ok && x + e[1] > e2.0 && x + e[0] < -e2.0 && y + e[3] > e2.1 && y + e[2] < -e2.1 { return (x, y) }
     fence_slow(t, x, y)
 }
 fn fence_slow(t: &mut Target, mut x: f64, mut y: f64) -> (f64, f64) {
@@ -374,9 +380,10 @@ fn fence_slow(t: &mut Target, mut x: f64, mut y: f64) -> (f64, f64) {
     t.draw.ext_ok = px.abs() < 1e6 && py.abs() < 1e6;
     let (dx, dy) = (x - px, y - py);
     let inset = ((r.r - r.l).abs().min((r.t - r.b).abs()) / 2.0).floor();
-    let sx = 240.0 - inset.min(15.0);
+    let (w, h) = (rt().cfg.hw, rt().cfg.hh);
+    let sx = w - inset.min(15.0);
     if r.r + dx < -sx { x = (px - (sx + r.r)).ceil() } else if r.l + dx > sx { x = (px + (sx - r.l)).floor() }
-    let sy = 180.0 - inset.min(15.0);
+    let sy = h - inset.min(15.0);
     if r.t + dy < -sy { y = (py - (sy + r.t)).ceil() } else if r.b + dy > sy { y = (py + (sy - r.b)).floor() }
     (x, y)
 }

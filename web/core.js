@@ -13,7 +13,7 @@ export class Core {
     static async load (module, json, host) {
         const c = new Core();
         const t0 = performance.now();
-        c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, ...host}})).exports;
+        c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, ...host}, math: Math})).exports;
         c.memory = c.rt.memory;
         const table = c.rt.__indirect_function_table;
         const p = c.rt.alloc(json.length);
@@ -26,7 +26,7 @@ export class Core {
         c.info = JSON.parse(dec.decode(c.take(c.rt.info())));
         const t2 = performance.now();
         table.grow(c.info.funcs);
-        c.program = await WebAssembly.instantiate(c.code, {r: {...c.rt, table}});
+        c.program = await WebAssembly.instantiate(c.code, {r: {...c.rt, table, asin: Math.asin, acos: Math.acos, atan: Math.atan, log: Math.log, exp: Math.exp, pow: Math.pow}});
         c.times = {init: t1 - t0, codegen: t2 - t1, engine: performance.now() - t2};
         return c;
     }

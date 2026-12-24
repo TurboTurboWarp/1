@@ -1,0 +1,259 @@
+// WebGL2 レンダラ。描画リストとペン頂点は wasm の線形メモリから直接読む。
+const penVs = (W, H) => `#version 300 es
+precision highp float;
+layout(location=0) in vec2 p; layout(location=1) in vec4 color; layout(location=2) in vec2 tl; layout(location=3) in vec4 pts;
+out vec4 vc; out vec2 uv; flat out vec2 vt;
+void main() {
+  float r = tl.x * 0.5 + 1.4142135623730951;
+  uv = vec2(mix(0.0, tl.y + r * 2.0, p.x) - r, (p.y - 0.5) * r + 0.5);
+  vec2 q = vec2(p.x * (tl.y + 2.0 * r), p.y * 2.0 * r) - r;
+  vec2 d = pts.zw;
+  if (abs(d.x) < 1e-3 && abs(d.y) < 1e-3) d.x = 1e-3;
+  vec2 n = d / max(tl.y, 1e-3);
+  q = mat2(n.x, n.y, -n.y, n.x) * q + pts.xy;
+  gl_Position = vec4(q * 2.0 / vec2(${W.toFixed(1)}, ${H.toFixed(1)}), 0, 1);
+  vc = color; vt = tl;
+}`;
+const PEN_FS = `#version 300 es
+precision highp float;
+in vec4 vc; in vec2 uv; flat in vec2 vt; out vec4 o;
+void main() {
+  float d = (uv.x - clamp(uv.x, 0.0, vt.y)) * 0.5 + 0.5;
+  float line = distance(vec2(0.5), vec2(d, uv.y)) * 2.0 - (vt.x - 1.0) * 0.5;
+  o = vc * clamp(1.0 - line, 0.0, 1.0);
+}`;
+const VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec2 p; uniform vec4 m; uniform vec2 t; uniform vec2 flip; out vec2 uv;
+void main() {
+  vec2 q = p - 0.5;
+  uv = vec2(0.5 - q.x, q.y + 0.5);
+  gl_Position = vec4((mat2(m.xy, m.zw) * q + t) * flip, 0, 1);
+}`;
+const FS = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o; uniform sampler2D s; uniform int bits; uniform float e[7]; uniform vec2 size;
+vec3 hsv(vec3 c) {
+  vec4 a = c.b > c.g ? vec4(c.bg, -1.0, 2.0 / 3.0) : vec4(c.gb, 0.0, -1.0 / 3.0);
+  vec4 b = c.r > a.x ? vec4(c.r, a.yzx) : vec4(a.xyw, c.r);
+  float C = b.x - min(b.y, b.w);
+  return vec3(abs(b.z + (b.w - b.y) / (6.0 * C + 1e-3)), C / (b.x + 1e-3), b.x);
+}
+vec3 rgb(vec3 c) {
+  vec3 h = clamp(vec3(abs(c.x * 6.0 - 3.0) - 1.0, 2.0 - abs(c.x * 6.0 - 2.0), 2.0 - abs(c.x * 6.0 - 4.0)), 0.0, 1.0);
+  float k = c.z * c.y; return h * k + c.z - k;
+}
+void main() {
+  vec2 c = uv;
+  if ((bits & 16) != 0) c = fract(e[4] * c);
+  if ((bits & 8) != 0) { vec2 z = size / e[3]; c = (floor(c * z) + 0.5) / z; }
+  if ((bits & 4) != 0) {
+    vec2 d = c - 0.5; float w = max(1.0 - length(d) / 0.5, 0.0), a = e[2] * w * w;
+    c = mat2(cos(a), -sin(a), sin(a), cos(a)) * d + 0.5;
+  }
+  if ((bits & 2) != 0) { vec2 v = (c - 0.5) / 0.5; float l = length(v); c = 0.5 + pow(min(l, 1.0), e[1]) * max(1.0, l) * (v / l) * 0.5; }
+  o = texture(s, c);
+  if ((bits & 33) != 0) {
+    o.rgb = clamp(o.rgb / (o.a + 1e-3), 0.0, 1.0);
+    if ((bits & 1) != 0) {
+      vec3 h = hsv(o.rgb);
+      if (h.z < 0.055) h = vec3(0.0, 1.0, 0.055); else if (h.y < 0.09) h = vec3(0.0, 0.09, h.z);
+      h.x = mod(h.x + e[0], 1.0); if (h.x < 0.0) h.x += 1.0;
+      o.rgb = rgb(h);
+    }
+    if ((bits & 32) != 0) o.rgb = clamp(o.rgb + e[5], 0.0, 1.0);
+    o.rgb *= o.a + 1e-3;
+  }
+  if ((bits & 64) != 0) o *= e[6];
+}`;
+
+export class Renderer {
+    constructor (canvas, W = 480, H = 360) {
+        this.canvas = canvas; this.W = W; this.H = H;
+        const gl = this.gl = canvas.getContext('webgl2', {alpha: false, antialias: false, depth: false, powerPreference: 'high-performance'});
+        if (!gl) throw new Error('WebGL2 が使えません');
+        this.pen = this.program(penVs(W, H), PEN_FS);
+        this.sprite = this.program(VS, FS);
+        const u = this.u = {};
+        for (const n of ['m', 't', 'flip', 'bits', 'e', 'size']) u[n] = gl.getUniformLocation(this.sprite, n);
+        const quad = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+        this.quadVao = gl.createVertexArray();
+        gl.bindVertexArray(this.quadVao);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        this.lineVao = gl.createVertexArray();
+        gl.bindVertexArray(this.lineVao);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        this.lines = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.lines);
+        [[1, 4, 0], [2, 2, 16], [3, 4, 24]].forEach(([l, n, o]) => {
+            gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 40, o); gl.vertexAttribDivisor(l, 1);
+        });
+        this.penTex = this.texture(null, W, H);
+        this.penFb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.penTex, 0);
+        this.samplers = [gl.LINEAR, gl.NEAREST].map(f => {
+            const s = gl.createSampler();
+            gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, f); gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, f);
+            gl.samplerParameteri(s, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.samplerParameteri(s, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            return s;
+        });
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        this.skins = [];
+        this.bubbles = new Map();
+        this.scratch = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
+        this.penClear();
+    }
+    program (vs, fs) {
+        const gl = this.gl, p = gl.createProgram();
+        for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+            const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); gl.attachShader(p, x);
+        }
+        gl.linkProgram(p);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s)).join());
+        return p;
+    }
+    texture (src, w, h) {
+        const gl = this.gl, t = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, t);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        if (src) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+        else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return t;
+    }
+
+    // --- スキン: {img, w, h, svg, max, mips} ---
+
+    /** SVGを scale 倍で描いた canvas */
+    raster (skin, scale) {
+        const c = this.scratch;
+        c.canvas.width = skin.w * scale; c.canvas.height = skin.h * scale;
+        if (!c.canvas.width || !c.canvas.height) return null;
+        c.setTransform(scale, 0, 0, scale, 0, 0);
+        c.drawImage(skin.img, 0, 0);
+        return c.canvas;
+    }
+    skinTexture (skin, scale) {
+        if (!skin.img) return null;
+        if (!skin.svg) return skin.tex || (skin.tex = this.texture(skin.img));
+        const level = Math.max(Math.ceil(Math.log2(Math.min(scale / 100, skin.max))) + 8, 0);
+        if (!(level in skin.mips)) {
+            const c = this.raster(skin, 2 ** (level - 8));
+            skin.mips[level] = c && this.texture(c);
+        }
+        return skin.mips[level];
+    }
+    /** 当たり判定用のRGBA画素 */
+    pixels (skin, scale) {
+        if (!skin.img) return null;
+        let c = this.scratch;
+        if (skin.svg) { if (!this.raster(skin, scale)) return null; } else {
+            c.canvas.width = skin.img.width; c.canvas.height = skin.img.height;
+            c.drawImage(skin.img, 0, 0);
+        }
+        return c.getImageData(0, 0, c.canvas.width, c.canvas.height);
+    }
+
+    // --- ペン ---
+
+    toPen () { const gl = this.gl; gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb); gl.viewport(0, 0, this.W, this.H); }
+    penClear () { this.toPen(); this.gl.clearColor(0, 0, 0, 0); this.gl.clear(this.gl.COLOR_BUFFER_BIT); }
+    penLines (f32, ptr, n) {
+        const gl = this.gl;
+        this.toPen();
+        gl.useProgram(this.pen);
+        gl.bindVertexArray(this.lineVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.lines);
+        gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, ptr >> 2, n * 10);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+    }
+    penStamp (f32, i) { this.toPen(); this.begin(-1); this.item(f32, i); }
+    penRead (u8, ptr) { const gl = this.gl; this.toPen(); gl.readPixels(0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
+
+    // --- 画面 ---
+
+    begin (flip) {
+        const gl = this.gl;
+        gl.useProgram(this.sprite);
+        gl.bindVertexArray(this.quadVao);
+        gl.uniform2f(this.u.flip, 2 / this.W, flip * 2 / this.H);
+        this.k = flip > 0 ? this.canvas.width / this.W : 1;
+    }
+    quad (tex, near, m0, m1, m2, m3, x, y, bits) {
+        const gl = this.gl, u = this.u;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.bindSampler(0, this.samplers[near]);
+        gl.uniform4f(u.m, m0, m1, m2, m3); gl.uniform2f(u.t, x, y); gl.uniform1i(u.bits, bits);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+    item (f, i) {
+        const tex = this.skinTexture(this.skins[f[i + 1]], f[i + 19] * this.k);
+        if (!tex) return;
+        const bits = f[i + 2];
+        if (bits) { this.gl.uniform1fv(this.u.e, f, i + 10, 7); this.gl.uniform2f(this.u.size, f[i + 17], f[i + 18]); }
+        this.quad(tex, f[i + 3], f[i + 4], f[i + 5], f[i + 6], f[i + 7], f[i + 8], f[i + 9], bits);
+    }
+    draw (f32, ptr, count) {
+        const gl = this.gl;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+        gl.clearColor(1, 1, 1, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        this.begin(1);
+        for (let n = 0, i = ptr >> 2; n < count; n++, i += 20) {
+            if (f32[i] === 0) this.item(f32, i);
+            else if (f32[i] === 1) this.quad(this.penTex, 1, -this.W, 0, 0, -this.H, 0, 0, 0);
+            else {
+                const b = this.bubbles.get(f32[i + 1]);
+                if (b) this.quad(b.tex, 0, -f32[i + 4], 0, 0, -f32[i + 5], f32[i + 2] + f32[i + 4] / 2, f32[i + 3] - f32[i + 5] / 2, 0);
+            }
+        }
+        gl.bindSampler(0, null);
+    }
+
+    /** 吹き出しを作り [幅, 高さ] を返す */
+    bubble (id, text, think, right) {
+        const c = document.createElement('canvas').getContext('2d');
+        const font = '14px Helvetica, Arial, sans-serif';
+        c.font = font;
+        const lines = [];
+        for (const para of text.split('\n')) {
+            let line = '';
+            for (const word of para.split(/(?<=\s)|(?=[^\x00-\xff])/)) {
+                let w = word;
+                if (line && c.measureText(line + w).width > 170) { lines.push(line); line = ''; }
+                while (c.measureText(w).width > 170 && w.length > 1) {
+                    let n = w.length - 1;
+                    while (n > 1 && c.measureText(w.slice(0, n)).width > 170) n--;
+                    lines.push(w.slice(0, n)); w = w.slice(n);
+                }
+                line += w;
+            }
+            lines.push(line);
+        }
+        const tw = Math.max(50, ...lines.map(l => c.measureText(l).width)), w = Math.ceil(tw + 20), h = lines.length * 16 + 20;
+        const W2 = w + 4, H2 = h + 16, k = 2;
+        c.canvas.width = W2 * k; c.canvas.height = H2 * k;
+        c.scale(k, k); c.translate(2, 2);
+        c.save();
+        if (!right) { c.translate(w, 0); c.scale(-1, 1); }
+        c.lineWidth = 4; c.strokeStyle = 'rgba(0,0,0,.15)'; c.fillStyle = '#fff'; c.lineJoin = 'round';
+        c.beginPath(); c.roundRect(0, 0, w, h, 16);
+        if (think) { c.moveTo(30, h + 3); c.arc(24, h + 3, 5, 0, 7); c.moveTo(16, h + 9); c.arc(13, h + 9, 3, 0, 7); } else { c.moveTo(16, h); c.quadraticCurveTo(16, h + 8, 8, h + 11); c.quadraticCurveTo(26, h + 10, 32, h); }
+        c.stroke(); c.fill();
+        c.restore();
+        c.font = font; c.fillStyle = '#575E75'; c.textBaseline = 'middle';
+        lines.forEach((l, i) => c.fillText(l, 10, 10 + 8 + i * 16));
+        const old = this.bubbles.get(id);
+        if (old) this.gl.deleteTexture(old.tex);
+        this.bubbles.set(id, {tex: this.texture(c.canvas)});
+        return [W2, H2];
+    }
+}

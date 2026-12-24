@@ -1,0 +1,84 @@
+// 使い方: node bench/run.mjs [--verify] [--frames N] [--budget ms] [--shot] [--jobs N] [id...]
+// --verify: 毎回状態を比較 (時間は参考値)。省略時: 時間だけ測る。
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import os from 'node:os';
+import puppeteer from 'puppeteer-core';
+
+const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? d : typeof d === 'boolean' ? true : Number(process.argv[i + 1]); };
+const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1);
+const args = process.argv.slice(2);
+let ids = args.filter((a, i) => /^\d+$/.test(a) && !/^--(frames|budget|jobs)$/.test(args[i - 1] || ''));
+const titles = Object.fromEntries(JSON.parse(fs.readFileSync('bench/projects.json')).map(p => [p.id, p.title]));
+if (!ids.length) ids = Object.keys(titles).filter(id => fs.existsSync(`projects/${id}.sb3`));
+
+const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm'};
+const server = http.createServer((q, s) => {
+    const f = path.join('.', path.normalize(decodeURIComponent(q.url.split('?')[0])));
+    if (!fs.existsSync(f)) { s.writeHead(404); return s.end(); }
+    s.writeHead(200, {'content-type': types[path.extname(f)] || 'application/octet-stream'});
+    fs.createReadStream(f).pipe(s);
+}).listen(0);
+const base = `http://localhost:${server.address().port}/bench/page.html`;
+const find = () => {
+    if (process.env.CHROME) return process.env.CHROME;
+    const d = path.join(os.homedir(), '.cache/puppeteer/chrome');
+    const v = fs.readdirSync(d).sort().pop();
+    const s = path.join(d, v, fs.readdirSync(path.join(d, v))[0]);
+    return path.join(s, 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
+};
+const browser = await puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist']});
+
+const run = async (fn, id, opt) => {
+    const page = await browser.newPage();
+    const logs = [];
+    page.on('pageerror', e => logs.push(String(e.message || e)));
+    try {
+        await page.goto(base);
+        await page.waitForFunction('window.ready');
+        if (fn === 'runReference') await page.addScriptTag({url: 'out/reference.js'});
+        return await page.evaluate((f, i, o) => window[f](i, o), fn, id, opt);
+    } catch (e) { return {error: String(e.message).split('\n')[0], logs}; } finally { page.close().catch(() => {}); }
+};
+
+/** 最初に食い違った場所 */
+const compare = (a, b, names) => {
+    const sk = a.skins.map((s, i) => [s, b.skins[i]]).filter(([s, t]) => s.slice(1).some((v, i) => v !== t[i]));
+    const pre = sk.length ? `skin${sk.length}: ${sk.slice(0, 2).map(x => JSON.stringify(x)).join(' ')} ` : '';
+    for (const f of Object.keys(a.checks)) {
+        const x = a.checks[f], y = b.checks[f];
+        if (!y) return `f${f}: なし`;
+        const d = [];
+        if (x.state.length !== y.state.length) d.push(`target数 ${x.state.length}/${y.state.length}`);
+        else x.state.forEach(([n, vars], i) => {
+            const [m, w] = y.state[i];
+            if (n !== m) return d.push(`target ${n}/${m}`);
+            for (const k in vars) if (!w[k] || vars[k][0] !== w[k][0]) d.push(`${n}:${names[k] || k} TW=${vars[k][1]} ttw=${w[k]?.[1]}`);
+        });
+        if (x.trace !== y.trace) d.push('ペン列');
+        if (d.length) return `${pre}f${f}: ${d.length}件 ${d.slice(0, 4).join(' / ')}`;
+    }
+    return pre || null;
+};
+const results = [];
+const queue = [...ids];
+fs.mkdirSync('bench/out', {recursive: true});
+await Promise.all(Array.from({length: jobs}, async () => {
+    while (queue.length) {
+        const id = queue.shift();
+        const a = await run('runReference', id, {frames, budget, verify, shot});
+        const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot});
+        const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, ttwCompile: b.compile, error: b.error, refError: a.error, logs: b.logs};
+        if (!a.error && !b.error && verify) r.diff = compare(a, b, a.names);
+        if (shot) for (const [n, x] of [['tw', a], ['ttw', b]]) if (x.shot) fs.writeFileSync(`bench/out/${id}-${n}.png`, Buffer.from(x.shot.split(',')[1], 'base64'));
+        if (a.times && b.times) { const tail = t => { const s = t.slice(t.length >> 1).sort((p, q) => p - q); return s[s.length >> 1]; }; r.twFrame = tail(a.times); r.ttwFrame = tail(b.times); }
+        results.push(r);
+        const st = r.refError ? `REF-ERR ${r.refError}` : r.error ? `ERR ${r.error.slice(0, 200)}` : verify ? (r.diff ? `差異 ${r.diff}` : '一致') : '';
+        console.log(`${id} ${String(r.title).slice(0, 28).padEnd(28)} ${String(r.frames).padStart(4)}f TW ${r.tw?.toFixed(0)}ms ttw ${r.ttw?.toFixed(0)}ms ×${(r.tw / r.ttw).toFixed(1)} ${st}`.slice(0, 460));
+    }
+}));
+fs.writeFileSync(`bench/out/${verify ? 'verify' : 'time'}.json`, JSON.stringify(results, null, 1));
+if (verify) console.log(`一致 ${results.filter(r => !r.error && !r.refError && !r.diff).length} / 差異 ${results.filter(r => r.diff).length} / エラー ${results.filter(r => r.error).length} / 比較不能 ${results.filter(r => r.refError).length}`);
+await browser.close();
+server.close();

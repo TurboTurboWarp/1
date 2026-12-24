@@ -32,6 +32,17 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     rt::init();
     let src = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
     let Some(js) = json::parse(src) else { return 0 };
+    if let Some(c) = js.root().get("targets").and_then(|t| t.iter().find(|t| t.get("isStage").map_or(false, |s| s.bool()))).and_then(|t| t.get("comments")) {
+        for (_, x) in c.entries() {
+            let t = x.get("text").map(|t| t.str()).unwrap_or_default();
+            if !t.contains(" // _twconfig_") { continue }
+            if let Some(l) = t.lines().find_map(|l| l.strip_suffix(" // _twconfig_")) {
+                let l = l.replace("-Infinity", "-1e999").replace("Infinity", "1e999").replace("NaN", "null");
+                if let Some(j) = json::parse(l.as_bytes()) { configure(j.root()) }
+            }
+            break;
+        }
+    }
     let Some(mut ir) = ir::build(&js, VARS) else { return 0 };
     // 区別できない範囲で文字列を数値へ
     if !ir.dyn_key && !ir.num_names {
@@ -41,7 +52,6 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         }
     }
     // 複製され得るスプライト
-    for f in 0..ir.funcs.len() { let _ = f; }
     let mut dynamic = false;
     let mut names = Vec::new();
     for t in 0..ir.targets.len() {
@@ -149,7 +159,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
         if i > 0 { info.push(',') }
         info.push_str("["); esc(&mut info, &v.id); info.push(','); esc(&mut info, &v.name); info.push_str(&format!(",{},{}]", v.target, v.list));
     }
-    info.push_str(&format!("],\"funcs\":{},\"monitors\":", ir.funcs.len() as u32 + npred));
+    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
     unsafe { INFO = info }
@@ -189,7 +199,7 @@ extern "C" fn dump() -> u32 {
         for v in [t.x, t.y, t.dir, t.size, t.costume as f64, t.visible as f64].iter().chain(&t.effects) { put_val(&mut o, num(*v + 0.0)) }
         for v in &r.vars {
             if v.target != t.sprite { continue }
-            o.push('\u{3}'); o.push_str(&v.id); o.push('=');
+            o.push('\u{3}'); o.push_str(&v.id); o.push('\u{4}');
             let p = t as *const Target as u32 + v.off;
             unsafe { if v.list { for &x in (*(p as *const List)).items() { put_val(&mut o, x) } } else { put_val(&mut o, *(p as *const V)) } }
         }
@@ -199,7 +209,7 @@ extern "C" fn dump() -> u32 {
 #[no_mangle]
 extern "C" fn trace(on: u32) { rt().trace = on != 0 }
 #[no_mangle]
-extern "C" fn trace_hash() -> u64 { rt().hash }
+extern "C" fn trace_hash() -> u32 { rt().hash }
 
 /// モニター表示用: 変数の値を文字列で返す。リストは \u{1} 区切り
 #[no_mangle]

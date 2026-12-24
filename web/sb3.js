@@ -104,7 +104,7 @@ export const unzip = async data => {
         const name = new TextDecoder().decode(data.subarray(p + 46, p + 46 + nl)).split('/').pop();
         const start = o + 30 + v.getUint16(o + 26, true) + v.getUint16(o + 28, true);
         const body = data.subarray(start, start + size);
-        jobs.push((async () => { files.set(name, method === 8 ? await pipe(body, new DecompressionStream('deflate-raw')) : body); })());
+        jobs.push((async () => { files.set(name, method === 8 ? await pipe(body, new DecompressionStream('deflate-raw')) : body.slice()); })());
         p += 46 + nl + xl + cl;
     }
     await Promise.all(jobs);

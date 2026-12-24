@@ -1,6 +1,21 @@
 //! 三角関数・剰余など。TurboWarp と同じ丸め。
 use std::f64::consts::PI;
 
+// 末尾ビットまで TurboWarp と揃えるため、超越関数はブラウザの Math.* を使う
+#[link(wasm_import_module = "math")]
+extern "C" {
+    #[link_name = "sin"] fn js_sin(x: f64) -> f64;
+    #[link_name = "cos"] fn js_cos(x: f64) -> f64;
+    #[link_name = "tan"] fn js_tan(x: f64) -> f64;
+    #[link_name = "atan2"] fn js_atan2(y: f64, x: f64) -> f64;
+    #[link_name = "pow"] fn js_pow(x: f64, y: f64) -> f64;
+}
+pub fn msin(x: f64) -> f64 { unsafe { js_sin(x) } }
+pub fn mcos(x: f64) -> f64 { unsafe { js_cos(x) } }
+pub fn mtan(x: f64) -> f64 { unsafe { js_tan(x) } }
+pub fn atan2(y: f64, x: f64) -> f64 { unsafe { js_atan2(y, x) } }
+pub fn pow(x: f64, y: f64) -> f64 { unsafe { js_pow(x, y) } }
+
 /// JS の Math.round (0.49999999999999994 と -0 も正しく扱う)
 #[inline]
 pub fn round(n: f64) -> f64 {
@@ -20,7 +35,7 @@ static mut SIN: [f64; SIZE + QUARTER] = [0.0; SIZE + QUARTER];
 
 pub fn init() {
     for i in 0..SIZE + QUARTER {
-        unsafe { SIN[i] = libm::sin(i as f64 * PI * 2.0 / SIZE as f64) * 1e10 }
+        unsafe { SIN[i] = msin(i as f64 * PI * 2.0 / SIZE as f64) * 1e10 }
     }
 }
 
@@ -50,7 +65,7 @@ pub fn sin(a: f64) -> f64 {
         if (v - r).abs() < 0.4995 && r != 0.0 { return r / 1e10 }
     }
     if a == 0.0 { return 0.0 }
-    round10(libm::sin(PI * a / 180.0))
+    round10(msin(PI * a / 180.0))
 }
 pub fn cos(a: f64) -> f64 {
     if a.abs() < 3600.0 {
@@ -60,14 +75,14 @@ pub fn cos(a: f64) -> f64 {
         let r = (v + MAGIC) - MAGIC;
         if (v - r).abs() < 0.4995 && r != 0.0 { return r / 1e10 }
     }
-    round10(libm::cos(PI * a / 180.0))
+    round10(mcos(PI * a / 180.0))
 }
 pub fn tan(a: f64) -> f64 {
     if a == 0.0 { return 0.0 }
     let b = fmod(a, 360.0);
     if b == 90.0 || b == -270.0 { return f64::INFINITY }
     if b == -90.0 || b == 270.0 { return f64::NEG_INFINITY }
-    round10(libm::tan(PI * b / 180.0))
+    round10(mtan(PI * b / 180.0))
 }
 
 pub fn fmod(a: f64, b: f64) -> f64 {

@@ -7,8 +7,8 @@ use crate::value::*;
 pub const RT: &[(&str, &str, char, u8)] = &[
     ("tonum", "v", 'n', 0), ("tobool", "v", 'b', 0), ("eq", "vv", 'b', 0), ("lt", "vv", 'b', 0),
     ("fmod", "mm", 'm', 0), ("sin", "m", 'm', 0), ("cos", "m", 'm', 0), ("tan", "m", 'm', 0),
-    ("asin", "m", 'm', 0), ("acos", "m", 'm', 0), ("atan", "m", 'm', 0), ("ln", "m", 'm', 0), ("log", "m", 'm', 0),
-    ("exp", "m", 'm', 0), ("pow10", "m", 'm', 0),
+    // ここは JS の Math.* をそのまま渡す
+    ("asin", "m", 'm', 0), ("acos", "m", 'm', 0), ("atan", "m", 'm', 0), ("log", "m", 'm', 0), ("exp", "m", 'm', 0), ("pow", "mm", 'm', 0),
     ("list_get", "iv", 'v', ANY), ("list_get_num", "iv", 'n', 0), ("list_set", "ivv", ' ', 0), ("list_add", "iv", ' ', 0),
     ("list_ins", "ivv", ' ', 0), ("list_del", "iv", ' ', 0), ("list_clear", "i", ' ', 0),
     ("list_has", "iv", 'b', 0), ("list_find", "iv", 'i', 0), ("list_text", "i", 'v', STR),
@@ -474,8 +474,14 @@ impl G<'_, '_> {
             E::Un(u, _) => match u {
                 Un::Round => self.round(), Un::Abs => self.op(o::F_ABS), Un::Floor => self.op(o::F_FLOOR), Un::Ceil => self.op(o::F_CEIL), Un::Sqrt => self.op(o::F_SQRT),
                 Un::Sin => self.call(rid!("sin")), Un::Cos => self.call(rid!("cos")), Un::Tan => self.call(rid!("tan")),
-                Un::Asin => self.call(rid!("asin")), Un::Acos => self.call(rid!("acos")), Un::Atan => self.call(rid!("atan")),
-                Un::Ln => self.call(rid!("ln")), Un::Log => self.call(rid!("log")), Un::Exp => self.call(rid!("exp")), Un::Pow10 => self.call(rid!("pow10")),
+                Un::Asin | Un::Acos | Un::Atan => {
+                    self.call(match u { Un::Asin => rid!("asin"), Un::Acos => rid!("acos"), _ => rid!("atan") });
+                    self.fc(180f64.to_bits()); self.op(o::F_MUL); self.fc(std::f64::consts::PI.to_bits()); self.op(o::F_DIV);
+                }
+                Un::Ln => self.call(rid!("log")),
+                Un::Log => { self.call(rid!("log")); self.fc(std::f64::consts::LN_10.to_bits()); self.op(o::F_DIV) }
+                Un::Exp => self.call(rid!("exp")),
+                Un::Pow10 => { let l = self.lf(); self.set(l); self.fc(10f64.to_bits()); self.get(l); self.call(rid!("pow")); self.ff(l) }
                 Un::Not => unreachable!(),
             },
             _ => unreachable!(),

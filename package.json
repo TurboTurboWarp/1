@@ -3,7 +3,12 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@turbowarp/scaffolding": "^0.4.0",
-    "puppeteer-core": "^26.3.0"
+    "@turbowarp/scratch-render-fonts": "^1.0.0",
+    "@turbowarp/scratch-storage": "github:TurboWarp/scratch-storage#develop",
+    "@turbowarp/scratch-svg-renderer": "github:TurboWarp/scratch-svg-renderer#develop",
+    "esbuild": "^0.28.2",
+    "puppeteer-core": "^26.3.0",
+    "scratch-render": "github:TurboWarp/scratch-render#develop",
+    "scratch-vm": "github:TurboWarp/scratch-vm#develop"
   }
 }

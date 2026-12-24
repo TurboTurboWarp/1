@@ -73,8 +73,11 @@ pub struct Rt {
     answer: V, username: V, last_key: V, keys: Vec<V>, pub mouse: (f64, f64, bool), tempo: f64, usage: u32,
     ask: Vec<(V, Th, *mut Target, bool)>,
     pub pen_used: bool, pub pen_dirty: bool, pub pen_skin: Skin, pub pen_draw: Draw, lines: Vec<f32>,
-    pub hash: u64, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4],
+    pub cfg: Cfg,
+    pub hash: u32, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4],
 }
+/// TurboWarp のプロジェクト設定 (_twconfig_)
+pub struct Cfg { pub hw: f64, pub hh: f64, pub fencing: bool, pub misc: bool, pub hq: bool, pub clones: f64, pub fps: f64 }
 pub struct VarInfo { pub name: String, pub target: u32, pub off: u32, pub list: bool, pub shown: Option<bool>, pub id: String }
 
 static mut R: Option<Rt> = None;
@@ -102,7 +105,12 @@ fn rand32() -> u32 {
 }
 pub fn random() -> f64 { let a = rand32() >> 5; let b = rand32() >> 6; (a as f64 * 67108864.0 + b as f64) / 9007199254740992.0 }
 
-fn hash_f(n: f64) { let r = rt(); r.hash = (r.hash ^ (n + 0.0).to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23) }
+/// 検証用ハッシュ (JS側の実装と同じ)
+fn hash_f(n: f64) {
+    let r = rt();
+    let b = (n + 0.0).to_bits();
+    for w in [b as u32, (b >> 32) as u32] { r.hash = (r.hash ^ w).wrapping_mul(0x9E37_79B1).rotate_left(13) }
+}
 
 // ---- 読み込み ----
 
@@ -140,9 +148,28 @@ pub fn init() {
             threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
             redraw: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
             answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), tempo: 60.0, usage: 0, ask: Vec::new(),
-            pen_used: false, pen_dirty: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
+            pen_used: false, pen_dirty: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
         });
     }
+}
+pub fn configure(j: crate::json::J) {
+    let r = rt();
+    let c = &mut r.cfg;
+    let g = |k: &str| j.get(k).and_then(|x| x.f64());
+    let on = |k: &str| j.get(k).map_or(false, |x| x.bool());
+    if let Some(f) = g("framerate") { c.fps = if f <= 0.0 { if f < 0.0 { 1.0 } else { 60.0 } } else { f.min(250.0) } }
+    r.turbo = on("turbo");
+    c.hq = on("hq");
+    if let Some(o) = j.get("runtimeOptions") {
+        if let Some(m) = o.get("maxClones").and_then(|x| x.f64()) { c.clones = m }
+        if let Some(m) = o.get("miscLimits") { c.misc = m.bool() }
+        if let Some(m) = o.get("fencing") { c.fencing = m.bool() }
+    }
+    if let Some(w) = g("width").filter(|&w| w > 0.0) { c.hw = crate::math::round(w) / 2.0 }
+    if let Some(h) = g("height").filter(|&h| h > 0.0) { c.hh = crate::math::round(h) / 2.0 }
+    let (w, h) = (c.hw * 2.0, c.hh * 2.0);
+    let p = &mut r.pen_skin;
+    p.w = w; p.h = h; p.cx = (w / 2.0) as f32; p.cy = (h / 2.0) as f32; p.iw = w as i32; p.ih = h as i32;
 }
 pub fn set_tempo_raw(t: f64) { rt().tempo = t }
 
@@ -307,7 +334,7 @@ fn step_threads() {
     unsafe { js_elapsed(1) };
     let mut active = usize::MAX;
     let mut first = true;
-    while !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 25.0 && (r.turbo || !r.redraw) {
+    while !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 750.0 / r.cfg.fps && (r.turbo || !r.redraw) {
         active = 0;
         let mut stopped = false;
         let list = r.threads.clone();
@@ -398,7 +425,7 @@ extern "C" fn clone(t: u32, v: V) {
     let n = to_string(v);
     let src = if n == "_myself_" { t as *mut Target } else { match by_name(&n) { Some(t) => t, None => return } };
     let s = unsafe { &mut *src };
-    if r.clones >= 300 || s.stage { return }
+    if r.clones as f64 >= r.cfg.clones || s.stage { return }
     r.clones += 1;
     let p = new_target(s.sprite);
     let c = unsafe { &mut *p };
@@ -489,24 +516,17 @@ fn ls(l: u32) -> &'static mut List { unsafe { &mut *(l as *mut List) } }
 
 mod math_x {
     use crate::math;
-    use std::f64::consts::PI;
     macro_rules! mx { ($($e:literal $n:ident($($a:ident),*) $b:expr;)*) => { $(#[export_name = $e] extern "C" fn $n($($a: f64),*) -> f64 { $b })* } }
     mx! {
         "fmod" xfmod(a, b) math::modulo(a, b);
         "sin" xsin(a) math::sin(a);
         "cos" xcos(a) math::cos(a);
         "tan" xtan(a) math::tan(a);
-        "asin" xasin(a) libm::asin(a) * 180.0 / PI;
-        "acos" xacos(a) libm::acos(a) * 180.0 / PI;
-        "atan" xatan(a) libm::atan(a) * 180.0 / PI;
-        "ln" xln(a) libm::log(a);
-        "log" xlog(a) libm::log(a) / std::f64::consts::LN_10;
-        "exp" xexp(a) libm::exp(a);
-        "pow10" xpow10(a) libm::pow(10.0, a);
     }
     #[export_name = "random"]
     extern "C" fn xrandom(a: u64, b: u64) -> f64 { super::random_block(a, b) }
 }
+fn mouse_round(n: f64) -> f64 { if rt().cfg.misc { crate::math::round(n) } else { crate::math::round(n * 1000.0) / 1000.0 } }
 fn is_int(v: V) -> bool {
     if is_str(v) { let mut t = Tmp::new(); let c = view(v, &mut t); return !(0..c.len()).any(|i| c.at(i) == b'.' as u16) }
     if tag(v) == T_BOOL { return true }
@@ -553,8 +573,8 @@ ex! {
     username() -> V { rt().username }
     timer() -> f64 { (rt().msecs - rt().timer) / 1000.0 }
     reset_timer() { rt().timer = rt().msecs }
-    mouse_x() -> f64 { crate::math::round(rt().mouse.0) }
-    mouse_y() -> f64 { crate::math::round(rt().mouse.1) }
+    mouse_x() -> f64 { mouse_round(rt().mouse.0) }
+    mouse_y() -> f64 { mouse_round(rt().mouse.1) }
     mouse_down() -> i32 { rt().mouse.2 as i32 }
     days2000() -> f64 { (unsafe { js_now() } - 946684800000.0) / 86400000.0 }
     loudness() -> f64 { unsafe { js_loudness() } }
@@ -583,7 +603,7 @@ ex! {
         let n = to_string(v);
         (match &*n {
             "_mouse_" => touching_point(s, r.mouse.0.floor(), r.mouse.1.ceil()),
-            "_edge_" => { let b = exact_bounds(s, false); b.l < -240.0 || b.r > 240.0 || b.t > 180.0 || b.b < -180.0 }
+            "_edge_" => { let b = exact_bounds(s, false); let c = &r.cfg; b.l < -c.hw || b.r > c.hw || b.t > c.hh || b.b < -c.hh }
             _ => match r.sprites.iter().skip(1).find(|s| s.name == n) {
                 Some(o) => { let l: Vec<_> = o.clones.iter().copied().filter(|&c| !tg(c as u32).dragging).collect(); touching_sprites(s, &l) }
                 None => false,
@@ -669,6 +689,8 @@ fn wait_threads(l: &[Th]) -> i32 {
 }
 fn msg_id(v: V) -> Option<u32> { let s = to_string(v).to_uppercase(); rt().msgs.iter().position(|m| *m == s).map(|i| i as u32) }
 fn poll_with(w: Wait) -> i32 { cur().wait = w; 1 }
+/// 音量などの設定は、制限ありなら次のステップまで待つ
+fn misc_wait() -> i32 { if rt().cfg.misc { promise(0.0, 0) } else { rt().redraw = true; 0 } }
 fn promise(deadline: f64, kind: u8) -> i32 { let c = cur(); c.st = St::Promise; c.deadline = deadline; c.kind = kind; 1 }
 ex! {
     poll(t: T) -> i32 {
@@ -725,14 +747,14 @@ ex! {
         if d <= 0.0 { return 0 }
         promise(unsafe { js_now() } + d * 1000.0, 3)
     }
-    set_volume(t: T, v: f64) -> i32 { let s = tg(t); s.volume = v.max(0.0).min(100.0); sync_sound(s); promise(0.0, 0) }
+    set_volume(t: T, v: f64) -> i32 { let s = tg(t); s.volume = v.max(0.0).min(100.0); sync_sound(s); misc_wait() }
     change_volume(t: T, v: f64) -> i32 { let n = tg(t).volume + v; set_volume(t, n) }
     sound_effect(t: T, k: f64, v: f64, add: i32) -> i32 {
         let s = tg(t);
-        let (p, lim) = if k == 0.0 { (&mut s.pitch, 360.0) } else { (&mut s.pan, 100.0) };
+        let (p, lim) = if k == 0.0 { (&mut s.pitch, if rt().cfg.misc { 360.0 } else { 1000.0 }) } else { (&mut s.pan, 100.0) };
         *p = (if add != 0 { *p + v } else { v }).max(-lim).min(lim);
         sync_sound(s);
-        promise(0.0, 0)
+        misc_wait()
     }
     clear_sound_effects(t: T) { let s = tg(t); s.pitch = 0.0; s.pan = 0.0; sync_sound(s) }
     stop_sounds() {
@@ -759,7 +781,8 @@ fn play_sound(s: &mut Target, v: V) -> f64 {
     let l = &rt().sprites[s.sprite as usize].sounds;
     if l.is_empty() { return 0.0 }
     let n = to_string(v);
-    let i = match (if is_str(v) { l.iter().position(|x| x.name == n) } else { None }) {
+    let named = if is_str(v) { l.iter().position(|x| x.name == n) } else { None };
+    let i = match named {
         Some(i) => i,
         None => {
             let d: String = n.trim_start().chars().enumerate().take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-')).map(|x| x.1).collect();
@@ -846,11 +869,11 @@ fn drag(t: &mut Target, x: f64, y: f64) { t.dragging = false; let p = t.pen.down
 fn set_xy(t: &mut Target, x: f64, y: f64) {
     if t.stage || t.dragging { return }
     let (ox, oy) = (t.x, t.y);
-    let (x, y) = fence(t, x, y);
-    t.x = x; t.y = y;
     let r = rt();
+    let (x, y) = if r.cfg.fencing { fence(t, x, y) } else { (x, y) };
+    t.x = x; t.y = y;
     let d = &mut t.draw;
-    if d.pos[0] as f64 != x || d.pos[1] as f64 != y { d.pos = [crate::math::round(x) as f32, crate::math::round(y) as f32]; d.changed() }
+    if d.pos[0] as f64 != x || d.pos[1] as f64 != y { d.pos = if r.cfg.hq { [x as f32, y as f32] } else { [crate::math::round(x) as f32, crate::math::round(y) as f32] }; d.changed() }
     if t.visible != 0 { r.redraw = true; if t.bubble.shown { place_bubble(t) } }
     if t.pen.down { pen_line(t, ox, oy, x, y) }
 }
@@ -885,7 +908,7 @@ fn update_scale(t: &mut Target) {
 }
 fn visual(t: &mut Target) { if t.visible != 0 { rt().redraw = true; if t.bubble.shown { place_bubble(t) } } }
 pub fn update_all(t: &mut Target) {
-    t.draw.pos = [crate::math::round(t.x) as f32, crate::math::round(t.y) as f32];
+    t.draw.pos = if rt().cfg.hq { [t.x as f32, t.y as f32] } else { [crate::math::round(t.x) as f32, crate::math::round(t.y) as f32] };
     t.draw.hull_dirty = true;
     update_scale(t);
     t.draw.reshaped();
@@ -927,15 +950,15 @@ fn backdrop(v: V) -> Vec<Th> {
 fn target_xy(v: V) -> Option<(f64, f64)> {
     match &*to_string(v) {
         "_mouse_" => Some((mouse_x(), mouse_y())),
-        "_random_" => { let x = crate::math::round(480.0 * (random() - 0.5)); Some((x, crate::math::round(360.0 * (random() - 0.5)))) }
+        "_random_" => { let x = crate::math::round(rt().cfg.hw * 2.0 * (random() - 0.5)); Some((x, crate::math::round(rt().cfg.hh * 2.0 * (random() - 0.5)))) }
         n => by_name(n).map(|t| (tg(t as u32).x, tg(t as u32).y)),
     }
 }
 fn resize(t: &mut Target, s: f64) {
     if t.stage { return }
     let k = skin_of(t);
-    let lo = (5.0 / k.w).max(5.0 / k.h).min(1.0);
-    let hi = (720.0 / k.w).min(540.0 / k.h);
+    let c = &rt().cfg;
+    let (lo, hi) = if c.fencing { ((5.0 / k.w).max(5.0 / k.h).min(1.0), (3.0 * c.hw / k.w).min(3.0 * c.hh / k.h)) } else { (0.0, f64::INFINITY) };
     let v = s / 100.0;
     t.size = (if v != v { v } else { js_min(js_max(v, lo), hi) }) * 100.0;
     update_scale(t);
@@ -959,26 +982,27 @@ ex! {
         if s == "_random_" { return set_dir(t, crate::math::round(random() * 360.0) - 180.0) }
         let Some((x, y)) = target_xy(v) else { return };
         let me = tg(t);
-        set_dir(t, 90.0 - libm::atan2(y - me.y, x - me.x) * 180.0 / std::f64::consts::PI)
+        set_dir(t, 90.0 - crate::math::atan2(y - me.y, x - me.x) * 180.0 / std::f64::consts::PI)
     }
     bounce(t: T) {
         let id = t;
         let t = tg(t);
         let b = exact_bounds(t, false);
-        let d = [js_max(0.0, 240.0 + b.l), js_max(0.0, 180.0 - b.t), js_max(0.0, 240.0 - b.r), js_max(0.0, 180.0 + b.b)];
+        let (w, h) = (rt().cfg.hw, rt().cfg.hh);
+        let d = [js_max(0.0, w + b.l), js_max(0.0, h - b.t), js_max(0.0, w - b.r), js_max(0.0, h + b.b)];
         let (mut e, mut m) = (4, f64::INFINITY);
         for i in 0..4 { if d[i] < m { m = d[i]; e = i } }
         if m > 0.0 { return }
         let rad = (90.0 - t.dir) * std::f64::consts::PI / 180.0;
-        let (mut dx, mut dy) = (libm::cos(rad), -libm::sin(rad));
+        let (mut dx, mut dy) = (crate::math::mcos(rad), -crate::math::msin(rad));
         match e { 0 => dx = dx.abs().max(0.2), 1 => dy = dy.abs().max(0.2), 2 => dx = 0.0 - dx.abs().max(0.2), 3 => dy = 0.0 - dy.abs().max(0.2), _ => {} }
-        set_dir(id, libm::atan2(dy, dx) * 180.0 / std::f64::consts::PI + 90.0);
+        set_dir(id, crate::math::atan2(dy, dx) * 180.0 / std::f64::consts::PI + 90.0);
         let b = exact_bounds(t, false);
         let (mut dx, mut dy) = (0.0, 0.0);
-        if b.l < -240.0 { dx += -240.0 - b.l }
-        if b.r > 240.0 { dx += 240.0 - b.r }
-        if b.t > 180.0 { dy += 180.0 - b.t }
-        if b.b < -180.0 { dy += -180.0 - b.b }
+        if b.l < -w { dx += -w - b.l }
+        if b.r > w { dx += w - b.r }
+        if b.t > h { dy += h - b.t }
+        if b.b < -h { dy += -h - b.b }
         let (x, y) = (t.x, t.y);
         set_xy(t, x + dx, y + dy);
     }
@@ -1034,8 +1058,8 @@ ex! {
     }
     pen_down(t: T) { let t = tg(t); t.pen.down = true; pen_line(t, t.x, t.y, t.x, t.y) }
     pen_up(t: T) { tg(t).pen.down = false }
-    pen_size(t: T, s: f64) { tg(t).pen.size = js_min(js_max(s, 1.0), 1200.0) }
-    pen_size_by(t: T, s: f64) { let p = &mut tg(t).pen; p.size = js_min(js_max(p.size + s, 1.0), 1200.0) }
+    pen_size(t: T, s: f64) { tg(t).pen.size = pen_clamp(s) }
+    pen_size_by(t: T, s: f64) { let p = &mut tg(t).pen; p.size = pen_clamp(p.size + s) }
     pen_color(t: T, v: V) {
         let p = &mut tg(t).pen;
         let c;
@@ -1069,11 +1093,12 @@ ex! {
         pen_update(p);
     }
 }
+fn pen_clamp(s: f64) -> f64 { let c = &rt().cfg; if c.hq || !c.misc { js_max(0.0, s) } else { js_min(js_max(s, 1.0), 1200.0) } }
 #[export_name = "move"]
 extern "C" fn xmove(t: T, n: f64) {
     let t = tg(t);
     let r = (90.0 - t.dir) * std::f64::consts::PI / 180.0;
-    let (x, y) = (t.x + n * libm::cos(r), t.y + n * libm::sin(r));
+    let (x, y) = (t.x + n * crate::math::mcos(r), t.y + n * crate::math::msin(r));
     set_xy(t, x, y)
 }
 #[export_name = "goto"]
@@ -1152,10 +1177,11 @@ fn place_bubble(t: &mut Target) {
     let b = exact_bounds(t, true);
     let b = if b.l.is_finite() { b } else { Rect { l: t.x, r: t.x, b: t.y, t: t.y } };
     let (w, h) = (t.bubble.w, t.bubble.h);
-    if t.bubble.right && w + b.r > 240.0 && b.l - w > -240.0 { t.bubble.right = false; draw_bubble(t) }
-    else if !t.bubble.right && b.l - w < -240.0 && w + b.r < 240.0 { t.bubble.right = true; draw_bubble(t) }
-    t.bubble.x = if t.bubble.right { (240.0 - w).min(b.r).max(-240.0) } else { (b.l - w).max(-240.0).min(240.0 - w) };
-    t.bubble.y = (b.b + h).min(180.0);
+    let (sw, sh) = (rt().cfg.hw, rt().cfg.hh);
+    if t.bubble.right && w + b.r > sw && b.l - w > -sw { t.bubble.right = false; draw_bubble(t) }
+    else if !t.bubble.right && b.l - w < -sw && w + b.r < sw { t.bubble.right = true; draw_bubble(t) }
+    t.bubble.x = if t.bubble.right { (sw - w).min(b.r).max(-sw) } else { (b.l - w).max(-sw).min(sw - w) };
+    t.bubble.y = (b.b + h).min(sh);
     rt().redraw = true;
 }
 
