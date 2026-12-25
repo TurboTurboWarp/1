@@ -8,7 +8,8 @@ const KINDS = {
     'メインスレッド': [x => x.main, x => x.main + x.wasm],
     'GPUプロセスのCPU': [x => x.gpu, x => x.gpu],
     'CPU合計': [x => x.main + x.gpu, x => x.main + x.wasm + x.gpu],
-    '続けて描いた実時間': [x => x.stream, x => x.stream + x.wasm],
+    '続けて描いた実時間': [x => x.stream, x => x.flow ?? x.stream + x.wasm],
+    '  (wasm の分を後から足した場合)': [x => x.stream, x => x.stream + x.wasm],
     '1枚ごとの実時間': [x => x.wall, x => x.wall + x.wasm]
 };
 // GPU プロセスの時間からは、1枚も描かずに同じ手順を踏んだときの分を引く

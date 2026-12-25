@@ -14,6 +14,11 @@ const sync = gl => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 
 const lose = (gl, c) => { gl.getExtension('WEBGL_lose_context')?.loseContext(); c.remove(); };
 const rest = () => new Promise(r => { const m = new MessageChannel(); m.port1.onmessage = r; m.port2.postMessage(0); });
 const spin = ms => { for (const t = now(); now() - t < ms;); };
+/** 決まった回数だけ計算する。短い時間を正確に使うため、時計でなく回数で決める */
+let grain = 1;
+const toil = n => { let x = grain; for (let i = 0; i < n; i++) x = Math.imul(x, 1103515245) + 12345 | 0; grain = x; };
+/** 1ms あたりの回数。測る直前に調べると、その間に GPU が冷えてしまうので、先に調べておく */
+const pace = (() => { let t = Infinity; for (let i = 0; i < 12; i++) { const a = now(); toil(4e6); t = Math.min(t, now() - a); } return 4e6 / t; })();
 const median = a => a.length ? [...a].sort((p, q) => p - q)[a.length >> 1] : 0;
 
 /**
@@ -37,11 +42,14 @@ const measure = async (from, to, gl, play) => {
 /**
  * 待たずに続けて描く。画面に出すときと同じく、描いたフレームごとに命令を送り出す。
  * 実際の再生では毎フレーム戻るイベントループにも、ときどき戻る。戻らないと、GPU への問い合わせの結果がいつまでも届かない
+ * busy: 1フレームごとに、描く前にメインスレッドで別の仕事をする時間 (ms)。その間も GPU プロセスは前のフレームを処理している
  */
-const stream = async (from, to, gl, play) => {
+const stream = async (from, to, gl, play, busy = 0) => {
+    const turns = busy && Math.round(busy * pace);
     sync(gl); spin(20);
     const t0 = now();
     for (let f = from; f < to; f++) {
+        if (turns) toil(turns);
         if (play(f)) gl.flush();
         if (f % 60 === 59) await rest();
     }
@@ -203,7 +211,7 @@ window.renderTtw = async (id, {frames, budget, scale, hq}) => {
 
 /** 新しいレンダラを用意する。node 側は続けて play() を呼び、前後で GPU プロセスの CPU 時間を読む */
 window.ready1 = async draws => { const x = window.ctx = await window.open1(); x.play = window.player(x, draws); sync(x.gl); };
-window.play = (from, to, kind) => (kind === 'stream' ? stream : measure)(from, to, window.ctx.gl, window.ctx.play);
+window.play = (from, to, kind, busy) => (kind === 'stream' ? stream : measure)(from, to, window.ctx.gl, window.ctx.play, busy);
 /** GPU プロセスを暖める (クロックが上がりきる前の揺れを測らない) */
 window.heat1 = () => { const {gl} = window.ctx; gl.bindFramebuffer(gl.FRAMEBUFFER, null); for (const t = now(); now() - t < 40;) { for (let i = 0; i < 50; i++) { gl.clear(gl.COLOR_BUFFER_BIT); gl.flush(); } sync(gl); } };
 window.shot1 = () => { const {gl, c} = window.ctx; return c.toDataURL(); };

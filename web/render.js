@@ -171,8 +171,10 @@ const BROAD = 50000;
 const LOOK = 16;
 /** 不透明度が THIN より低いものが DEEP 枚より多く重なるなら、直には描かない。丸めの誤差が溜まって、ペン画面を通した絵と色がずれる */
 const THIN = .25, DEEP = 8;
-/** 描き足しを溜める上限: 命令の数と、手間を画素の数に直したもの */
-const PILE = 8, PILED = 400000;
+/** 溜める上限。描き足すときの命令の数と、手間を画素の数に直したもの (描き足すとき, 全消しから始まるとき) */
+const PILE = 8, PILED = 400000, FRESH = 600000;
+/** 続いて来た線を1つの命令にまとめる上限 */
+const FLOCK = 1024;
 const CLEAR = new Float32Array(4), WHITE = new Float32Array([1, 1, 1, 1]);
 
 /** マスの頂点の番号を組み立てる所 */
@@ -183,6 +185,9 @@ export class Renderer {
         this.canvas = canvas; this.W = W; this.H = H;
         const gl = this.gl = canvas.getContext('webgl2', {alpha: false, antialias: false, depth: false, powerPreference: 'high-performance'});
         if (!gl) throw new Error('WebGL2 が使えません');
+        // flat の値は、図形のどの頂点から取っても同じ。Metal や Direct3D の決まり (最初の頂点) に合わせないと、描くたびに頂点の順番を直す処理が入り、1回 6µs ほど余計にかかる
+        const first = gl.getExtension('WEBGL_provoking_vertex');
+        if (first) first.provokingVertexWEBGL(first.FIRST_VERTEX_CONVENTION_WEBGL);
         this.samplers = [gl.LINEAR, gl.NEAREST].map(f => {
             const s = gl.createSampler();
             gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, f); gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, f);
@@ -538,8 +543,10 @@ export class Renderer {
     }
     /** 溜めた命令を描く。up: 1: ペン画面へ, -1: 画面へ直に (上下が逆) */
     perform (c, up) {
-        if (c.line) this.strokes(c.spot, c.n, up);
-        else if (c.tex) this.each(c.f, 0, c.n, c.tex, up);
+        if (c.line) {
+            if (c.late) { c.late = false; this.load(c.spot, c.spot.f, 0, c.n * 8); }
+            this.strokes(c.spot, c.n, up);
+        } else if (c.tex) this.each(c.f, 0, c.n, c.tex, up);
         else {
             // 溜めている間に、ほかの絵が貼られたかもしれない
             for (const [u, t, near] of c.binds) this.bind(u, t, near);
@@ -566,16 +573,25 @@ export class Renderer {
     penLines (f32, ptr, n) {
         if (this.defer || !this.begun && !this.exact) this.weigh(f32, ptr >>> 2, n);
         else if (!this.begun) this.penStart(Infinity);
-        const spot = this.load(this.lineSpot(this.queue.length), f32, ptr >>> 2, n * 8);
-        if (this.defer) this.queue.push({line: true, spot, n}); else { this.toPen(); this.strokes(spot, n, 1); }
+        const q = this.queue, c = q[q.length - 1], at = ptr >>> 2;
+        if (this.defer && n <= FLOCK) {
+            // 描く命令を減らすため、続いて来た線は1つにまとめ、描くときに渡す
+            const more = c?.line && c.n + n <= FLOCK, spot = more ? c.spot : this.lineSpot(q.length), f = spot.f ||= new Float32Array(FLOCK * 8);
+            let k = more ? c.n * 8 : 0;
+            for (let j = at, end = at + n * 8; j < end;) f[k++] = f32[j++];
+            if (more) { c.n += n; c.late = true; } else q.push({line: true, spot, n, late: true});
+            return;
+        }
+        const spot = this.load(this.lineSpot(q.length), f32, at, n * 8);
+        if (this.defer) q.push({line: true, spot, n, late: false}); else { this.toPen(); this.strokes(spot, n, 1); }
     }
     /** これから描く線を、画面に直に描いてよいか調べる */
     weigh (f32, at, n) {
         const zoom = this.fits(), more = !this.begun, end = at + n * 8;
         // 描き足すときと、拡大して描くときは、塗る画素の数も効く。それ以外は薄い線を探すだけなので、多ければ間引く
         const area = more || zoom > 1 ? (this.penK * zoom) ** 2 : 0, skip = area ? 1 : 1 + (n >> 10);
-        let cost = area ? n * (more ? 400 : 250) : 0;
-        for (let j = at; j < end && cost <= PILED; j += 8 * skip) {
+        let cost = area ? n * (more ? 400 : 40) : 0;
+        for (let j = at; j < end && cost <= FRESH; j += 8 * skip) {
             const a = f32[j + 7], w = f32[j + 4];
             if (a < THIN && a > 0) {
                 const x = f32[j], y = f32[j + 1], u = f32[j + 2], v = f32[j + 3], e = w / 2;
@@ -583,7 +599,7 @@ export class Renderer {
             }
             if (area) cost += (Math.abs(f32[j + 2]) + Math.abs(f32[j + 3]) + w) * w * area;
         }
-        if (more) this.penStart(cost); else if ((this.piled += cost) > PILED) this.paint();
+        if (more) this.penStart(cost); else if ((this.piled += cost) > FRESH) this.paint();
     }
     /** 薄いものを数える。重なりすぎているなら、しばらく直には描かない */
     faint (l, r, b, t, area) {
