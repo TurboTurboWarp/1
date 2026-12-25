@@ -16,7 +16,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("list_has", "iv", 'b', 0), ("list_find", "iv", 'i', 0), ("list_text", "i", 'v', STR),
     ("gc", "", ' ', 0), ("push", "ii", 'i', 0), ("now", "", 'n', 0), ("wait_begin", "", 'n', 0), ("poll", "t", 'i', 0),
     ("is_stuck", "", 'b', 0), ("stuck", "", ' ', 0), ("cloud", "i", ' ', 0),
-    ("memo_begin", "i", 'i', 0), ("memo_end", "i", ' ', 0),
+    ("memo_begin", "i", 'i', 0), ("memo_end", "i", ' ', 0), ("watch_loop", "", ' ', 0),
     // ここから IR が直接使うもの
     ("random", "vv", 'm', 0), ("random_int", "nn", 'm', 0), ("random_float", "nn", 'm', 0), ("eq_s", "vv", 'b', 0), ("eq_n", "vm", 'b', 0), ("join", "vv", 'v', STR), ("letter", "nv", 'v', STR), ("length", "v", 'n', 0), ("letter2", "nvv", 'v', STR), ("contains", "vv", 'b', 0),
     ("last_key", "", 'v', STR), ("backdrop_name", "", 'v', STR), ("costume_name", "t", 'v', STR), ("answer", "", 'v', STR),
@@ -1715,6 +1715,7 @@ impl G<'_, '_> {
     }
     fn backedge(&mut self, b: Block, c: Option<Eid>) {
         if unsafe { crate::DEBUG_LOOPS } { self.call(rid!("is_stuck")); self.open(o::IF, VOID); self.op(0); self.end() }
+        if unsafe { crate::host::LOOP_LIMIT } > 0.0 { self.call(rid!("watch_loop")) }
         if self.block_allocs(b) || c.map_or(false, |c| self.ex_allocs(c)) { self.gc_check() }
     }
     fn ex_allocs(&self, e: Eid) -> bool {

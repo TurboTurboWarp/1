@@ -2,6 +2,8 @@ target/
 node_modules/
 /projects/
 /bench/out/
-/dist/
+/dist/*
+# scratch-gui が npm の依存として取り込むので、ビルド結果も入れておく
+!/dist/ttw.wasm
 .DS_Store
 projects.log

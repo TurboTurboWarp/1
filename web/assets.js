@@ -1,8 +1,10 @@
 // 画像・音声の読み込み
-let svgLib;
+let svgLib, svgFrom;
+/** SVGの正規化ライブラリの取得方法を決める。from: () => {loadSvgString, serializeSvgToString} (Promise でもよい) */
+export const useSvg = from => { svgFrom = from; svgLib = null; };
 /** SVGの正規化 (寸法の決定・フォント埋め込み) は TurboWarp と同じ scratch-svg-renderer を使う */
 const parseSvg = async text => {
-    svgLib ||= import('../dist/svg.js');
+    svgLib ||= svgFrom();
     const {loadSvgString, serializeSvgToString} = await svgLib;
     const tag = loadSvgString(text);
     return {vb: tag.viewBox.baseVal, text: serializeSvgToString(tag, {})};

@@ -1,7 +1,13 @@
 {
   "name": "ttw",
+  "version": "0.1.0",
+  "description": "Scratch プロジェクトを WebAssembly にコンパイルして動かす実行系",
   "private": true,
   "type": "module",
+  "files": [
+    "web",
+    "dist/ttw.wasm"
+  ],
   "devDependencies": {
     "@turbowarp/scratch-render-fonts": "^1.0.0",
     "@turbowarp/scratch-storage": "github:TurboWarp/scratch-storage#develop",

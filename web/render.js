@@ -271,6 +271,12 @@ export class Renderer {
         }
         flush(from, n);
     }
+    /** ペン画面を丸ごと置き換える。u8: penRead と同じ並びの W×H×4 */
+    penWrite (u8) {
+        const gl = this.gl;
+        gl.bindTexture(gl.TEXTURE_2D, this.penTex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8);
+    }
     penRead (u8, ptr) { const gl = this.gl; this.toPen(); gl.readPixels(0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
 
     // --- 画面 ---

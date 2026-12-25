@@ -6,6 +6,7 @@ macro_rules! is { ($r:expr, $($n:literal)|+) => {{ let r = $r as u32; $(r == rid
 
 mod codegen;
 mod draw;
+mod host;
 mod ir;
 mod json;
 mod list;

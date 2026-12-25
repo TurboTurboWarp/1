@@ -519,9 +519,12 @@ fn by_name(n: &str) -> Option<*mut Target> {
 
 // ---- GC ----
 
+static mut GCS: u32 = 0;
+pub fn gc_count() -> u32 { unsafe { GCS } }
 #[no_mangle]
 pub extern "C" fn gc() {
     let r = rt();
+    unsafe { GCS = GCS.wrapping_add(1) }
     unsafe {
         for &t in r.targets.iter().chain(&r.dead) {
             for &(off, list, ty) in &r.sprites[(*t).sprite as usize].vars {
@@ -614,6 +617,14 @@ ex! {
         r.stuck += 1;
         if r.stuck == 100 { r.stuck = 0; return unsafe { js_elapsed(0) > 500.0 } as i32 }
         0
+    }
+    // 終わらないループの見張り (host::guard_loops)。時計を読むのは時々にする
+    watch_loop() {
+        static mut TICKS: u32 = 0;
+        unsafe {
+            TICKS = TICKS.wrapping_add(1);
+            if TICKS & 1023 == 0 && js_elapsed(0) > crate::host::LOOP_LIMIT { core::arch::wasm32::unreachable() }
+        }
     }
     // ワープ中の待ち。TurboWarp は500ms空回りしてから抜けるので、この周で今のステップを終える
     stuck() { rt().over = true }
@@ -928,19 +939,24 @@ extern "C" fn on_mouse(x: f64, y: f64, down: u32, inside: u32) {
         if t.dragging { if down == 0 { t.dragging = false } else { drag(t, x, y) } }
     }
     if was == (down != 0) || inside == 0 { return }
-    let (px, py) = (x.floor(), y.ceil());
-    let mut hit = r.stage;
-    for &d in r.draw_order.iter().rev() {
-        if d & 1 == 1 { continue }
-        let t = tg(d as u32);
-        if t.visible != 0 && t.effects[6] < 100.0 && fast_bounds(t).hits(&Rect { l: px, r: px, b: py, t: py }) && prepare(t).touch(px, py) { hit = t; break }
-    }
+    let hit = pick_target(x, y);
     let t = tg(hit as u32);
     if t.draggable && down != 0 { t.dragging = true }
     if t.draggable != (down != 0) {
         start_hats(true, Some(hit), |s| matches!(s.kind, HatKind::Click));
         start_hats(true, Some(hit), |s| matches!(s.kind, HatKind::StageClick));
     }
+}
+/// その位置に見えている一番手前のスプライト (無ければステージ)
+pub fn pick_target(x: f64, y: f64) -> *mut Target {
+    let r = rt();
+    let (px, py) = (x.floor(), y.ceil());
+    for &d in r.draw_order.iter().rev() {
+        if d & 1 == 1 { continue }
+        let t = tg(d as u32);
+        if t.visible != 0 && t.effects[6] < 100.0 && fast_bounds(t).hits(&Rect { l: px, r: px, b: py, t: py }) && prepare(t).touch(px, py) { return t }
+    }
+    r.stage
 }
 fn drag(t: &mut Target, x: f64, y: f64) { t.dragging = false; let p = t.pen.down; t.pen.down = false; set_xy(t, x, y); t.pen.down = p; t.dragging = true }
 

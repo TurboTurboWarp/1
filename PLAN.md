@@ -60,6 +60,11 @@ NaN でなければ途中に文字列も NaN も無かったことが保証さ�
 - `src/ints.rs` 整数化: 最内ループの変数を i64 で持ち、範囲を外れたら小数版のループへ移る
 - `web/render.js` スタンプの一括描画。色を判定に使う作品では1件ずつ描く (画素を TurboWarp と揃えるため)
 
+## scratch-gui への組み込み
+- TurboTurboWarp/scratch-gui が npm の依存 (`github:TurboTurboWarp/1#main`) として `web/` と `dist/ttw.wasm` を取り込む。**Rust を変えたら `./build.sh` を実行し `dist/ttw.wasm` もコミットする**
+- `src/host.rs` + `web/host.js`: 状態の写し取り・外からの変更・ループの見張り。`state()` の並びと `STATE`、対応ブロックと `SUPPORTED` は手で揃える
+- 編集・保存は scratch-vm が担い、緑の旗からの実行と描画を ttw が担う。つなぐ側は scratch-gui の `src/lib/ttw/`
+
 ## 未完了
 - 再利用が効かない主因は「描いた印にフレーム番号を書く」作り (約18件)。印が等しいかだけに使われると証明できれば救える
 - 対象外の7件: 取得不可(404) 1368517951 1369908246 1379340903 / sb・sb2形式 115735599 149793697 196070469 72880262

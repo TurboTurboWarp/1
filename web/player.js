@@ -1,8 +1,10 @@
 // プロジェクト1つの実行環境: レンダラ・入力・音声と wasm をつなぐ
 import {Core} from './core.js';
 import {Renderer} from './render.js';
-import {loadCostume, loadSound} from './assets.js';
+import {loadCostume, loadSound, useSvg} from './assets.js';
 import {rehearse} from './rehearse.js';
+
+useSvg(() => import('../dist/svg.js'));
 
 export class Player {
     /**
