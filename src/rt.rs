@@ -42,6 +42,8 @@ pub struct Sprite {
     pub vars: Vec<(u32, bool, u32)>, pub bytes: u32, pub nedge: u32,
     /// 解放されない文字列 → 同名コスチュームの番号 (-1: なし)
     pub by_name: std::collections::HashMap<V, i32, crate::codegen::Fx>,
+    /// コスチュームを名前の中身で引く表。大きさは2の累乗で、-1 は空き。初めて引くときに作る
+    pub names: Vec<i32>,
 }
 #[derive(Clone)]
 pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, /// 線に付ける [太さ, -, 色 (8ビットずつの RGB), 不透明度]
@@ -1037,11 +1039,40 @@ fn costume(t: &mut Target, i: f64) {
     visual(t);
 }
 fn is_white(v: V) -> bool { let s = to_string(v); s.chars().all(|c| c.is_whitespace() || c == '\u{feff}') }
+/// 名前の合うコスチュームのうち最初のもの。千枚を超える作品もあるので、多ければ表で引く
+fn costume_named(sp: &mut Sprite, v: V) -> i32 {
+    let l = &sp.costumes;
+    if l.len() < 8 { return l.iter().position(|c| same(c.key, v)).map_or(-1, |i| i as i32) }
+    let slot = |v: V, mask: usize| -> usize {
+        let mut tmp = Tmp::new();
+        let c = view(v, &mut tmp);
+        let h = (0..c.len().min(64)).fold(c.len() as u32, |h, i| (h.rotate_left(5) ^ c.at(i) as u32).wrapping_mul(0x9E37_79B1));
+        (h >> 7) as usize & mask
+    };
+    if sp.names.is_empty() {
+        let n = (l.len() * 2).next_power_of_two();
+        sp.names = vec![-1; n];
+        for (i, c) in l.iter().enumerate() {
+            let mut k = slot(c.key, n - 1);
+            // 同じ名前なら先のものを残す
+            while sp.names[k] >= 0 && !same(l[sp.names[k] as usize].key, c.key) { k = (k + 1) & (n - 1) }
+            if sp.names[k] < 0 { sp.names[k] = i as i32 }
+        }
+    }
+    let mask = sp.names.len() - 1;
+    let mut k = slot(v, mask);
+    loop {
+        let i = sp.names[k];
+        if i < 0 || same(l[i as usize].key, v) { return i }
+        k = (k + 1) & mask;
+    }
+}
 fn pick(t: &mut Target, v: V, next: &str, prev: &str) -> bool {
     if is_num(v) { let n = f(v); costume(t, n - 1.0); return true }
     let sp = &mut rt().sprites[t.sprite as usize];
-    let find = |l: &[Costume]| l.iter().position(|c| same(c.key, v)).map_or(-1, |i| i as i32);
-    let i = if stable(v) { *sp.by_name.entry(v).or_insert_with(|| find(&sp.costumes)) } else { find(&sp.costumes) };
+    let i = if !stable(v) { costume_named(sp, v) } else {
+        match sp.by_name.get(&v) { Some(&i) => i, None => { let i = costume_named(sp, v); sp.by_name.insert(v, i); i } }
+    };
     if i >= 0 { costume(t, i as f64); return true }
     let n = to_string(v);
     if n == next { let c = t.costume as f64; costume(t, c + 1.0) }

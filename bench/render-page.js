@@ -6,7 +6,8 @@ import {Core} from '../web/core.js';
 import {Renderer} from '../web/render.js';
 
 const now = () => performance.now();
-const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; document.body.append(c); return c; };
+// ページを合成する時間が混ざらないよう、表示はしない
+const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; c.style.display = 'none'; document.body.append(c); return c; };
 /** GPU の処理が全部終わるまで待つ */
 const px = new Uint8Array(4);
 const sync = gl => { gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); };
@@ -33,11 +34,17 @@ const measure = async (from, to, gl, play) => {
     }
     return {main, wall, drawn};
 };
-/** 待たずに続けて描く。画面に出すときと同じく、描いたフレームごとに命令を送り出す */
+/**
+ * 待たずに続けて描く。画面に出すときと同じく、描いたフレームごとに命令を送り出す。
+ * 実際の再生では毎フレーム戻るイベントループにも、ときどき戻る。戻らないと、GPU への問い合わせの結果がいつまでも届かない
+ */
 const stream = async (from, to, gl, play) => {
     sync(gl); spin(20);
     const t0 = now();
-    for (let f = from; f < to; f++) if (play(f)) gl.flush();
+    for (let f = from; f < to; f++) {
+        if (play(f)) gl.flush();
+        if (f % 60 === 59) await rest();
+    }
     sync(gl);
     return now() - t0;
 };

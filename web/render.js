@@ -169,10 +169,8 @@ const IDLE = 60;
 const BROAD = 50000;
 /** 1度に調べる絵の数 */
 const LOOK = 16;
-/** 画面に直に描く線の数の上限。多いと、切り替えを省ける分より調べる手間の方が大きい */
-const DIRECT = 5000;
-/** 不透明度がこれより低いものをこの数より多く重ねるなら、直には描かない。誤差が溜まって、ペン画面を通した絵と色がずれる */
-const THIN = .25, THINS = 32;
+/** 不透明度が THIN より低いものが DEEP 枚より多く重なるなら、直には描かない。丸めの誤差が溜まって、ペン画面を通した絵と色がずれる */
+const THIN = .25, DEEP = 8;
 /** 描き足しを溜める上限: 命令の数と、手間を画素の数に直したもの */
 const PILE = 8, PILED = 400000;
 const CLEAR = new Float32Array(4), WHITE = new Float32Array([1, 1, 1, 1]);
@@ -273,7 +271,9 @@ export class Renderer {
         this.onPen = false;
         // defer: ペン画面は queue を描いたものになるはずだが、まだ描いていない
         // steady: 「全消しから描き直して画面に出す」が続いた回数 / begun: 前に画面に出した後で全消しした
-        this.queue = []; this.defer = this.begun = this.blank = false; this.steady = this.piled = this.thin = 0;
+        this.queue = []; this.defer = this.begun = this.blank = false; this.steady = this.piled = 0;
+        // 薄いものの数・面積の合計・囲む四角
+        this.thin = new Float64Array(6);
         // rough: この回までは直に描かない
         this.rough = -1;
         this.setPen(0);
@@ -513,7 +513,7 @@ export class Renderer {
     penClear () {
         this.begun = true;
         this.queue.length = 0;
-        this.blank = this.defer = this.steady > 3 && !this.exact && this.clock > this.rough && this.fits() > 0; this.piled = this.thin = 0;
+        this.blank = this.defer = this.steady > 3 && !this.exact && this.clock > this.rough && this.fits() > 0; this.piled = 0; this.thin.fill(0);
         if (this.defer) { this.penStale = true; return; }
         this.toPen(); this.gl.clearBufferfv(this.gl.COLOR, 0, CLEAR);
     }
@@ -526,7 +526,7 @@ export class Renderer {
         this.toPen(); this.penStale = stale;
         if (this.blank) { this.steady = 0; this.gl.clearBufferfv(this.gl.COLOR, 0, CLEAR); }
         for (const c of this.queue) this.perform(c, 1);
-        this.queue.length = this.thin = 0;
+        this.queue.length = 0; this.thin.fill(0);
     }
     /** 描き始める。全消しせずに描き足すなら、少しだけ溜める (溜めたものは毎フレーム描くことになる)。cost: 描く手間を画素の数に直したもの */
     penStart (cost) {
@@ -572,25 +572,40 @@ export class Renderer {
     /** これから描く線を、画面に直に描いてよいか調べる */
     weigh (f32, at, n) {
         const zoom = this.fits(), more = !this.begun, end = at + n * 8;
-        // 描き足すときと、拡大して描くときは、塗る画素の数も効く
-        const area = more || zoom > 1 ? (this.penK * zoom) ** 2 : 0;
-        let cost = n * (more ? 400 : area ? 250 : PILED / DIRECT);
-        for (let j = at; j < end && cost <= PILED; j += 8) {
-            const a = f32[j + 7];
-            if (a < THIN && a > 0 && ++this.thin > THINS) { this.rough = this.clock + 300; cost = Infinity; }
-            if (area) cost += (Math.abs(f32[j + 2]) + Math.abs(f32[j + 3]) + f32[j + 4]) * f32[j + 4] * area;
+        // 描き足すときと、拡大して描くときは、塗る画素の数も効く。それ以外は薄い線を探すだけなので、多ければ間引く
+        const area = more || zoom > 1 ? (this.penK * zoom) ** 2 : 0, skip = area ? 1 : 1 + (n >> 10);
+        let cost = area ? n * (more ? 400 : 250) : 0;
+        for (let j = at; j < end && cost <= PILED; j += 8 * skip) {
+            const a = f32[j + 7], w = f32[j + 4];
+            if (a < THIN && a > 0) {
+                const x = f32[j], y = f32[j + 1], u = f32[j + 2], v = f32[j + 3], e = w / 2;
+                if (this.faint(Math.min(x, x + u) - e, Math.max(x, x + u) + e, Math.min(y, y + v) - e, Math.max(y, y + v) + e, (Math.sqrt(u * u + v * v) + w) * w * skip)) cost = Infinity;
+            }
+            if (area) cost += (Math.abs(f32[j + 2]) + Math.abs(f32[j + 3]) + w) * w * area;
         }
         if (more) this.penStart(cost); else if ((this.piled += cost) > PILED) this.paint();
+    }
+    /** 薄いものを数える。重なりすぎているなら、しばらく直には描かない */
+    faint (l, r, b, t, area) {
+        const q = this.thin;
+        if (!q[0]++) { q[2] = l; q[3] = r; q[4] = b; q[5] = t; }
+        else { if (l < q[2]) q[2] = l; if (r > q[3]) q[3] = r; if (b < q[4]) q[4] = b; if (t > q[5]) q[5] = t; }
+        q[1] += area;
+        const room = (q[3] - q[2]) * (q[5] - q[4]);
+        // 点のように小さいものはずれても見えない
+        if (q[0] <= DEEP || room < 100 || q[1] <= DEEP * room) return false;
+        this.rough = this.clock + 300;
+        return true;
     }
     /** f32[i..] から STAMP 個ずつ n 件 */
     penStamps (f32, i, n) {
         let area = 0;
         for (let k = 0, j = i + 20; k < n; k++, j += STAMP) {
-            area += (f32[j + 1] - f32[j]) * (f32[j + 3] - f32[j + 2]);
-            if (f32[j - 18] & 64 && f32[j - 4] < THIN && f32[j - 4] > 0) this.thin++;
+            const s = (f32[j + 1] - f32[j]) * (f32[j + 3] - f32[j + 2]);
+            area += s;
+            if (f32[j - 18] & 64 && f32[j - 4] < THIN && f32[j - 4] > 0) this.faint(f32[j], f32[j + 1], f32[j + 2], f32[j + 3], s);
         }
         area *= this.penK * this.penK;
-        if (this.thin > THINS) this.rough = this.clock + 300;
         // 拡大して描くのは線だけ
         const never = this.clock <= this.rough || this.fits() > 1;
         if (!this.begun) this.penStart(never ? Infinity : area + n * 30000); else if (never && this.defer) this.paint();
