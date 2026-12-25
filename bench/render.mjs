@@ -7,8 +7,8 @@ const frames = arg('frames', 120), budget = arg('budget', 4000), scale = arg('sc
 const {base, close} = await serve();
 let browser = await launch();
 // 位置 (updateDrawablePosition)・その他の状態 (向き・大きさ・コスチューム・効果) を描画用に控える時間 (ns)。
-// その処理を抜いたビルドとの差は、位置 0.25、その他 0.1〜0.7 だった
-const MOVE = .3, STATE = .7;
+// その処理を抜いたビルドとの差は、位置が 0.1 未満 (測れない)、向きと大きさが 0.6、コスチュームと効果が 0.2 だった
+const MOVE = .1, STATE = .7;
 const LIMIT = {1236379243: 60, 1201938491: 60};
 
 const gpuCpu = async cdp => { const {processInfo} = await cdp.send('SystemInfo.getProcessInfo'); return processInfo.find(p => p.type === 'GPU').cpuTime * 1000; };

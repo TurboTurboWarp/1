@@ -189,7 +189,7 @@ export class Renderer {
         this.units = Array(UNITS).fill(null); this.nears = Array(UNITS).fill(-1); this.used = Array(UNITS).fill(0); this.batch = 1;
         // 前回描いた内容。種類は kinds に置き、種類の欄にはユニットの番号が入る
         this.last = new Float32Array(ITEM * 32); this.kinds = new Uint8Array(32); this.count = 0; this.size = [0, 0];
-        this.stale = true;
+        this.stale = this.penStale = true;
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         this.onPen = false;
@@ -337,7 +337,7 @@ export class Renderer {
         return true;
     }
     toPen () {
-        this.stale = true;
+        this.penStale = true;
         if (this.onPen) return;
         this.onPen = true;
         const gl = this.gl;
@@ -458,8 +458,8 @@ export class Renderer {
             gl.bindFramebuffer(gl.FRAMEBUFFER, c.fb); this.onPen = false;
             gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, c.rb);
         }
-        const stale = this.stale;
-        this.toPen(); this.stale = stale;
+        const stale = this.penStale;
+        this.toPen(); this.penStale = stale;
         gl.activeTexture(gl.TEXTURE0 + SPARE);
         gl.bindTexture(gl.TEXTURE_2D, this.spare = c.tex);
         gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.penW, this.penH);
@@ -483,24 +483,50 @@ export class Renderer {
     /** ペン画面を丸ごと置き換える。u8: penRead と同じ並びの penW×penH×4 */
     penWrite (u8) {
         const gl = this.gl;
-        this.stale = true;
+        this.penStale = true;
         gl.activeTexture(gl.TEXTURE0 + SPARE);
         gl.bindTexture(gl.TEXTURE_2D, this.spare = this.penTex);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.penW, this.penH, gl.RGBA, gl.UNSIGNED_BYTE, u8);
     }
-    penRead (u8, ptr) { const gl = this.gl, stale = this.stale; this.toPen(); this.stale = stale; gl.readPixels(0, 0, this.penW, this.penH, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
+    penRead (u8, ptr) { const gl = this.gl, stale = this.penStale; this.toPen(); this.penStale = stale; gl.readPixels(0, 0, this.penW, this.penH, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
 
     // --- 画面 ---
 
+    /** 画面全体を覆う不透明な絵のうち、最も手前のものの番号 (無ければ 0)。それより奥は見えない */
+    cover (f32, at, count, scale) {
+        const w = this.W / 2 - 1e-3, h = this.H / 2 - 1e-3;
+        let n = count - 1;
+        for (let j = at + n * ITEM; n > 0; n--, j -= ITEM) {
+            // 大きさ・位置・傾き (向き90度でも 1e-14 ほどの誤差がある)・種類・効果。大きさで大半が外れる
+            if (!(Math.abs(f32[j + 4]) / 2 - Math.abs(f32[j + 8]) >= w && Math.abs(f32[j + 7]) / 2 - Math.abs(f32[j + 9]) >= h)) continue;
+            if (Math.abs(f32[j + 5]) < 1e-3 && Math.abs(f32[j + 6]) < 1e-3 && f32[j] === 0 && f32[j + 2] === 0 && this.solid(this._skins[f32[j + 1]], f32[j + 19] * scale)) break;
+        }
+        if (n <= 0) return 0;
+        // 絵にする順番は変えない (src/rt.rs の emit)
+        for (let i = 0, j = at; i < n; i++, j += ITEM) if (f32[j] === 0) { const s = this._skins[f32[j + 1]]; if (s.svg) this.skinTexture(s, f32[j + 19] * scale); }
+        return n;
+    }
+    /** どの画素も不透明か。しばらく使われ続けた絵だけを調べる */
+    solid (skin, scale) {
+        const t = this.skinTexture(skin, scale);
+        if (!t || t.solid !== undefined) return !!t && t.solid;
+        if ((t.seen = (t.seen || 0) + 1) < 20) return false;
+        const px = this.pixels(skin, skin.svg ? 2 ** (Math.max(Math.ceil(Math.log2(Math.min(scale / 100, skin.max))) + 8, 0) - 8) : 1);
+        const u = new Uint32Array(px.data.buffer);
+        let i = 0;
+        while (i < u.length && u[i] >>> 24 === 255) i++;
+        return t.solid = i === u.length;
+    }
     /**
      * 描画リスト (src/rt.rs の list) を描く。前回と同じ絵になるなら何もしない
      * @returns {boolean} 描いたか
      */
     draw (f32, ptr, count) {
-        const at = ptr >>> 2, {width, height} = this.canvas, size = this.size;
+        const {width, height} = this.canvas, size = this.size, top = this.cover(f32, ptr >>> 2, count, width / this.W), at = (ptr >>> 2) + top * ITEM;
+        count -= top;
         if (this.kinds.length < count) { this.last = new Float32Array(ITEM * count * 2); this.kinds = new Uint8Array(count * 2); this.stale = true; }
         const last = this.last, kinds = this.kinds;
-        let same = !this.stale && count === this.count && width === size[0] && height === size[1], fx = 0;
+        let same = !this.stale && count === this.count && width === size[0] && height === size[1], fx = 0, pen = false;
         for (let n = 0, i = 0, j = at; n < count; n++, i += ITEM, j += ITEM) {
             if (kinds[n] !== f32[j]) { kinds[n] = f32[j]; same = false; }
             for (let k = 1; k < ITEM; k++) {
@@ -509,9 +535,11 @@ export class Renderer {
                 if (w !== v && (w === w || v === v)) { last[i + k] = v; same = false; }
             }
             if (last[i + 2]) fx = 1;
+            if (kinds[n] === 1) pen = true;
         }
-        if (same) return false;
-        this.stale = false; this.count = count; size[0] = width; size[1] = height;
+        // ペン画面が隠れているなら、変わっていてもよい
+        if (same && !(pen && this.penStale)) return false;
+        this.stale = false; if (pen) this.penStale = false; this.count = count; size[0] = width; size[1] = height;
         const gl = this.gl, scale = width / this.W;
         const tex = (n, i) => (kinds[n] === 1 ? this.penTex : kinds[n] ? this.bubbles.get(last[i + 1])?.tex : this.skinTexture(this._skins[last[i + 1]], last[i + 19] * scale));
         this.toScreen();
