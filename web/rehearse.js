@@ -15,13 +15,13 @@ export const rehearse = (core, json, skins, ms) => new Promise(done => {
     const timer = setTimeout(() => end(false), ms + 300);
     w.onmessage = e => end(e.data);
     w.onerror = () => end(false);
-    w.postMessage({rt: core.rtModule, program: core.module, code: core.code.length, json, skins: skins.map(s => [s.w, s.h, s.cx, s.cy, s.svg ? 1 : 0, s.max]), ms});
+    w.postMessage({rt: core.rtModule, program: core.module, code: core.code.length, json, guard: core.guard, skins: skins.map(s => [s.w, s.h, s.cx, s.cy, s.svg ? 1 : 0, s.max]), ms});
 });
 
-const run = async ({rt: module, program, code, json, skins, ms}) => {
+const run = async ({rt: module, program, code, json, guard, skins, ms}) => {
     const end = performance.now() + ms;
     let now = Date.now(), ticks = 0, begun = 0;
-    const c = await Core.load(module, json, {js_now: () => now, js_elapsed: s => (s ? (ticks = 0, begun = performance.now(), 0) : Math.max(ticks++, performance.now() - begun))}, program);
+    const c = await Core.load(module, json, {guard, js_now: () => now, js_elapsed: s => (s ? (ticks = 0, begun = performance.now(), 0) : Math.max(ticks++, performance.now() - begun))}, program);
     if (c.code.length !== code) return false; // 番地が違う恐れがある
     skins.forEach((s, i) => c.rt.set_skin(i, ...s));
     c.rt.ready();

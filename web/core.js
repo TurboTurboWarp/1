@@ -16,6 +16,7 @@ export class Core {
     static async load (module, json, host, program) {
         const c = new Core();
         c.rtModule = module;
+        c.guard = host.guard || 0;
         const t0 = performance.now(), marks = [];
         c.rt = (await WebAssembly.instantiate(module, {env: {...noopHost, js_mark: i => { marks[i] = performance.now(); }, ...host}, math: Math})).exports;
         c.memory = c.rt.memory;

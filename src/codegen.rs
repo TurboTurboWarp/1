@@ -1715,7 +1715,13 @@ impl G<'_, '_> {
     }
     fn backedge(&mut self, b: Block, c: Option<Eid>) {
         if unsafe { crate::DEBUG_LOOPS } { self.call(rid!("is_stuck")); self.open(o::IF, VOID); self.op(0); self.end() }
-        if unsafe { crate::host::LOOP_LIMIT } > 0.0 { self.call(rid!("watch_loop")) }
+        if unsafe { crate::host::LOOP_LIMIT } > 0.0 {
+            // 毎周の関数呼び出しは小さなループには重いので、数えるところまではここに書く
+            let (at, n) = (&raw const crate::host::LOOP_TICKS as u32, self.li());
+            self.ic(0); self.ic(0); self.iload(at); self.ic(1); self.op(o::I_ADD); self.tee(n); self.istore(at);
+            self.get(n); self.ic(1023); self.op(o::I_AND); self.op(o::I_EQZ);
+            self.open(o::IF, VOID); self.call(rid!("watch_loop")); self.end();
+        }
         if self.block_allocs(b) || c.map_or(false, |c| self.ex_allocs(c)) { self.gc_check() }
     }
     fn ex_allocs(&self, e: Eid) -> bool {

@@ -172,6 +172,7 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse}) => {
     const {rt} = p;
     FRAME = 1000 / p.core.info.fps;
     canvas.width = p.width; canvas.height = p.height;
+    p.fitPen();
     if (window.memoRange) rt.memo_range(...window.memoRange);
     if (window.memoCheck) rt.memo_check(1);
     rt.seed(1, 2, 3, 4);

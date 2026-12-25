@@ -99,10 +99,20 @@ extern "C" fn pick_at(x: f64, y: f64) -> u32 { pick_target(x, y) as u32 }
 /// ペン画面の画素を外から書き換えたときに呼ぶ
 #[no_mangle]
 extern "C" fn pen_touched() { add_flags(true, true) }
+/// 高品質ペン: ペン画面の画素数が変わったときに呼ぶ
+#[no_mangle]
+extern "C" fn pen_resize(w: u32, h: u32) {
+    let p = &mut rt().pen_skin;
+    if p.iw == w as i32 && p.ih == h as i32 { return }
+    if p.px != 0 { free(p.px, (p.iw * p.ih * 4) as u32); p.px = 0 }
+    p.iw = w as i32; p.ih = h as i32;
+    if rt().pen_used { add_flags(false, true) }
+}
 #[no_mangle]
 extern "C" fn clone_count() -> u32 { let r = rt(); r.targets.iter().filter(|&&t| unsafe { !(*t).original }).count() as u32 }
 
 pub static mut LOOP_LIMIT: f64 = 0.0;
+pub static mut LOOP_TICKS: u32 = 0;
 /// compile の前に呼ぶ。1ステップが ms を超えても終わらないループがあれば trap する (0: 見張らない)
 #[no_mangle]
 extern "C" fn guard_loops(ms: f64) { unsafe { LOOP_LIMIT = ms } }

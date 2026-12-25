@@ -57,7 +57,11 @@ pub struct Target {
     pub sprite: u32, pub style: u8, pub stage: bool, pub original: bool, pub draggable: bool, pub dragging: bool,
     pub effects: [f64; 7], pub pen: Pen, pub draw: Draw, pub bubble: Bubble,
     pub edge: Vec<u8>, pub threads: Vec<(u32, Th)>, pub pitch: f64, pub pan: f64, pub inst: f64, pub id: u32,
+    pub from: Option<Origin>,
 }
+/// フレーム補間の出発点 (フレームの始めの見た目)
+#[derive(Clone, Copy)]
+pub struct Origin { x: f64, y: f64, dir: f64, scale: [f32; 2], costume: i32, ghost: f64 }
 pub const VARS: u32 = (std::mem::size_of::<Target>() as u32 + 15) & !15;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -136,7 +140,7 @@ pub fn new_target(sprite: u32) -> *mut Target {
             x: 0.0, y: 0.0, dir: 90.0, size: 100.0, volume: 100.0, costume: 0, visible: 1, sprite, style: 0, stage: sprite == 0, original: true, draggable: false, dragging: false,
             effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, rgba: [0.0, 0.0, 1.0, 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0] },
             draw: Draw::new(), bubble: Bubble { text: EMPTY, think: false, right: true, w: 0.0, h: 0.0, x: 0.0, y: 0.0, shown: false, usage: 0 },
-            edge: vec![0; s.nedge as usize], threads: Vec::new(), pitch: 0.0, pan: 0.0, inst: 0.0, id: r.next_id,
+            edge: vec![0; s.nedge as usize], threads: Vec::new(), pitch: 0.0, pan: 0.0, inst: 0.0, id: r.next_id, from: None,
         });
         r.next_id += 1;
         for &(off, list, _) in &s.vars { if list { *((p as u32 + off) as *mut List) = List::EMPTY } }
@@ -618,14 +622,8 @@ ex! {
         if r.stuck == 100 { r.stuck = 0; return unsafe { js_elapsed(0) > 500.0 } as i32 }
         0
     }
-    // 終わらないループの見張り (host::guard_loops)。時計を読むのは時々にする
-    watch_loop() {
-        static mut TICKS: u32 = 0;
-        unsafe {
-            TICKS = TICKS.wrapping_add(1);
-            if TICKS & 1023 == 0 && js_elapsed(0) > crate::host::LOOP_LIMIT { core::arch::wasm32::unreachable() }
-        }
-    }
+    // 終わらないループの見張り (host::guard_loops)。生成コードが 1024 周に1回呼ぶ
+    watch_loop() { unsafe { if js_elapsed(0) > crate::host::LOOP_LIMIT { core::arch::wasm32::unreachable() } } }
     // ワープ中の待ち。TurboWarp は500ms空回りしてから抜けるので、この周で今のステップを終える
     stuck() { rt().over = true }
     cloud(v: u32) { unsafe { js_cloud(v) } }
@@ -1196,7 +1194,8 @@ ex! {
         note_stamp(t);
         let b = fast_bounds(t).clamp_stage();
         if b.empty() { return }
-        let b = b.snap();
+        // 高品質ペンでは、ペン画面の解像度に直してから画素に揃える (web/render.js)
+        let b = if r.cfg.hq { b } else { b.snap() };
         flush_lines();
         note_drawn(t);
         emit(t, &mut r.stamps);
@@ -1359,7 +1358,53 @@ fn emit(t: &mut Target, o: &mut Vec<f32>) {
     o.extend([s.w as f32, s.h as f32, t.draw.scale[0].abs().max(t.draw.scale[1].abs())]);
 }
 #[no_mangle]
-extern "C" fn draw_list() -> u32 {
+extern "C" fn draw_list() -> u32 { list(None) }
+/// フレーム補間: 前のフレームからの進み具合 (0〜1) での見た目
+#[no_mangle]
+extern "C" fn draw_list_at(time: f64) -> u32 { list(Some(time)) }
+/// フレーム補間の出発点を覚える。step の前に呼ぶ
+#[no_mangle]
+extern "C" fn begin_frame() {
+    for &p in &rt().targets {
+        let t = tg(p as u32);
+        t.from = if t.visible != 0 && !t.stage { Some(Origin { x: t.x, y: t.y, dir: t.draw.dir, scale: t.draw.scale, costume: t.costume, ghost: t.effects[6] }) } else { None };
+    }
+}
+/// scratch-vm の tw-interpolate.js と同じ判断で途中の見た目を描く。大きな変化は瞬間移動とみなして補間しない
+fn emit_between(t: &mut Target, a: Origin, k: f64, o: &mut Vec<f32>) {
+    let (dx, dy) = (t.x - a.x, t.y - a.y);
+    let d = &t.draw;
+    let keep = (d.pos, d.dir, d.scale, d.m, d.dirty, t.effects[6]);
+    if dx.abs() > 0.1 || dy.abs() > 0.1 {
+        let s = skin_of(t);
+        let b = aabb(&mut t.draw, s);
+        if (dx * dx + dy * dy).sqrt() < (1.5 * ((b.r - b.l) + (b.t - b.b))).max(50.0).min(240.0) {
+            let (x, y) = (a.x + dx * k, a.y + dy * k);
+            t.draw.pos = if rt().cfg.hq { [x as f32, y as f32] } else { [crate::math::round(x) as f32, crate::math::round(y) as f32] };
+        }
+    }
+    let g = t.effects[6] - a.ghost;
+    if g != 0.0 && g.abs() < 25.0 { t.effects[6] += g * k }
+    if a.costume == t.costume {
+        let (d1, d0) = (keep.1, a.dir);
+        if d1 != d0 && (crate::math::fmod(d1, 90.0) != 0.0 || crate::math::fmod(d0, 90.0) != 0.0) {
+            use crate::math::{atan2, mcos, msin};
+            const PI: f64 = std::f64::consts::PI;
+            let (p, q) = (d1 * PI / 180.0, d0 * PI / 180.0);
+            t.draw.dir = atan2(msin(p) * k + msin(q) * (1.0 - k), mcos(p) * k + mcos(q) * (1.0 - k)) * 180.0 / PI;
+        }
+        let c = [keep.2[0] - a.scale[0], keep.2[1] - a.scale[1]];
+        if (0..2).all(|i| keep.2[i].signum() == a.scale[i].signum() && c[i].abs() < 100.0) {
+            for i in 0..2 { t.draw.scale[i] = a.scale[i] + c[i] * k as f32 }
+        }
+    }
+    t.draw.dirty = true;
+    note_drawn(t);
+    emit(t, o);
+    let d = &mut t.draw;
+    (d.pos, d.dir, d.scale, d.m, d.dirty, t.effects[6]) = keep;
+}
+fn list(time: Option<f64>) -> u32 {
     let r = rt();
     let mut o = std::mem::take(&mut r.out);
     o.clear();
@@ -1372,7 +1417,9 @@ extern "C" fn draw_list() -> u32 {
         if d & 1 == 1 {
             o.extend([2.0, t.id as f32, t.bubble.x as f32, t.bubble.y as f32, t.bubble.w as f32, t.bubble.h as f32]);
             o.extend([0.0; 14]);
-        } else if t.visible != 0 { note_drawn(t); emit(t, &mut o) }
+        } else if t.visible != 0 {
+            match (time, t.from) { (Some(k), Some(a)) => emit_between(t, a, k, &mut o), _ => { note_drawn(t); emit(t, &mut o) } }
+        }
     }
     r.out = o;
     r.out.as_ptr() as u32

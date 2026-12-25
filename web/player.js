@@ -24,6 +24,7 @@ export class Player {
         p.width = width; p.height = height; p.pointer = [0, 0];
         const r = p.renderer = new Renderer(canvas, width, height);
         r.exact = c.info.colors;
+        p.fitPen();
         const cache = new Map();
         await Promise.all(costumes.map(async (info, i) => {
             const key = `${info.file} ${info.x} ${info.y} ${info.res}`;
@@ -97,7 +98,15 @@ export class Player {
     /** スタックあふれ等でスレッドが死んでも全体は続ける */
     guard (f) { try { f(); } catch (e) { console.error(e); this.error = e; } }
     step () { this.guard(() => this.rt.step()); }
-    draw () { const at = this.rt.draw_list(); this.renderer.draw(this.core.f32, at, this.rt.draw_count()); }
+    /** 高品質ペンのペン画面を画面の解像度に合わせる */
+    fitPen () {
+        const r = this.renderer, k = this.canvas.width / this.width;
+        if (this.core.info.hq && r.hq !== k && r.setPen(k)) this.rt.pen_resize(r.penW, r.penH);
+    }
+    draw () {
+        this.fitPen();
+        const at = this.rt.draw_list(); this.renderer.draw(this.core.f32, at, this.rt.draw_count());
+    }
     key (name, down) { this.rt.on_key(...this.core.send(name), down ? 1 : 0); }
     mouse (x, y, down) { this.pointer = [x, y]; const w = this.width / 2, h = this.height / 2; this.rt.on_mouse(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)), down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }
     /** 音とWebGLの資源を手放す */

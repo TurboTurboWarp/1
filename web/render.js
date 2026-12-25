@@ -1,11 +1,12 @@
 // WebGL2 レンダラ。描画リストとペン頂点は wasm の線形メモリから直接読む。
 // 精度指定 (mediump) と式の形は scratch-render に合わせる。変えると画素値が±1ずれ、色の当たり判定が変わり得る
-const penVs = (W, H) => `#version 300 es
+const penVs = `#version 300 es
 precision mediump float;
-layout(location=0) in vec2 p; layout(location=1) in vec4 color; layout(location=2) in vec2 tl; layout(location=3) in vec4 pts;
-uniform vec2 stage;
+layout(location=0) in vec2 p; layout(location=1) in vec4 color; layout(location=2) in vec2 tl0; layout(location=3) in vec4 pts0;
+uniform vec2 stage; uniform float k;
 out vec4 vc; out float th; out float len; out vec2 uv;
 void main() {
+  vec2 tl = tl0 * k; vec4 pts = pts0 * k;
   vec2 q = p;
   float r = (tl.x * 0.5) + 1.4142135623730951;
   uv.x = mix(0.0, tl.y + (r * 2.0), p.x) - r;
@@ -82,13 +83,21 @@ const STAMP_VS = (W, H) => `#version 300 es
 precision mediump float;
 layout(location=0) in vec2 p; layout(location=1) in vec2 tc;
 layout(location=2) in vec4 head; layout(location=3) in vec4 m; layout(location=4) in vec2 at; layout(location=5) in vec4 ea; layout(location=6) in vec3 eb; layout(location=7) in vec2 sz; layout(location=8) in vec4 box;
+uniform float k; uniform vec2 size0;
 out vec2 uv; flat out int slot; flat out int bits; flat out float e[7]; flat out vec2 size;
 void main() {
   float l = box.x, r = box.y, b = box.z, t = box.w;
+  vec4 px = vec4(floor(l * k), ceil(r * k), floor(b * k), ceil(t * k));
+  if (k > 0.0) { l = px.x / k; r = px.y / k; b = px.z / k; t = px.w / k; }
   mat4 proj = mat4(2.0 / (r - l), 0, 0, 0, 0, 2.0 / (b - t), 0, 0, 0, 0, -1, 0, (l + r) / (l - r), (t + b) / (t - b), 0, 1);
   mat4 model = mat4(m.x, m.y, 0, 0, m.z, m.w, 0, 0, 0, 0, 1, 0, at, 0, 1);
   vec4 q = proj * model * vec4(p, 0, 1);
   gl_Position = head.x < 0.0 ? vec4(2, 2, 2, 1) : vec4((q.x * (r - l) + (l + r)) / ${W}.0, (q.y * (t - b) - (t + b)) / ${H}.0, 0, 1);
+  // 高品質ペン: 画素に揃えた範囲に描く
+  if (k > 0.0 && head.x >= 0.0) {
+    vec2 at = trunc(size0 / 2.0 + vec2(px.x, -px.w));
+    gl_Position = vec4((at + (q.xy + 1.0) / 2.0 * vec2(px.y - px.x, px.w - px.z)) / floor(size0 + 0.5) * 2.0 - 1.0, 0, 1);
+  }
   uv = tc; slot = int(head.x); bits = int(head.z); size = sz;
   e = float[7](ea.x, ea.y, ea.z, ea.w, eb.x, eb.y, eb.z);
 }`;
@@ -100,12 +109,11 @@ export class Renderer {
         this.canvas = canvas; this.W = W; this.H = H;
         const gl = this.gl = canvas.getContext('webgl2', {alpha: false, antialias: false, depth: false, powerPreference: 'high-performance'});
         if (!gl) throw new Error('WebGL2 が使えません');
-        this.pen = this.program(penVs(W, H), PEN_FS);
+        this.pen = this.program(penVs, PEN_FS);
         this.sprite = this.program(VS, FS);
         const u = this.u = {};
         for (const n of ['proj', 'model', 'bits', 'e', 'size']) u[n] = gl.getUniformLocation(this.sprite, n);
-        gl.useProgram(this.pen);
-        gl.uniform2f(gl.getUniformLocation(this.pen, 'stage'), W, H);
+        this.penU = ['stage', 'k'].map(n => gl.getUniformLocation(this.pen, n));
         const quad = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, quad);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
@@ -129,6 +137,7 @@ export class Renderer {
         });
         this.stamp = this.program(STAMP_VS(W, H), STAMP_FS);
         gl.useProgram(this.stamp);
+        this.stampU = ['k', 'size0'].map(n => gl.getUniformLocation(this.stamp, n));
         gl.uniform1iv(gl.getUniformLocation(this.stamp, 's'), Int32Array.from({length: SLOTS}, (_, i) => i));
         this.stampVao = gl.createVertexArray();
         gl.bindVertexArray(this.stampVao);
@@ -140,10 +149,7 @@ export class Renderer {
         [[2, 4, 0], [3, 4, 4], [4, 2, 8], [5, 4, 10], [6, 3, 14], [7, 2, 17], [8, 4, 20]].forEach(([l, n, o]) => {
             gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, n, gl.FLOAT, false, 96, o * 4); gl.vertexAttribDivisor(l, 1);
         });
-        this.penTex = this.texture(null, W, H);
-        this.penFb = gl.createFramebuffer();
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.penTex, 0);
+        this.setPen(0);
         this.samplers = [gl.LINEAR, gl.NEAREST].map(f => {
             const s = gl.createSampler();
             gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, f); gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, f);
@@ -216,7 +222,30 @@ export class Renderer {
 
     // --- ペン ---
 
-    toPen () { const gl = this.gl; gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb); gl.viewport(0, 0, this.W, this.H); }
+    /**
+     * ペン画面の解像度を変える。描いてあるものは引き伸ばして残す
+     * @param {number} hq 高品質ペン (スタンプを画素に揃えて描く) ならステージに対する倍率。0: 普通のペン
+     * @returns {boolean} 画素数が変わったか (変わったら rt.pen_resize を呼ぶ)
+     */
+    setPen (hq) {
+        const gl = this.gl, k = hq || 1, w = Math.round(this.W * k), h = Math.round(this.H * k);
+        const same = this.penFb && w === this.penW && h === this.penH, old = this.penFb, tex = this.penTex, [ow, oh] = [this.penW, this.penH];
+        this.hq = hq; this.penK = k; this.penW = w; this.penH = h;
+        gl.useProgram(this.pen); gl.uniform2f(this.penU[0], w, h); gl.uniform1f(this.penU[1], k);
+        gl.useProgram(this.stamp); gl.uniform1f(this.stampU[0], hq); gl.uniform2f(this.stampU[1], this.W * k, this.H * k);
+        if (same) return false;
+        this.penTex = this.texture(null, w, h);
+        this.penFb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.penTex, 0);
+        if (old) {
+            gl.bindFramebuffer(gl.READ_FRAMEBUFFER, old);
+            gl.blitFramebuffer(0, 0, ow, oh, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+            gl.deleteFramebuffer(old); gl.deleteTexture(tex);
+        }
+        return true;
+    }
+    toPen () { const gl = this.gl; gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb); gl.viewport(0, 0, this.penW, this.penH); }
     penClear () { this.toPen(); this.gl.clearColor(0, 0, 0, 0); this.gl.clear(this.gl.COLOR_BUFFER_BIT); }
     penLines (f32, ptr, n) {
         const gl = this.gl;
@@ -234,9 +263,11 @@ export class Renderer {
         // 少ないときは転送の手間の方が大きい
         if (this.exact || n < 4) {
             for (let j = i; n--; j += 24) {
-                const l = f32[j + 20], r = f32[j + 21], b = f32[j + 22], t = f32[j + 23];
-                gl.viewport(this.W / 2 + l, this.H / 2 - t, r - l, t - b);
-                this.begin(ortho(l, r, t, b), 1);
+                const k = this.penK;
+                let l = f32[j + 20], r = f32[j + 21], b = f32[j + 22], t = f32[j + 23];
+                if (this.hq) { l = Math.floor(l * k); r = Math.ceil(r * k); b = Math.floor(b * k); t = Math.ceil(t * k); }
+                gl.viewport(this.W / 2 * k + l, this.H / 2 * k - t, r - l, t - b);
+                this.begin(ortho(l / k, r / k, t / k, b / k), k);
                 this.item(f32, j);
             }
             return;
@@ -256,7 +287,7 @@ export class Renderer {
         for (let k = 0, j = i; k < n; k++, j += 24) {
             if (f32[j + 1] !== id || f32[j + 19] !== scale || f32[j + 3] !== near) {
                 id = f32[j + 1]; scale = f32[j + 19]; near = f32[j + 3];
-                const tex = this.skinTexture(this.skins[id], scale);
+                const tex = this.skinTexture(this.skins[id], scale * this.penK);
                 slot = -1;
                 if (tex) {
                     slot = texs.indexOf(tex);
@@ -271,13 +302,13 @@ export class Renderer {
         }
         flush(from, n);
     }
-    /** ペン画面を丸ごと置き換える。u8: penRead と同じ並びの W×H×4 */
+    /** ペン画面を丸ごと置き換える。u8: penRead と同じ並びの penW×penH×4 */
     penWrite (u8) {
         const gl = this.gl;
         gl.bindTexture(gl.TEXTURE_2D, this.penTex);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.penW, this.penH, gl.RGBA, gl.UNSIGNED_BYTE, u8);
     }
-    penRead (u8, ptr) { const gl = this.gl; this.toPen(); gl.readPixels(0, 0, this.W, this.H, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
+    penRead (u8, ptr) { const gl = this.gl; this.toPen(); gl.readPixels(0, 0, this.penW, this.penH, gl.RGBA, gl.UNSIGNED_BYTE, u8, ptr); }
 
     // --- 画面 ---
 
