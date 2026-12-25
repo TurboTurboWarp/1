@@ -42,6 +42,11 @@ const DIFF_FS = `#version 300 es
 precision highp float;
 uniform highp sampler2D s, pen; out vec4 o;
 void main() { ivec2 p = ivec2(gl_FragCoord.xy); if (texelFetch(s, p, 0) == texelFetch(pen, p, 0)) discard; o = vec4(1); }`;
+// 不透明でない画素だけを塗る
+const CLEAR_FS = `#version 300 es
+precision highp float;
+uniform highp sampler2D s; out vec4 o;
+void main() { if (texelFetch(s, ivec2(gl_FragCoord.xy), 0).a == 1.0) discard; o = vec4(1); }`;
 // 行列の掛け順・頂点の並びは scratch-render と同じ (テクセル境界での丸めまで揃える)
 const VS = `#version 300 es
 precision mediump float;
@@ -225,6 +230,7 @@ export class Renderer {
     }
     texture (src, w, h) {
         const gl = this.gl, t = gl.createTexture();
+        t.w = src ? src.width : w; t.h = src ? src.height : h;
         gl.activeTexture(gl.TEXTURE0 + SPARE);
         gl.bindTexture(gl.TEXTURE_2D, this.spare = t);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
@@ -506,16 +512,34 @@ export class Renderer {
         for (let i = 0, j = at; i < n; i++, j += ITEM) if (f32[j] === 0) { const s = this._skins[f32[j + 1]]; if (s.svg) this.skinTexture(s, f32[j + 19] * scale); }
         return n;
     }
-    /** どの画素も不透明か。しばらく使われ続けた絵だけを調べる */
+    /** どの画素も不透明か。しばらく使われ続けた絵だけを GPU に調べさせ、結果は後のフレームで受け取る (待たない) */
     solid (skin, scale) {
-        const t = this.skinTexture(skin, scale);
+        const gl = this.gl, t = this.skinTexture(skin, scale);
         if (!t || t.solid !== undefined) return !!t && t.solid;
+        if (t.query) {
+            if (!gl.getQueryParameter(t.query, gl.QUERY_RESULT_AVAILABLE)) return false;
+            t.solid = !gl.getQueryParameter(t.query, gl.QUERY_RESULT);
+            gl.deleteQuery(t.query); t.query = null;
+            return t.solid;
+        }
+        const s = this.clear ||= this.link(ALL_VS, CLEAR_FS, at => gl.uniform1i(at('s'), SPARE));
         if ((t.seen = (t.seen || 0) + 1) < 20) return false;
-        const px = this.pixels(skin, skin.svg ? 2 ** (Math.max(Math.ceil(Math.log2(Math.min(scale / 100, skin.max))) + 8, 0) - 8) : 1);
-        const u = new Uint32Array(px.data.buffer);
-        let i = 0;
-        while (i < u.length && u[i] >>> 24 === 255) i++;
-        return t.solid = i === u.length;
+        if (this.parallel && s.init && !gl.getProgramParameter(s.p, this.parallel.COMPLETION_STATUS_KHR)) return false;
+        const fb = gl.createFramebuffer(), rb = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.R8, t.w, t.h);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb); this.onPen = false;
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
+        gl.viewport(0, 0, t.w, t.h);
+        this.use(s);
+        gl.activeTexture(gl.TEXTURE0 + SPARE);
+        gl.bindTexture(gl.TEXTURE_2D, this.spare = t);
+        gl.bindVertexArray(this.quadVao);
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED, t.query = gl.createQuery());
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.endQuery(gl.ANY_SAMPLES_PASSED);
+        gl.deleteFramebuffer(fb); gl.deleteRenderbuffer(rb);
+        return false;
     }
     /**
      * 描画リスト (src/rt.rs の list) を描く。前回と同じ絵になるなら何もしない
