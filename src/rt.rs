@@ -7,6 +7,7 @@ use crate::value::*;
 use std::alloc::Layout;
 use std::cell::{RefCell, UnsafeCell};
 use std::rc::Rc;
+use std::arch::wasm32::*;
 
 #[link(wasm_import_module = "env")]
 extern "C" {
@@ -15,10 +16,6 @@ extern "C" {
     fn js_elapsed(start: u32) -> f64;
     pub fn js_load_skin(skin: u32, scale: f64, dim: u32) -> u32;
     pub fn js_pen_read(ptr: u32);
-    fn js_pen_lines(ptr: u32, n: u32);
-    fn js_pen_clear();
-    /// items: draw list と同じ形式の20個の数に、描く範囲 (左 右 下 上) を足した STAMP_LEN 個ずつ
-    fn js_pen_stamps(items: u32, n: u32);
     fn js_play(sound: u32, target: u32, volume: f64, pitch: f64, pan: f64) -> f64;
     fn js_sound(cmd: u32, target: u32, volume: f64, pitch: f64, pan: f64);
     fn js_note(kind: u32, a: f64, b: f64, volume: f64, inst: f64);
@@ -47,7 +44,11 @@ pub struct Sprite {
     pub by_name: std::collections::HashMap<V, i32, crate::codegen::Fx>,
 }
 #[derive(Clone)]
-pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, pub rgba: [f32; 4], pub size: f64, pub c4: [f64; 4] }
+pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, pub rgba: [f32; 4], pub size: f64, pub c4: [f64; 4], pub edge: f64 }
+impl Pen {
+    /// 太さ1と3の線は、画素の真ん中を通す (edge: ずらす量)
+    fn resize(&mut self, n: f64) { self.size = pen_clamp(n); self.edge = if self.size == 1.0 || self.size == 3.0 { 0.5 } else { 0.0 } }
+}
 pub struct Bubble { pub text: V, pub think: bool, pub right: bool, pub w: f64, pub h: f64, pub x: f64, pub y: f64, pub shown: bool, pub usage: u32 }
 
 #[repr(C)]
@@ -58,6 +59,10 @@ pub struct Target {
     pub effects: [f64; 7], pub pen: Pen, pub draw: Draw, pub bubble: Bubble,
     pub edge: Vec<u8>, pub threads: Vec<(u32, Th)>, pub pitch: f64, pub pan: f64, pub inst: f64, pub id: u32,
     pub from: Option<Origin>,
+}
+impl Target {
+    #[inline(always)]
+    pub fn xy(&self) -> v128 { unsafe { v128_load(&self.x as *const f64 as *const v128) } }
 }
 /// フレーム補間の出発点 (フレームの始めの見た目)
 #[derive(Clone, Copy)]
@@ -82,15 +87,22 @@ pub struct Rt {
     pub draw_order: Vec<usize>,
     threads: Rc<RefCell<Vec<Th>>>, active: Option<Th>, dead: Vec<*mut Target>,
     pub slots: Vec<u32>, pub table: u32, pub msgs: Vec<String>, pub vars: Vec<VarInfo>,
-    redraw: bool, over: bool, turbo: bool, msecs: f64, timer: f64, clones: u32, counter: f64, stuck: u32, next_id: u32,
+    over: bool, turbo: bool, msecs: f64, timer: f64, clones: u32, counter: f64, stuck: u32, next_id: u32,
     answer: V, username: V, last_key: V, keys: Vec<V>, pub mouse: (f64, f64, bool),
     /// 当たり判定用のポインタ位置。最初の移動までは画面左上
     point: Option<(f64, f64)>, tempo: f64, usage: u32,
     ask: Vec<(V, Th, *mut Target, bool)>,
-    pub pen_used: bool, pub pen_dirty: bool, pen_touched: bool, pub pen_skin: Skin, pub pen_draw: Draw, lines: Vec<f32>, stamps: Vec<f32>,
+    pub flags: Flags, pub pen_skin: Skin, pub pen_draw: Draw, pub pen: crate::pen::Out,
+    /// 当たり判定用に読み出してあるペン画面の版
+    pub pen_read: Option<u32>,
     pub cfg: Cfg,
     pub hash: u32, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4],
 }
+/// 更新要求。線1本ごとに立てるので、1回の書き込みで済むように並べる
+#[repr(C, align(4))]
+#[derive(Default)]
+pub struct Flags { pub redraw: bool, pub pen_used: bool, pub pen_dirty: bool, pub pen_touched: bool }
+impl Flags { pub const ALL: Flags = Flags { redraw: true, pen_used: true, pen_dirty: true, pen_touched: true }; }
 /// TurboWarp のプロジェクト設定 (_twconfig_)
 pub struct Cfg { pub hw: f64, pub hh: f64, pub fencing: bool, pub misc: bool, pub hq: bool, pub clones: f64, pub fps: f64 }
 pub struct VarInfo { pub name: String, pub target: u32, pub off: u32, pub list: bool, pub shown: Option<bool>, pub id: String }
@@ -138,7 +150,7 @@ pub fn new_target(sprite: u32) -> *mut Target {
         let p = std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(s.bytes as usize, 16)) as *mut Target;
         std::ptr::write(p, Target {
             x: 0.0, y: 0.0, dir: 90.0, size: 100.0, volume: 100.0, costume: 0, visible: 1, sprite, style: 0, stage: sprite == 0, original: true, draggable: false, dragging: false,
-            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, rgba: [0.0, 0.0, 1.0, 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0] },
+            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, rgba: [0.0, 0.0, 1.0, 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0], edge: 0.5 },
             draw: Draw::new(), bubble: Bubble { text: EMPTY, think: false, right: true, w: 0.0, h: 0.0, x: 0.0, y: 0.0, shown: false, usage: 0 },
             edge: vec![0; s.nedge as usize], threads: Vec::new(), pitch: 0.0, pan: 0.0, inst: 0.0, id: r.next_id, from: None,
         });
@@ -163,9 +175,9 @@ pub fn init() {
         R = Some(Rt {
             targets: Vec::new(), exec: Vec::new(), stage: std::ptr::null_mut(), sprites: Vec::new(), skins: Vec::new(), draw_order: Vec::new(),
             threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
-            redraw: false, over: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
+            over: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
             answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), point: None, tempo: 60.0, usage: 0, ask: Vec::new(),
-            pen_used: false, pen_dirty: false, pen_touched: false, pen_skin, pen_draw: Draw::new(), lines: Vec::with_capacity(LINE_CAP), stamps: Vec::new(), cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
+            flags: Flags::default(), pen_skin, pen_draw: Draw::new(), pen: crate::pen::Out::new(), pen_read: None, cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
         });
     }
 }
@@ -341,9 +353,9 @@ pub extern "C" fn step() {
     for h in all.borrow().iter() { map_set(th(h).target, th(h).func, h) }
     edge_hats(true);
     edge_hats(false);
-    r.redraw = false;
+    r.flags.redraw = false; r.pen.rest();
     step_threads();
-    flush_pen();
+    r.pen.finish();
     if unsafe { GC_FLAG } != 0 { gc() }
 }
 fn step_threads() {
@@ -353,7 +365,7 @@ fn step_threads() {
     let mut active = usize::MAX;
     let mut first = true;
     r.over = false;
-    while !r.over && !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 750.0 / r.cfg.fps && (r.turbo || !r.redraw) {
+    while !r.over && !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 750.0 / r.cfg.fps && (r.turbo || !r.flags.redraw) {
         active = 0;
         let mut stopped = false;
         let list = r.threads.clone();
@@ -421,7 +433,7 @@ fn dispose(t: *mut Target) {
     stop_for(t, None);
     r.exec.retain(|&x| x != t);
     r.draw_order.retain(|&x| x != t as usize);
-    if unsafe { (*t).visible != 0 } { r.redraw = true }
+    if unsafe { (*t).visible != 0 } { r.flags.redraw = true }
     r.sprites[unsafe { (*t).sprite } as usize].clones.retain(|&x| x != t);
     r.dead.push(t);
 }
@@ -615,7 +627,7 @@ ex! {
     list_find(l: u32, v: V) -> i32 { ls(l).find(v) + 1 }
     list_text(l: u32) -> V { ls(l).contents() }
     now() -> f64 { rt().msecs }
-    wait_begin() -> f64 { rt().redraw = true; rt().msecs }
+    wait_begin() -> f64 { rt().flags.redraw = true; rt().msecs }
     is_stuck() -> i32 {
         let r = rt();
         r.stuck += 1;
@@ -777,7 +789,7 @@ fn msg_id(v: V) -> Option<u32> {
 }
 fn poll_with(w: Wait) -> i32 { cur().wait = w; 1 }
 /// 音量などの設定は、制限ありなら次のステップまで待つ
-fn misc_wait() -> i32 { if rt().cfg.misc { promise(0.0, 0) } else { rt().redraw = true; 0 } }
+fn misc_wait() -> i32 { if rt().cfg.misc { promise(0.0, 0) } else { rt().flags.redraw = true; 0 } }
 fn promise(deadline: f64, kind: u8) -> i32 { let c = cur(); c.st = St::Promise; c.deadline = deadline; c.kind = kind; 1 }
 ex! {
     poll(t: T) -> i32 {
@@ -963,78 +975,28 @@ fn drag(t: &mut Target, x: f64, y: f64) { t.dragging = false; let p = t.pen.down
 #[inline]
 fn set_xy(t: &mut Target, x: f64, y: f64) {
     if t.stage || t.dragging { return }
-    let (ox, oy) = (t.x, t.y);
     let r = rt();
     let (x, y) = if r.cfg.fencing { fence(t, x, y) } else { (x, y) };
-    t.x = x; t.y = y;
-    let d = &mut t.draw;
-    if d.pos[0] as f64 != x || d.pos[1] as f64 != y { d.pos = if r.cfg.hq { [x as f32, y as f32] } else { [crate::math::round(x) as f32, crate::math::round(y) as f32] }; d.changed() }
-    if t.visible != 0 { r.redraw = true; if t.bubble.shown { place_bubble(t) } }
-    if t.pen.down { pen_line(t, ox, oy, x, y) }
+    // x, y はまとめて書く。別々に書いてすぐまとめて読むと、CPU が待たされる
+    let to = f64x2(x, y);
+    if t.pen.down { r.pen.line(&t.pen, t.xy(), to) }
+    unsafe { v128_store(&mut t.x as *mut f64 as *mut v128, to) }
+    if t.visible != 0 { r.flags.redraw = true; if t.bubble.shown { place_bubble(t) } }
 }
-const LINE_CAP: usize = 65536 * 10;
-#[inline]
-fn pen_line(t: &Target, x0: f64, y0: f64, x1: f64, y1: f64) {
-    let r = rt();
-    let o = if t.pen.size == 1.0 || t.pen.size == 3.0 { 0.5 } else { 0.0 };
-    if r.trace { for v in [x0, y0, x1, y1, t.pen.size, t.pen.c4[0], t.pen.c4[1], t.pen.c4[2], t.pen.c4[3]] { hash_f(v) } }
-    let (x0, y0, x1, y1) = (x0 + o, y0 + o, x1 + o, y1 + o);
-    let (dx, dy) = (x1 - x0, y1 - y0);
-    let c = &t.pen.rgba;
-    let l = [c[0], c[1], c[2], c[3], t.pen.size as f32, (dx * dx + dy * dy).sqrt() as f32, x0 as f32, -y0 as f32, dx as f32, -dy as f32];
-    if !r.stamps.is_empty() { flush_stamps() }
-    unsafe {
-        let n = r.lines.len();
-        std::ptr::copy_nonoverlapping(l.as_ptr(), r.lines.as_mut_ptr().add(n), 10);
-        r.lines.set_len(n + 10);
-        if n + 10 == LINE_CAP { flush_lines() }
-    }
-    r.pen_used = true; r.pen_dirty = true; r.pen_touched = true; r.redraw = true;
-}
-const STAMP_LEN: usize = 24;
-/// 溜めたスタンプを描く。線とスタンプの一方しか溜まっていないので、順序は保たれる
-#[inline(never)]
-fn flush_stamps() {
-    let r = rt();
-    if memo::recording() { memo::log_pen(true) }
-    unsafe { js_pen_stamps(r.stamps.as_ptr() as u32, (r.stamps.len() / STAMP_LEN) as u32) }
-    r.stamps.clear();
-}
-fn flush_lines() {
-    let r = rt();
-    if r.lines.is_empty() { return }
-    if memo::recording() { memo::log_pen(true) }
-    unsafe { js_pen_lines(r.lines.as_ptr() as u32, r.lines.len() as u32 / 10) }
-    r.lines.clear();
-}
-pub fn flush_pen() {
-    flush_lines();
-    if !rt().stamps.is_empty() { flush_stamps() }
-}
-/// まだ描いていない線とスタンプ
-pub fn pending() -> (&'static [f32], &'static [f32]) { let r = rt(); (&r.lines, &r.stamps) }
 /// 記録しておいたペン出力をもう一度出す
 pub fn emit_again(o: &memo::Out) {
     let r = rt();
     match o {
-        memo::Out::Clear => { if memo::recording() { memo::log_clear() } r.lines.clear(); r.stamps.clear(); unsafe { js_pen_clear() } }
-        memo::Out::Lines(v) => {
-            if !r.stamps.is_empty() { flush_stamps() }
-            for c in v.chunks(LINE_CAP) {
-                if r.lines.len() + c.len() >= LINE_CAP { flush_lines() }
-                if c.len() == LINE_CAP { if memo::recording() { memo::log_lines(c) } unsafe { js_pen_lines(c.as_ptr() as u32, c.len() as u32 / 10) } }
-                else { r.lines.extend_from_slice(c) }
-            }
-        }
-        memo::Out::Stamps(v) => { flush_lines(); r.stamps.extend_from_slice(v); if r.stamps.len() >= STAMP_LEN * 4096 { flush_stamps() } }
+        memo::Out::Clear => { if memo::recording() { memo::log_clear() } r.pen.clear() }
+        memo::Out::Lines(v) => r.pen.extend(false, v),
+        memo::Out::Stamps(v) => r.pen.extend(true, v),
     }
 }
-pub fn take_flags() -> (bool, bool) { let r = rt(); let f = (r.redraw, r.pen_dirty && r.pen_touched); r.redraw = false; r.pen_touched = false; f }
+pub fn take_flags() -> (bool, bool) { let r = rt(); let f = (r.flags.redraw, r.flags.pen_dirty && r.flags.pen_touched); r.flags.redraw = false; r.flags.pen_touched = false; r.pen.rest(); f }
 /// 画面の更新要求と、ペンを使ったかを足し込む
-pub fn add_flags(redraw: bool, pen: bool) { let r = rt(); r.redraw |= redraw; if pen { r.pen_used = true; r.pen_dirty = true; r.pen_touched = true } }
+pub fn add_flags(redraw: bool, pen: bool) { let r = rt(); r.flags.redraw |= redraw; if pen { r.flags.pen_used = true; r.flags.pen_dirty = true; r.flags.pen_touched = true } }
 /// 位置・向き・大きさなどを直接書き換えた後、描画用の値を作り直す
 pub fn rederive(t: &mut Target) {
-    t.draw.pos = if rt().cfg.hq { [t.x as f32, t.y as f32] } else { [crate::math::round(t.x) as f32, crate::math::round(t.y) as f32] };
     t.draw.hull_dirty = true;
     update_scale(t);
     t.draw.reshaped();
@@ -1044,9 +1006,8 @@ fn update_scale(t: &mut Target) {
     let s = [sx as f32, t.size as f32];
     if t.draw.dir != d || t.draw.scale != s { t.draw.dir = d; t.draw.scale = s; t.draw.reshaped() }
 }
-fn visual(t: &mut Target) { if t.visible != 0 { rt().redraw = true; if t.bubble.shown { place_bubble(t) } } }
+fn visual(t: &mut Target) { if t.visible != 0 { rt().flags.redraw = true; if t.bubble.shown { place_bubble(t) } } }
 pub fn update_all(t: &mut Target) {
-    t.draw.pos = if rt().cfg.hq { [t.x as f32, t.y as f32] } else { [crate::math::round(t.x) as f32, crate::math::round(t.y) as f32] };
     t.draw.hull_dirty = true;
     update_scale(t);
     t.draw.reshaped();
@@ -1153,7 +1114,7 @@ ex! {
         let t = tg(t);
         if t.stage { return }
         if t.visible != on as u32 { t.visible = on as u32; t.draw.hull_dirty = true }
-        if on != 0 { rt().redraw = true }
+        if on != 0 { rt().flags.redraw = true }
         if t.visible != 0 && t.bubble.text != EMPTY { show_bubble(t) } else { hide_bubble(t) }
     }
     next_costume(t: T) { let t = tg(t); let c = t.costume as f64; costume(t, c + 1.0) }
@@ -1185,28 +1146,27 @@ ex! {
     layers(t: T, n: f64, fwd: i32) { let t = t as *mut Target; let n = if fwd != 0 { n } else { -n }; move_draw(t, n, true); move_exec(t, n) }
     say(t: T, v: V) { say_raw(t as *mut Target, v, false) }
     think(t: T, v: V) { say_raw(t as *mut Target, v, true) }
-    pen_clear() { let r = rt(); if memo::recording() { memo::log_clear() } r.lines.clear(); r.stamps.clear(); if r.trace { hash_f(-1.0) } unsafe { js_pen_clear() } r.pen_used = true; r.pen_dirty = true; r.pen_touched = true; r.redraw = true }
+    pen_clear() { let r = rt(); if memo::recording() { memo::log_clear() } r.pen.clear(); if r.trace { hash_f(-1.0) } r.flags = Flags::ALL }
     pen_stamp(t: T) {
         let t = tg(t);
         let r = rt();
         if r.trace { for v in [-2.0, t.x, t.y, t.size, t.draw.dir, t.costume as f64] { hash_f(v) } }
-        r.redraw = true;
-        note_stamp(t);
-        let b = fast_bounds(t).clamp_stage();
+        r.flags.redraw = true;
+        let (id, s) = (skin_id(t), skin_of(t));
+        s.need(1.0);
+        let b = fast_bounds_of(t, s).clamp_stage();
         if b.empty() { return }
         // 高品質ペンでは、ペン画面の解像度に直してから画素に揃える (web/render.js)
         let b = if r.cfg.hq { b } else { b.snap() };
-        flush_lines();
-        note_drawn(t);
-        emit(t, &mut r.stamps);
-        r.stamps.extend([b.l as f32, b.r as f32, b.b as f32, b.t as f32]);
-        if r.stamps.len() >= STAMP_LEN * 4096 { flush_stamps() }
-        r.pen_used = true; r.pen_dirty = true; r.pen_touched = true;
+        s.need(t.draw.mip);
+        let [i, m, p, e, z] = item(t, id, s);
+        r.pen.stamp([i, m, p, e, z, f32x4(b.l as f32, b.r as f32, b.b as f32, b.t as f32)]);
+        r.flags = Flags::ALL;
     }
-    pen_down(t: T) { let t = tg(t); t.pen.down = true; pen_line(t, t.x, t.y, t.x, t.y) }
+    pen_down(t: T) { let t = tg(t); t.pen.down = true; rt().pen.line(&t.pen, t.xy(), t.xy()) }
     pen_up(t: T) { tg(t).pen.down = false }
-    pen_size(t: T, s: f64) { tg(t).pen.size = pen_clamp(s) }
-    pen_size_by(t: T, s: f64) { let p = &mut tg(t).pen; p.size = pen_clamp(p.size + s) }
+    pen_size(t: T, s: f64) { tg(t).pen.resize(s) }
+    pen_size_by(t: T, s: f64) { let p = &mut tg(t).pen; p.resize(p.size + s) }
     pen_color(t: T, v: V) {
         let p = &mut tg(t).pen;
         let (c, tra);
@@ -1329,7 +1289,7 @@ fn show_bubble(t: &mut Target) {
 }
 fn hide_bubble(t: *mut Target) {
     let t = tg(t as u32);
-    if t.bubble.shown { t.bubble.shown = false; let k = t as *mut Target as usize | 1; rt().draw_order.retain(|&x| x != k); rt().redraw = true }
+    if t.bubble.shown { t.bubble.shown = false; let k = t as *mut Target as usize | 1; rt().draw_order.retain(|&x| x != k); rt().flags.redraw = true }
 }
 fn place_bubble(t: &mut Target) {
     if t.visible == 0 { return }
@@ -1340,22 +1300,45 @@ fn place_bubble(t: &mut Target) {
     else if !t.bubble.right && b.l - w < -sw && w + b.r < sw { t.bubble.right = true; draw_bubble(t) }
     t.bubble.x = if t.bubble.right { (sw - w).min(b.r).max(-sw) } else { (b.l - w).max(-sw).min(sw - w) };
     t.bubble.y = (b.b + h).min(sh);
-    rt().redraw = true;
+    rt().flags.redraw = true;
 }
 
-// ---- 描画リスト: 1件16個のf32 [種類, skin, 効果ビット, 近傍補間, 行列6, 効果6(色,魚眼,渦,ピクセル,モザイク,明度), 幽霊, w, h, mip] ----
+// ---- 描画リスト: 1件20個のf32 [種類 (0 絵, 1 ペン画面, 2 吹き出し), skin か吹き出しの番号, 効果ビット, 近傍補間, 行列6, 効果6(色,魚眼,渦,ピクセル,モザイク,明度), 幽霊, w, h, mip] ----
 
+/// 効果が無いときの値
+const PLAIN: [f32; 7] = [0.0, 1.0, -0.0, 0.0, 1.0, 0.0, 1.0];
+/// 変形しない w×h の絵。x, y: 中心
+fn plain(kind: f32, id: f32, near: f32, x: f64, y: f64, w: f64, h: f64, o: &mut Vec<f32>) {
+    o.extend([kind, id, 0.0, near, -w as f32, 0.0, 0.0, -h as f32, x as f32, y as f32]);
+    o.extend(PLAIN);
+    o.extend([w as f32, h as f32, 100.0]);
+}
+
+/// 見えるものだけを足す (先に place で位置を合わせておく)。省いておくと、見えないものが動いただけのフレームでは描き直さずに済む
 fn emit(t: &mut Target, o: &mut Vec<f32>) {
-    let sp = &rt().sprites[t.sprite as usize];
-    let id = sp.costumes[t.costume as usize].skin;
     let s = skin_of(t);
+    let x: [f32; 20] = unsafe { std::mem::transmute(item(t, skin_id(t), s)) };
+    let c = &rt().cfg;
+    // 大きさが無限大や NaN のものも、ここで外れる
+    let inside = |at: f32, a: f32, b: f32, half: f64| ((at.abs() - (a.abs() + b.abs()) / 2.0) as f64) < half + 1.0;
+    let flat = x[4] == 0.0 && x[5] == 0.0 || x[6] == 0.0 && x[7] == 0.0;
+    // SVG は、初めての大きさなら見えなくても渡す。画像入りの SVG は、絵にする順番で縮小の結果が変わる (Chrome が縮小した画像を使い回す)
+    if s.first(t.draw.mip) || x[16] != 0.0 && !flat && inside(x[8], x[4], x[6], c.hw) && inside(x[9], x[5], x[7], c.hh) { o.extend(x) }
+}
+#[inline]
+fn item(t: &mut Target, id: u32, s: &Skin) -> [v128; 5] {
     transform(&mut t.draw, s);
-    let bits = effect_bits(&t.effects);
-    let near = !s.svg || (bits & 30 == 0 && crate::math::fmod(t.draw.dir, 90.0) == 0.0 && t.draw.scale.iter().all(|x| x.abs() > 99.0 && x.abs() < 101.0));
-    o.extend([0.0, id as f32, bits as f32, near as u32 as f32]);
-    o.extend(t.draw.m);
-    for i in 0..7 { o.push(effect_uniform(i, t.effects[i]) as f32) }
-    o.extend([s.w as f32, s.h as f32, t.draw.scale[0].abs().max(t.draw.scale[1].abs())]);
+    let (bits, d) = (effect_bits(&t.effects), &t.draw);
+    let near = !s.svg || (bits & 30 == 0 && d.plain);
+    let (mut p, mut e, mut ghost) = (f32x4(0.0, 0.0, PLAIN[0], PLAIN[1]), f32x4(PLAIN[2], PLAIN[3], PLAIN[4], PLAIN[5]), PLAIN[6]);
+    if bits != 0 {
+        let u = |i: usize| effect_uniform(i, t.effects[i]) as f32;
+        p = f32x4(0.0, 0.0, u(0), u(1)); e = f32x4(u(2), u(3), u(4), u(5)); ghost = u(6);
+    }
+    unsafe {
+        let m = d.m.as_ptr();
+        [f32x4(0.0, id as f32, bits as f32, near as u32 as f32), v128_load(m as *const v128), v128_load64_lane::<0>(p, m.add(4) as *const u64), e, f32x4(ghost, s.w as f32, s.h as f32, d.big)]
+    }
 }
 #[no_mangle]
 extern "C" fn draw_list() -> u32 { list(None) }
@@ -1373,14 +1356,13 @@ extern "C" fn begin_frame() {
 /// scratch-vm の tw-interpolate.js と同じ判断で途中の見た目を描く。大きな変化は瞬間移動とみなして補間しない
 fn emit_between(t: &mut Target, a: Origin, k: f64, o: &mut Vec<f32>) {
     let (dx, dy) = (t.x - a.x, t.y - a.y);
-    let d = &t.draw;
-    let keep = (d.pos, d.dir, d.scale, d.m, d.dirty, t.effects[6]);
+    let d = place(t);
+    let keep = (d.pos, d.dir, d.scale, t.effects[6]);
     if dx.abs() > 0.1 || dy.abs() > 0.1 {
-        let s = skin_of(t);
-        let b = aabb(&mut t.draw, s);
+        let b = aabb(t);
         if (dx * dx + dy * dy).sqrt() < (1.5 * ((b.r - b.l) + (b.t - b.b))).max(50.0).min(240.0) {
             let (x, y) = (a.x + dx * k, a.y + dy * k);
-            t.draw.pos = if rt().cfg.hq { [x as f32, y as f32] } else { [crate::math::round(x) as f32, crate::math::round(y) as f32] };
+            unsafe { v128_store64_lane::<0>(at(f64x2(x, y)), t.draw.pos.as_mut_ptr() as *mut u64) }
         }
     }
     let g = t.effects[6] - a.ghost;
@@ -1402,23 +1384,25 @@ fn emit_between(t: &mut Target, a: Origin, k: f64, o: &mut Vec<f32>) {
     note_drawn(t);
     emit(t, o);
     let d = &mut t.draw;
-    (d.pos, d.dir, d.scale, d.m, d.dirty, t.effects[6]) = keep;
+    (d.pos, d.dir, d.scale, t.effects[6]) = keep;
+    d.dirty = true;
 }
 fn list(time: Option<f64>) -> u32 {
     let r = rt();
     let mut o = std::mem::take(&mut r.out);
     o.clear();
     let s = tg(r.stage as u32);
+    place(s);
     note_drawn(s);
     emit(s, &mut o);
-    o.push(1.0); o.extend([0.0; 19]);
+    if !r.pen.blank { plain(1.0, 0.0, 1.0, 0.0, 0.0, r.cfg.hw * 2.0, r.cfg.hh * 2.0, &mut o) }
     for &d in &r.draw_order {
         let t = tg(d as u32 & !1);
         if d & 1 == 1 {
-            o.extend([2.0, t.id as f32, t.bubble.x as f32, t.bubble.y as f32, t.bubble.w as f32, t.bubble.h as f32]);
-            o.extend([0.0; 14]);
+            let b = &t.bubble;
+            plain(2.0, t.id as f32, 0.0, b.x + b.w / 2.0, b.y - b.h / 2.0, b.w, b.h, &mut o);
         } else if t.visible != 0 {
-            match (time, t.from) { (Some(k), Some(a)) => emit_between(t, a, k, &mut o), _ => { note_drawn(t); emit(t, &mut o) } }
+            match (time, t.from) { (Some(k), Some(a)) => emit_between(t, a, k, &mut o), _ => { place(t); note_drawn(t); emit(t, &mut o) } }
         }
     }
     r.out = o;
@@ -1431,7 +1415,7 @@ extern "C" fn thread_count() -> u32 { rt().threads.borrow().len() as u32 }
 #[no_mangle]
 extern "C" fn set_turbo(on: u32) { rt().turbo = on != 0 }
 #[no_mangle]
-extern "C" fn redraw_requested() -> u32 { rt().redraw as u32 }
+extern "C" fn redraw_requested() -> u32 { rt().flags.redraw as u32 }
 #[no_mangle]
 extern "C" fn seed(a: u32, b: u32, c: u32, d: u32) { rt().rng = [a, b, c, d]; if d == 0 { rt().rng[3] = 1; } for _ in 0..12 { rand32(); } }
 #[no_mangle]

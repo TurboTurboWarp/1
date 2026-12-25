@@ -12,6 +12,7 @@ mod json;
 mod list;
 mod math;
 mod memo;
+mod pen;
 mod rt;
 mod value;
 
@@ -242,7 +243,7 @@ extern "C" fn dump() -> u32 {
     out(o.into_bytes())
 }
 #[no_mangle]
-extern "C" fn trace(on: u32) { rt().trace = on != 0 }
+extern "C" fn trace(on: u32) { rt().trace = on != 0; rt().pen.rest() }
 #[no_mangle]
 extern "C" fn trace_hash() -> u32 { rt().hash }
 

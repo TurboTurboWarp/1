@@ -245,7 +245,7 @@ static mut OPEN: Vec<Open> = Vec::new();
 static mut LOG: Vec<Out> = Vec::new();
 static mut TRACE: Vec<f64> = Vec::new();
 /// 記録済みの線・スタンプの、未描画の列の中での位置
-static mut SEEN: (usize, usize) = (0, 0);
+static mut SEEN: usize = 0;
 pub static mut ARGS: [V; 32] = [0; 32];
 /// キーやマウスの状態が変わるたびに増える
 pub static mut INPUT: u32 = 0;
@@ -272,18 +272,14 @@ pub fn reset() {
 pub fn recording() -> bool { unsafe { !(*(&raw const OPEN)).is_empty() } }
 pub fn log_trace(n: f64) { unsafe { (*(&raw mut TRACE)).push(n) } }
 /// 溜まっている線・スタンプのうち、まだ控えていない分を控える。描いて空にする直前にも呼ぶ
-pub fn log_pen(emptied: bool) {
+pub fn log_pen(pen: &mut crate::pen::Out, emptied: bool) {
     unsafe {
-        let (l, s) = rt::pending();
         let log = &mut *(&raw mut LOG);
-        if l.len() > SEEN.0 { log.push(Out::Lines(l[SEEN.0..].to_vec())) }
-        if s.len() > SEEN.1 { log.push(Out::Stamps(s[SEEN.1..].to_vec())) }
-        SEEN = if emptied { (0, 0) } else { (l.len(), s.len()) };
+        pen.since(SEEN, |stamp, v| log.push(if stamp { Out::Stamps(v.to_vec()) } else { Out::Lines(v.to_vec()) }));
+        SEEN = if emptied { 0 } else { pen.len() };
     }
 }
-/// 列に溜めずに直接描いた線
-pub fn log_lines(c: &[f32]) { unsafe { log_pen(false); (*(&raw mut LOG)).push(Out::Lines(c.to_vec())) } }
-pub fn log_clear() { unsafe { log_pen(true); (*(&raw mut LOG)).push(Out::Clear) } }
+pub fn log_clear() { unsafe { log_pen(&mut rt::rt().pen, true); (*(&raw mut LOG)).push(Out::Clear) } }
 
 fn same_words(a: &[V], b: &[V]) -> bool {
     use std::arch::wasm32::*;
@@ -416,7 +412,7 @@ if k == 4 { m.why[7] = r.key.spans(&m.key).zip(&m.key).find(|(x, c)| unsafe { ma
     m.on = true;
     let (redraw, used) = rt::take_flags();
     unsafe {
-        if !recording() { (*(&raw mut LOG)).clear(); (*(&raw mut TRACE)).clear(); let (l, s) = rt::pending(); SEEN = (l.len(), s.len()) } else { log_pen(false) }
+        if !recording() { (*(&raw mut LOG)).clear(); (*(&raw mut TRACE)).clear(); SEEN = rt::rt().pen.len() } else { log_pen(&mut rt::rt().pen, false) }
         let rec = Box::new(Rec { args: args.to_vec(), key, attrs, others: m.others.iter().map(|&t| other(t)).collect(), input, out: Shot::default(), end: None, pen: Vec::new(), trace: Vec::new(), redraw: false, used: false });
         (*(&raw mut OPEN)).push(Open { id, rec, log: (*(&raw const LOG)).len(), trace: (*(&raw const TRACE)).len(), t0: rt::js_perf(), redraw, used });
     }
@@ -436,7 +432,7 @@ fn replay(m: &mut Memo, t: &mut Target) {
 extern "C" fn memo_end(id: u32) {
     let m = unsafe { &mut (&mut *(&raw mut MEMOS))[id as usize] };
     m.on = false;
-    log_pen(false);
+    log_pen(&mut rt::rt().pen, false);
     let mut o = unsafe { (*(&raw mut OPEN)).pop().unwrap() };
     let us = unsafe { rt::js_perf() - o.t0 } * 1000.0;
     let r = &mut o.rec;

@@ -4,7 +4,7 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 /** host: env.* の実装 (下の noopHost を上書きする) */
 export const noopHost = {
     js_now: () => Date.now(), js_elapsed: () => 0, js_load_skin: () => 0, js_pen_read () {}, js_pen_lines () {}, js_pen_clear () {},
-    js_pen_stamps () {}, js_play: () => 0, js_sound () {}, js_note () {}, js_bubble () {}, js_ask () {}, js_loudness: () => -1, js_cloud () {}, js_debug () {}, js_trace () {}, js_perf: () => performance.now(), js_mark () {},
+    js_pen_stamps () {}, js_pen_again: () => 0, js_pen_settle () {}, js_play: () => 0, js_sound () {}, js_note () {}, js_bubble () {}, js_ask () {}, js_loudness: () => -1, js_cloud () {}, js_debug () {}, js_trace () {}, js_perf: () => performance.now(), js_mark () {},
     js_date: k => { const d = new Date(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
 };
 

@@ -47,14 +47,14 @@ const short = (n, get) => {
     return [`${h >>> 0} ${n}`, n === 1 ? pre : `#${n}: ${pre}`];
 };
 const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); };
-const load = async id => unzip(new Uint8Array(await (await fetch(`../projects/${id}.sb3`)).arrayBuffer()));
+export const load = async id => unzip(new Uint8Array(await (await fetch(new URL(`../projects/${id}.sb3`, import.meta.url))).arrayBuffer()));
 
-const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle}) => {
+const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle, stop}) => {
     const checks = {}, times = [], rounds = [];
     // 待ち時間の後は CPU のクロックが下がっている。両者とも同じ状態から測り始める
     for (const t = realNow(); realNow() - t < 50;);
     let total = 0, f = 0;
-    for (f = 1; f <= frames && total < budget; f++) {
+    for (f = 1; f <= frames && total < budget && !(stop && stop()); f++) {
         now = EPOCH + f * FRAME;
         if (settle) await settle();
         script(f, mouse, key);
@@ -70,10 +70,9 @@ const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle
     return {frames: f - 1, total, times, checks, rounds};
 };
 
-window.runReference = async (id, {frames, budget, verify, shot}) => {
+/** TurboWarp で作品を開く */
+export const openReference = async (files, canvas) => {
     const {VirtualMachine, RenderWebGL, ScratchStorage, BitmapAdapter} = window.Reference;
-    const files = await load(id);
-    const canvas = document.getElementById('c');
     const vm = new VirtualMachine();
     const storage = new ScratchStorage();
     storage.addHelper({load: (type, assetId, format) => {
@@ -89,7 +88,12 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     const parse = realNow() - p0;
     await vm.loadProject(json);
     for (let i = 0; i < 500 && rt.renderer._allSkins.some(k => k && k._svgImage && !k._svgImageLoaded && k._size[0] && k._size[1]); i++) await new Promise(r => setTimeout(r, 20));
-    const [W, H] = [rt.stageWidth, rt.stageHeight];
+    return {vm, rt, parse, W: rt.stageWidth, H: rt.stageHeight};
+};
+
+window.runReference = async (id, {frames, budget, verify, shot, recorder}) => {
+    const canvas = document.getElementById('c');
+    const {vm, rt, parse, W, H} = await openReference(await load(id), canvas);
     rt.renderer.resize(W, H);
     FRAME = 1000 / (rt.frameLoop.framerate || 60);
     rt.currentStepTime = FRAME;
@@ -98,7 +102,7 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     now = EPOCH;
     const timers = [];
     let tid = 0;
-    const realTimeout = window.setTimeout;
+    const realTimeout = window.setTimeout, realClear = window.clearTimeout;
     window.setTimeout = (fn, ms = 0) => { timers.push({at: now + ms, fn, id: ++tid}); return tid; };
     window.clearTimeout = i => { const k = timers.findIndex(t => t.id === i); if (k >= 0) timers.splice(k, 1); };
     rt.sequencer.timer = {start () { elapsed(1); }, timeElapsed: () => elapsed(0)};
@@ -119,6 +123,7 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
             return ps.apply(this, arguments);
         };
     }
+    recorder?.start(r);
     const tlog = window.tlog = [];
     if (shot) { const q = r.isTouchingColor; r.isTouchingColor = function (d, c, m) { const v = q.apply(this, arguments); const t = rt.targets.find(t => t.drawableID === d); tlog.push(t.currentCostume * 1e13 + (t.x + 300 | 0) * 1e10 + (t.y + 300 | 0) * 1e7 + c[0] * 65536 * 2 / 10 + c[1] * 256 + c[2] + (v ? .5 : 0)); return v; }; }
     const draw = r.draw; r.draw = () => {};
@@ -128,7 +133,8 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     const compile = realNow() - t0;
     const res = await loop(frames, budget, {
         step: () => rt._step(),
-        draw: () => { if (shot && !window.nodraw) draw.call(r); else { r.dirty = false; r._doExitDrawRegion(); } },
+        draw: () => { if (recorder) recorder.frame(() => draw.call(r)); else if (shot && !window.nodraw) draw.call(r); else { r.dirty = false; r._doExitDrawRegion(); } },
+        stop: () => recorder?.full(),
         settle: async () => {
             for (const t of timers.filter(t => t.at <= now)) { timers.splice(timers.indexOf(t), 1); t.fn(); }
             await null; await null; await null; await null;
@@ -144,9 +150,9 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
             return [`${t.sprite.name}|${t.isOriginal}`, o];
         }))
     });
-    window.setTimeout = realTimeout;
+    window.setTimeout = realTimeout; window.clearTimeout = realClear;
     if (shot) { const k = r._allSkins.find(k => k && k.constructor.name && k._silhouettePixels !== undefined && k._framebuffer); if (k) { k._silhouetteDirty = true; k.updateSilhouette(); res.pen = b64(k._silhouettePixels); } }
-    if (shot) { draw.call(r); res.shot = canvas.toDataURL(); }
+    if (shot) { r.dirty = true; draw.call(r); res.shot = canvas.toDataURL(); }
     res.tlog = tlog.slice(0, 3000000);
     if (shot) res.plog = plog.join();
     const names = {};
@@ -155,10 +161,10 @@ window.runReference = async (id, {frames, budget, verify, shot}) => {
     return {...res, compile, parse, names, skins};
 };
 
-window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse}) => {
+window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse, recorder}) => {
     const files = await load(id);
     const canvas = document.getElementById('c');
-    const module = await WebAssembly.compileStreaming(fetch('../dist/ttw.wasm'));
+    const module = await WebAssembly.compileStreaming(fetch(new URL('../dist/ttw.wasm', import.meta.url)));
     if (warm) await warmUp(module);
     now = EPOCH;
     const tlog = [], plog = [];
@@ -166,6 +172,7 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse}) => {
         js_now: () => now, js_elapsed: elapsed, js_debug: (at, n) => { if (at) { if (!shot) return; const [x, y, , k, r, g, b, v] = p.core.text(at, n).split(',').slice(-8).map(Number); tlog.push(k * 1e13 + (x + 300 | 0) * 1e10 + (y + 300 | 0) * 1e7 + r * 65536 * 2 / 10 + g * 256 + b + (v ? .5 : 0)); } else if (plog.length < 2e6) plog.push(n); }, js_trace: n => { if (plog.length < 2e6) plog.push(n); },
         js_date: k => { const d = new VDate(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
     }});
+    recorder?.start(p);
     const r0 = realNow();
     await p.rehearsal;
     const rehearsed = realNow() - r0;
@@ -180,14 +187,16 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse}) => {
     p.greenFlag();
     const res = await loop(frames, budget, {
         step: () => p.step(),
-        draw: () => { if (shot && !window.nodraw) p.draw(); },
+        draw: () => { if (recorder) recorder.frame(() => p.draw()); else if (shot && !window.nodraw) p.draw(); },
         mouse: (x, y, d) => p.mouse(x, y, d),
         key: (k, d) => p.key(NAMES[k] || k, d),
+        // 録画では間を置かずに回すので、実際の表示なら次のフレームまでに届いている GPU の答えを待つ
+        settle: (recorder || shot) && (async () => { const {gl, calm} = p.renderer; for (let i = 0; calm && i < 50 && (calm.busy ? !gl.getQueryParameter(calm.query, gl.QUERY_RESULT_AVAILABLE) : calm.shader.init && i < 5); i++) await new Promise(r => setTimeout(r, 1)); }),
         trace: () => rt.trace_hash() >>> 0,
         dump: verify && (() => JSON.parse(p.core.text(rt.dump())))
     });
     if (shot) { const n = p.width * p.height * 4, at = rt.alloc(n); p.rt.step && p.renderer.penRead(p.core.u8, at); res.pen = b64(p.core.u8.slice(at, at + n)); }
-    if (shot) { p.draw(); res.shot = canvas.toDataURL(); }
+    if (shot) { p.renderer.invalidate(); p.draw(); res.shot = canvas.toDataURL(); }
     res.tlog = tlog.slice(0, 3000000);
     if (shot) res.plog = plog.join();
     return {...res, hits: rt.memo_hits(), memo: p.core.text(rt.memo_report()), rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};

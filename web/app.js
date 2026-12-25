@@ -27,6 +27,7 @@ const layout = () => {
     if (cur) {
         const d = devicePixelRatio || 1;
         cur.canvas.width = Math.round(W * k * d); cur.canvas.height = Math.round(H * k * d);
+        cur.player.renderer.invalidate();
         cur.player.draw();
     }
 };

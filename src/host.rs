@@ -98,7 +98,7 @@ extern "C" fn take_shown(i: u32) -> u32 { rt().vars[i as usize].shown.take().map
 extern "C" fn pick_at(x: f64, y: f64) -> u32 { pick_target(x, y) as u32 }
 /// ペン画面の画素を外から書き換えたときに呼ぶ
 #[no_mangle]
-extern "C" fn pen_touched() { add_flags(true, true) }
+extern "C" fn pen_touched() { rt().pen.touched(); add_flags(true, true) }
 /// 高品質ペン: ペン画面の画素数が変わったときに呼ぶ
 #[no_mangle]
 extern "C" fn pen_resize(w: u32, h: u32) {
@@ -106,7 +106,8 @@ extern "C" fn pen_resize(w: u32, h: u32) {
     if p.iw == w as i32 && p.ih == h as i32 { return }
     if p.px != 0 { free(p.px, (p.iw * p.ih * 4) as u32); p.px = 0 }
     p.iw = w as i32; p.ih = h as i32;
-    if rt().pen_used { add_flags(false, true) }
+    rt().pen.touched();
+    if rt().flags.pen_used { add_flags(false, true) }
 }
 #[no_mangle]
 extern "C" fn clone_count() -> u32 { let r = rt(); r.targets.iter().filter(|&&t| unsafe { !(*t).original }).count() as u32 }

@@ -1,5 +1,6 @@
 //! 描画対象の変形・外接矩形・当たり判定。scratch-render と同じ式・同じ精度 (f32保存) で計算する。
 use crate::rt::*;
+use std::arch::wasm32::*;
 use std::f64::consts::PI;
 
 pub struct Skin {
@@ -7,9 +8,22 @@ pub struct Skin {
     pub cur_scale: f64, // 当たり判定用に読み込んだ解像度 (0=未読込)
     pub want: f64,      // これまでに要求された最大解像度
     pub iw: i32, pub ih: i32, pub px: u32,
+    /// 描画リストに入れたことのある解像度 (mip の指数) の集合
+    shown: u32,
 }
 impl Skin {
-    pub fn empty() -> Skin { Skin { w: 0.0, h: 0.0, cx: 0.0, cy: 0.0, svg: false, max_scale: 1.0, cur_scale: 0.0, want: 0.0, iw: 0, ih: 0, px: 0 } }
+    /// 使われる解像度を覚える (当たり判定用の絵は、これまでの最大の解像度で読む)
+    #[inline]
+    pub fn need(&mut self, k: f64) { if self.svg { self.want = most(self.want, k) } }
+    pub fn empty() -> Skin { Skin { w: 0.0, h: 0.0, cx: 0.0, cy: 0.0, svg: false, max_scale: 1.0, cur_scale: 0.0, want: 0.0, iw: 0, ih: 0, px: 0, shown: 0 } }
+    /// この解像度で描画リストに入るのは初めてか
+    pub fn first(&mut self, mip: f64) -> bool {
+        if !self.svg { return false }
+        let bit = 1 << ((mip.to_bits() >> 52) as i32 - 1023 + 8).clamp(0, 31);
+        let new = self.shown & bit == 0;
+        self.shown |= bit;
+        new
+    }
     fn mip(&self, s: [f32; 2]) -> f64 {
         let m = (s[0].abs()).max(s[1].abs()) as f64;
         let r = (m / 100.0).min(self.max_scale);
@@ -19,18 +33,26 @@ impl Skin {
 
 pub struct Draw {
     pub pos: [f32; 2], pub dir: f64, pub scale: [f32; 2], pub m: [f32; 6], pub inv: [f32; 6],
-    pub dirty: bool, pub inv_dirty: bool,
+    /// dirty: 形が変わった, moved: 位置だけ変わった
+    pub dirty: bool, pub moved: bool, pub inv_dirty: bool,
+    /// 形だけで決まる値: 中心のずれ・外接矩形の半分・真っ直ぐで等倍か・要る解像度
+    off: [f64; 2], half: [f64; 2], pub plain: bool, pub mip: f64, pub big: f32,
     pub ext: [f64; 4], // pos からの相対 AABB [左,右,下,上] (近似。フェンスの早期判定用)
     pub ext_ok: bool,
     pub rot: (f64, f32, f32), // 直前の向きと cos, sin
     pub hull: Vec<(f64, f64)>, pub hull_dirty: bool,
 }
 impl Draw {
-    pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, inv_dirty: true, ext: [0.0; 4], ext_ok: false, rot: (f64::NAN, 0.0, 0.0), hull: Vec::new(), hull_dirty: true } }
+    pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, moved: true, inv_dirty: true, off: [0.0; 2], half: [0.0; 2], plain: false, mip: 0.0, big: 0.0, ext: [0.0; 4], ext_ok: false, rot: (f64::NAN, 0.0, 0.0), hull: Vec::new(), hull_dirty: true } }
     pub fn changed(&mut self) { self.dirty = true; self.inv_dirty = true }
     pub fn reshaped(&mut self) { self.changed(); self.ext_ok = false }
 }
 
+/// a が NaN なら b。f64::max / min は関数の呼び出しになり遅い
+#[inline(always)]
+fn most(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+#[inline(always)]
+fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 #[derive(Clone, Copy, Debug)]
 pub struct Rect { pub l: f64, pub r: f64, pub b: f64, pub t: f64 }
 impl Rect {
@@ -43,15 +65,25 @@ impl Rect {
         let c = &rt().cfg;
         if !c.fencing { return self }
         let (w, h) = (c.hw, c.hh);
-        Rect { l: self.l.max(-w).min(w), r: self.r.min(w).max(-w), b: self.b.max(-h).min(h), t: self.t.min(h).max(-h) }
+        Rect { l: least(most(self.l, -w), w), r: most(least(self.r, w), -w), b: least(most(self.b, -h), h), t: most(least(self.t, h), -h) }
     }
     pub fn empty(&self) -> bool { self.r == self.l || self.t == self.b }
 }
 
 pub fn skin_of(t: &Target) -> &'static mut Skin { &mut rt().skins[rt().sprites[t.sprite as usize].costumes[t.costume as usize].skin as usize] }
 
+#[inline]
 pub fn transform(d: &mut Draw, s: &Skin) {
-    if !d.dirty { return }
+    if d.dirty { reshape(d, s) } else if !d.moved { return }
+    // 2つの数はまとめて読み書きする。別々に書いてすぐまとめて読むと、CPU が待たされる
+    unsafe {
+        let p = f64x2_promote_low_f32x4(v128_load64_zero(d.pos.as_ptr() as *const u64));
+        v128_store64_lane::<0>(f32x4_demote_f64x2_zero(f64x2_add(v128_load(d.off.as_ptr() as *const v128), p)), d.m.as_mut_ptr().add(4) as *mut u64);
+    }
+    d.moved = false;
+}
+#[inline(never)]
+fn reshape(d: &mut Draw, s: &Skin) {
     if d.rot.0 != d.dir {
         let rot = (270.0 - d.dir) * PI / 180.0;
         d.rot = (d.dir, crate::math::mcos(rot) as f32, crate::math::msin(rot) as f32);
@@ -63,16 +95,38 @@ pub fn transform(d: &mut Draw, s: &Skin) {
     let a1 = ((s.cy as f64 - s.h / 2.0) * s1 / 100.0 * -1.0) as f32 as f64;
     let k0 = (s.w * s0 / 100.0) as f32 as f64;
     let k1 = (s.h * s1 / 100.0) as f32 as f64;
-    d.m = [(k0 * r00) as f32, (k0 * r01) as f32, (k1 * r10) as f32, (k1 * r11) as f32,
-        (r00 * a0 + r10 * a1 + d.pos[0] as f64) as f32, (r01 * a0 + r11 * a1 + d.pos[1] as f64) as f32];
+    d.m = [(k0 * r00) as f32, (k0 * r01) as f32, (k1 * r10) as f32, (k1 * r11) as f32, 0.0, 0.0];
+    d.off = [r00 * a0 + r10 * a1, r01 * a0 + r11 * a1];
+    d.half = [(0.5 * d.m[0] as f64).abs() + (0.5 * d.m[2] as f64).abs(), (0.5 * d.m[1] as f64).abs() + (0.5 * d.m[3] as f64).abs()];
+    d.plain = crate::math::fmod(d.dir, 90.0) == 0.0 && d.scale.iter().all(|x| x.abs() > 99.0 && x.abs() < 101.0);
+    d.mip = s.mip(d.scale);
+    d.big = d.scale[0].abs().max(d.scale[1].abs());
     d.dirty = false;
 }
-pub fn aabb(d: &mut Draw, s: &Skin) -> Rect {
+/// 画面での位置 (高品質ペンでなければ整数に丸める)
+#[inline(always)]
+pub fn at(p: v128) -> v128 {
+    if rt().cfg.hq { return f32x4_demote_f64x2_zero(p) }
+    let f = f64x2_floor(p);
+    f32x4_demote_f64x2_zero(f64x2_add(f, v128_and(f64x2_ge(f64x2_sub(p, f), f64x2_splat(0.5)), f64x2_splat(1.0))))
+}
+/// 位置を x, y に合わせる。動くたびにやると高くつくので、変形後の形が要る直前に呼ぶ
+#[inline]
+pub fn place(t: &mut Target) -> &mut Draw {
+    let (p, d) = (at(t.xy()), &mut t.draw);
+    unsafe {
+        let was = d.pos.as_mut_ptr() as *mut u64;
+        if i64x2_extract_lane::<0>(p) as u64 != was.read_unaligned() { v128_store64_lane::<0>(p, was); d.moved = true; d.inv_dirty = true }
+    }
+    d
+}
+pub fn aabb(t: &mut Target) -> Rect { let s = skin_of(t); aabb_of(t, s) }
+#[inline]
+pub fn aabb_of(t: &mut Target, s: &Skin) -> Rect {
+    let d = place(t);
     transform(d, s);
-    let m = d.m.map(|x| x as f64);
-    let x = (0.5 * m[0]).abs() + (0.5 * m[2]).abs();
-    let y = (0.5 * m[1]).abs() + (0.5 * m[3]).abs();
-    Rect { l: -x + m[4], r: x + m[4], b: -y + m[5], t: y + m[5] }
+    let ([x, y], px, py) = (d.half, d.m[4] as f64, d.m[5] as f64);
+    Rect { l: -x + px, r: x + px, b: -y + py, t: y + py }
 }
 fn inverse(d: &mut Draw, s: &Skin) {
     transform(d, s);
@@ -95,7 +149,13 @@ pub fn effect_uniform(i: usize, x: f64) -> f64 {
         _ => 1.0 - x.min(100.0).max(0.0) / 100.0,
     }
 }
-pub fn effect_bits(e: &[f64; 7]) -> u32 { (0..7).filter(|&i| e[i] != 0.0 && e[i] == e[i]).map(|i| 1 << i).sum() }
+#[inline]
+pub fn effect_bits(e: &[f64; 7]) -> u32 {
+    // ほとんどの絵は効果を使わない
+    let at = |i: usize| unsafe { v128_load(e.as_ptr().add(i) as *const v128) };
+    if !v128_any_true(v128_or(v128_or(at(0), at(2)), v128_or(at(4), at(5)))) { return 0 }
+    (0..7).filter(|&i| e[i] != 0.0 && e[i] == e[i]).map(|i| 1 << i).sum()
+}
 
 fn warp_point(e: &[f64; 7], bits: u32, s: &Skin, p: &mut [f32; 2]) {
     let u = |i| effect_uniform(i, e[i]);
@@ -138,19 +198,19 @@ pub fn load_silhouette(id: u32, s: &mut Skin) {
     s.cur_scale = s.want;
 }
 
-fn skin_id(t: &Target) -> u32 { rt().sprites[t.sprite as usize].costumes[t.costume as usize].skin }
+pub fn skin_id(t: &Target) -> u32 { rt().sprites[t.sprite as usize].costumes[t.costume as usize].skin }
 pub fn prepare(t: &mut Target) -> Item {
     let id = skin_id(t);
     let s = skin_of(t);
-    inverse(&mut t.draw, s);
+    inverse(place(t), s);
     let bits = effect_bits(&t.effects);
-    if s.svg { s.want = s.want.max(s.mip(t.draw.scale)) }
+    s.need(t.draw.mip);
     load_silhouette(id, s);
-    let near = !s.svg || (bits & 30 == 0 && crate::math::fmod(t.draw.dir, 90.0) == 0.0 && t.draw.scale.iter().all(|x| x.abs() > 99.0 && x.abs() < 101.0));
+    let near = !s.svg || (bits & 30 == 0 && t.draw.plain);
     Item { d: &mut t.draw, s, e: t.effects, bits, nearest: near, pre: false }
 }
-pub fn note_stamp(t: &mut Target) { let s = skin_of(t); if s.svg { s.want = s.want.max(1.0) } }
-pub fn note_drawn(t: &mut Target) { let s = skin_of(t); if s.svg { s.want = s.want.max(s.mip(t.draw.scale)) } }
+/// 描くときの解像度を覚える。先に place で位置を合わせておく
+pub fn note_drawn(t: &mut Target) { let s = skin_of(t); transform(&mut t.draw, s); s.need(t.draw.mip) }
 
 impl Item {
     fn local(&self, x: f64, y: f64) -> [f32; 2] {
@@ -222,25 +282,27 @@ fn hsv2rgb(c: [f64; 3]) -> [f64; 3] {
 
 // ---- 凸包による正確な外接矩形 ----
 
-pub fn fast_bounds(t: &mut Target) -> Rect {
-    if t.draw.hull_dirty || t.draw.hull.is_empty() { let s = skin_of(t); return aabb(&mut t.draw, s) }
+pub fn fast_bounds(t: &mut Target) -> Rect { let s = skin_of(t); fast_bounds_of(t, s) }
+#[inline]
+pub fn fast_bounds_of(t: &mut Target, s: &Skin) -> Rect {
+    if t.draw.hull_dirty || t.draw.hull.is_empty() { return aabb_of(t, s) }
     hull_rect(t, None)
 }
 fn hull_rect(t: &mut Target, slice: Option<f64>) -> Rect {
     let s = skin_of(t);
-    transform(&mut t.draw, s);
+    transform(place(t), s);
     let m = t.draw.m.map(|x| x as f64);
     let (hx, hy) = (1.0 / s.w / 2.0, 1.0 / s.h / 2.0);
-    let pts: Vec<(f64, f64)> = t.draw.hull.iter().map(|&(x, y)| {
+    let pts = t.draw.hull.iter().map(|&(x, y)| {
         let a = (0.5 + -x / s.w - hx) as f32 as f64;
         let b = (y / s.h - 0.5 + hy) as f32 as f64;
         ((a * m[0] + b * m[2] + m[4]) as f32 as f64, (a * m[1] + b * m[3] + m[5]) as f32 as f64)
-    }).collect();
-    let max = pts.iter().fold(f64::NEG_INFINITY, |a, p| a.max(p.1));
+    });
+    let max = if slice.is_some() { pts.clone().fold(f64::NEG_INFINITY, |a, p| a.max(p.1)) } else { 0.0 };
     let mut r = Rect { l: f64::INFINITY, r: f64::NEG_INFINITY, b: f64::INFINITY, t: f64::NEG_INFINITY };
     for p in pts {
         if slice.map_or(false, |s| p.1 <= max - s) { continue }
-        r.l = r.l.min(p.0); r.r = r.r.max(p.0); r.b = r.b.min(p.1); r.t = r.t.max(p.1);
+        r.l = least(p.0, r.l); r.r = most(p.0, r.r); r.b = least(p.1, r.b); r.t = most(p.1, r.t);
     }
     r
 }
@@ -276,8 +338,7 @@ pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
     if t.draw.hull.is_empty() {
         // 見えない・中身が空: 吹き出しは位置だけ、それ以外は変形後の矩形
         if bubble { return Rect { l: t.x, r: t.x, b: t.y, t: t.y } }
-        let s = skin_of(t);
-        return aabb(&mut t.draw, s);
+        return aabb(t);
     }
     hull_rect(t, if bubble { Some(8.0) } else { None })
 }
@@ -287,7 +348,7 @@ pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
 fn touching_bounds(t: &mut Target) -> Option<Rect> {
     let s = skin_of(t);
     if s.w == 0.0 || s.h == 0.0 { return None }
-    if s.svg { s.want = s.want.max(1.0) }
+    s.need(1.0);
     let r = fast_bounds(t).clamp_stage().snap();
     if r.empty() { None } else { Some(r) }
 }
@@ -335,8 +396,13 @@ pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool
         let it = prepare(o);
         add(fast_bounds(o), it);
     }
-    if r.pen_used {
-        if r.pen_dirty { flush_pen(); if r.pen_skin.px == 0 { r.pen_skin.px = alloc((r.pen_skin.iw * r.pen_skin.ih * 4) as u32) } unsafe { js_pen_read(r.pen_skin.px) } r.pen_dirty = false }
+    if r.flags.pen_used {
+        if r.flags.pen_dirty {
+            r.pen.flush();
+            if r.pen_skin.px == 0 { r.pen_skin.px = alloc((r.pen_skin.iw * r.pen_skin.ih * 4) as u32); r.pen_read = None }
+            if r.pen_read != Some(r.pen.version) { unsafe { js_pen_read(r.pen_skin.px) } r.pen_read = Some(r.pen.version) }
+            r.flags.pen_dirty = false; r.pen.rest();
+        }
         inverse(&mut r.pen_draw, &r.pen_skin);
         add(Rect { l: -r.cfg.hw, r: r.cfg.hw, b: -r.cfg.hh, t: r.cfg.hh }, Item { d: &mut r.pen_draw, s: &mut r.pen_skin, e: [0.0; 7], bits: 0, nearest: true, pre: true });
     }
@@ -382,8 +448,7 @@ pub fn fence(t: &mut Target, x: f64, y: f64) -> (f64, f64) {
     fence_slow(t, x, y)
 }
 fn fence_slow(t: &mut Target, mut x: f64, mut y: f64) -> (f64, f64) {
-    let s = skin_of(t);
-    let r = aabb(&mut t.draw, s);
+    let r = aabb(t);
     let (px, py) = (t.draw.pos[0] as f64, t.draw.pos[1] as f64);
     t.draw.ext = [r.l - px, r.r - px, r.b - py, r.t - py];
     t.draw.ext_ok = px.abs() < 1e6 && py.abs() < 1e6;

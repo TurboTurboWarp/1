@@ -32,6 +32,7 @@ export class Player {
             const s = r.skins[i] = await cache.get(key);
             c.rt.set_skin(i, s.w, s.h, s.cx, s.cy, s.svg ? 1 : 0, s.max);
         }));
+        r.prepare();
         c.rt.ready();
         p.rehearsal = opt.rehearse ? rehearse(c, files.get('project.json'), r.skins, opt.rehearse) : Promise.resolve(false);
         if (p.audio) Promise.all(sounds.map(async (f, i) => { p.sounds[i] = await loadSound(p.audio, files.get(f)); }));
@@ -56,6 +57,8 @@ export class Player {
             js_pen_lines: (at, n) => r().penLines(c().f32, at, n),
             js_pen_clear: () => r().penClear(),
             js_pen_stamps: (at, n) => r().penStamps(c().f32, at >>> 2, n),
+            js_pen_again: k => r().penAgain(k),
+            js_pen_settle: () => r().penSettle(),
             js_bubble: (id, think, at, n, right, size) => {
                 const s = r().bubble(id, c().text(at, n), think, right);
                 new Float64Array(c().memory.buffer, size >>> 0, 2).set(s);
@@ -105,7 +108,7 @@ export class Player {
     }
     draw () {
         this.fitPen();
-        const at = this.rt.draw_list(); this.renderer.draw(this.core.f32, at, this.rt.draw_count());
+        const at = this.rt.draw_list(); return this.renderer.draw(this.core.f32, at, this.rt.draw_count());
     }
     key (name, down) { this.rt.on_key(...this.core.send(name), down ? 1 : 0); }
     mouse (x, y, down) { this.pointer = [x, y]; const w = this.width / 2, h = this.height / 2; this.rt.on_mouse(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)), down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }

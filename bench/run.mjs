@@ -3,35 +3,11 @@
 // --rehearse ms: 緑の旗の前に、裏の Worker で試走する時間 (再生画面は 1500)。
 // --verify: 毎回状態を比較 (時間は参考値)。省略時: 時間だけ測る。
 import fs from 'node:fs';
-import http from 'node:http';
-import path from 'node:path';
-import os from 'node:os';
-import puppeteer from 'puppeteer-core';
+import {arg, ids as projectIds, launch, serve, titles} from './common.mjs';
 
-const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? d : typeof d === 'boolean' ? true : Number(process.argv[i + 1]); };
 const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1), warm = arg('warm', false), rehearse = arg('rehearse', 0);
-const args = process.argv.slice(2);
-let ids = args.filter((a, i) => /^\d+$/.test(a) && !/^--(frames|budget|jobs|rehearse)$/.test(args[i - 1] || ''));
-const titles = Object.fromEntries(JSON.parse(fs.readFileSync('bench/projects.json')).map(p => [p.id, p.title]));
-if (!ids.length) ids = Object.keys(titles).filter(id => fs.existsSync(`projects/${id}.sb3`));
-
-const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm'};
-const server = http.createServer((q, s) => {
-    const f = path.join('.', path.normalize(decodeURIComponent(q.url.split('?')[0])));
-    if (!fs.existsSync(f)) { s.writeHead(404); return s.end(); }
-    // 分離されたページでは時計の刻みが 100µs → 5µs になる
-    s.writeHead(200, {'content-type': types[path.extname(f)] || 'application/octet-stream', 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp'});
-    fs.createReadStream(f).pipe(s);
-}).listen(0);
-const base = `http://localhost:${server.address().port}/bench/page.html`;
-const find = () => {
-    if (process.env.CHROME) return process.env.CHROME;
-    const d = path.join(os.homedir(), '.cache/puppeteer/chrome');
-    const v = fs.readdirSync(d).sort().pop();
-    const s = path.join(d, v, fs.readdirSync(path.join(d, v))[0]);
-    return path.join(s, 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
-};
-const launch = () => puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]});
+const ids = projectIds();
+const {base, close} = await serve();
 
 let browser = await launch();
 // この作品は60フレーム台で TurboWarp の1フレームが数分になる
@@ -42,7 +18,7 @@ const run = async (fn, id, opt) => {
     const logs = [];
     page.on('pageerror', e => logs.push(String(e.message || e)));
     try {
-        await page.goto(base);
+        await page.goto(`${base}page.html`);
         await page.waitForFunction('window.ready');
         // MEMO_CHECK=1: 再利用できると判断しても本体を実行し、控えと同じか調べる (MEMO=1 で結果を表示)。MEMO_RANGE=a,b: 再利用する手続き・ループを番号で絞る (差異の原因を探すとき)
         if (process.env.MEMO_CHECK) await page.evaluate('window.memoCheck = true');
@@ -117,4 +93,4 @@ await Promise.all(Array.from({length: jobs}, async () => {
 fs.writeFileSync(`bench/out/${verify ? 'verify' : 'time'}.json`, JSON.stringify(results, null, 1));
 if (verify) console.log(`一致 ${results.filter(r => !r.error && !r.refError && !r.diff).length} / 差異 ${results.filter(r => r.diff).length} / エラー ${results.filter(r => r.error).length} / 比較不能 ${results.filter(r => r.refError).length}`);
 await browser.close();
-server.close();
+close();
