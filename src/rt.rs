@@ -44,23 +44,29 @@ pub struct Sprite {
     pub by_name: std::collections::HashMap<V, i32, crate::codegen::Fx>,
 }
 #[derive(Clone)]
-pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, pub rgba: [f32; 4], pub size: f64, pub c4: [f64; 4], pub edge: f64 }
+pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, /// 線に付ける [太さ, -, 色 (8ビットずつの RGB), 不透明度]
+    pub ink: [f32; 4], pub size: f64, pub c4: [f64; 4], pub edge: f64 }
 impl Pen {
     /// 太さ1と3の線は、画素の真ん中を通す (edge: ずらす量)
-    fn resize(&mut self, n: f64) { self.size = pen_clamp(n); self.edge = if self.size == 1.0 || self.size == 3.0 { 0.5 } else { 0.0 } }
+    fn resize(&mut self, n: f64) { self.size = pen_clamp(n); self.ink[0] = self.size as f32; self.edge = if self.size == 1.0 || self.size == 3.0 { 0.5 } else { 0.0 } }
 }
-pub struct Bubble { pub text: V, pub think: bool, pub right: bool, pub w: f64, pub h: f64, pub x: f64, pub y: f64, pub shown: bool, pub usage: u32 }
+pub struct Bubble { pub text: V, pub think: bool, pub right: bool, pub w: f64, pub h: f64, pub x: f64, pub y: f64, pub usage: u32 }
 
 #[repr(C)]
 pub struct Target {
     pub x: f64, pub y: f64, pub dir: f64, pub size: f64, pub volume: f64,
     pub costume: i32, pub visible: u32,
-    pub sprite: u32, pub style: u8, pub stage: bool, pub original: bool, pub draggable: bool, pub dragging: bool,
+    pub sprite: u32,
+    /// 動かすときに特別な扱いが要るもの (ステージ・ドラッグ中・吹き出しを出している)。odd でまとめて調べるので、4バイトを続けて置く
+    pub stage: bool, pub dragging: bool, pub talking: bool, _odd: bool,
+    pub style: u8, pub original: bool, pub draggable: bool,
     pub effects: [f64; 7], pub pen: Pen, pub draw: Draw, pub bubble: Bubble,
     pub edge: Vec<u8>, pub threads: Vec<(u32, Th)>, pub pitch: f64, pub pan: f64, pub inst: f64, pub id: u32,
     pub from: Option<Origin>,
 }
 impl Target {
+    #[inline(always)]
+    fn odd(&self) -> bool { unsafe { *(&self.stage as *const bool as *const u32) != 0 } }
     #[inline(always)]
     pub fn xy(&self) -> v128 { unsafe { v128_load(&self.x as *const f64 as *const v128) } }
 }
@@ -149,9 +155,9 @@ pub fn new_target(sprite: u32) -> *mut Target {
     unsafe {
         let p = std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(s.bytes as usize, 16)) as *mut Target;
         std::ptr::write(p, Target {
-            x: 0.0, y: 0.0, dir: 90.0, size: 100.0, volume: 100.0, costume: 0, visible: 1, sprite, style: 0, stage: sprite == 0, original: true, draggable: false, dragging: false,
-            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, rgba: [0.0, 0.0, 1.0, 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0], edge: 0.5 },
-            draw: Draw::new(), bubble: Bubble { text: EMPTY, think: false, right: true, w: 0.0, h: 0.0, x: 0.0, y: 0.0, shown: false, usage: 0 },
+            x: 0.0, y: 0.0, dir: 90.0, size: 100.0, volume: 100.0, costume: 0, visible: 1, sprite, stage: sprite == 0, dragging: false, talking: false, _odd: false, style: 0, original: true, draggable: false,
+            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, ink: [1.0, 0.0, f32::from_bits(255 << 16), 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0], edge: 0.5 },
+            draw: Draw::new(), bubble: Bubble { text: EMPTY, think: false, right: true, w: 0.0, h: 0.0, x: 0.0, y: 0.0, usage: 0 },
             edge: vec![0; s.nedge as usize], threads: Vec::new(), pitch: 0.0, pan: 0.0, inst: 0.0, id: r.next_id, from: None,
         });
         r.next_id += 1;
@@ -974,14 +980,22 @@ fn drag(t: &mut Target, x: f64, y: f64) { t.dragging = false; let p = t.pen.down
 
 #[inline]
 fn set_xy(t: &mut Target, x: f64, y: f64) {
-    if t.stage || t.dragging { return }
+    if t.odd() { return set_xy_odd(t, x, y) }
     let r = rt();
     let (x, y) = if r.cfg.fencing { fence(t, x, y) } else { (x, y) };
     // x, y はまとめて書く。別々に書いてすぐまとめて読むと、CPU が待たされる
     let to = f64x2(x, y);
-    if t.pen.down { r.pen.line(&t.pen, t.xy(), to) }
+    // 線を引けば更新要求も立つ
+    if t.pen.down { r.pen.line(&t.pen, t.xy(), to) } else if t.visible != 0 { r.flags.redraw = true }
     unsafe { v128_store(&mut t.x as *mut f64 as *mut v128, to) }
-    if t.visible != 0 { r.flags.redraw = true; if t.bubble.shown { place_bubble(t) } }
+}
+#[inline(never)]
+fn set_xy_odd(t: &mut Target, x: f64, y: f64) {
+    if t.stage || t.dragging { return }
+    t.talking = false;
+    set_xy(t, x, y);
+    t.talking = true;
+    if t.visible != 0 { place_bubble(t) }
 }
 /// 記録しておいたペン出力をもう一度出す
 pub fn emit_again(o: &memo::Out) {
@@ -1006,7 +1020,7 @@ fn update_scale(t: &mut Target) {
     let s = [sx as f32, t.size as f32];
     if t.draw.dir != d || t.draw.scale != s { t.draw.dir = d; t.draw.scale = s; t.draw.reshaped() }
 }
-fn visual(t: &mut Target) { if t.visible != 0 { rt().flags.redraw = true; if t.bubble.shown { place_bubble(t) } } }
+fn visual(t: &mut Target) { if t.visible != 0 { rt().flags.redraw = true; if t.talking { place_bubble(t) } } }
 pub fn update_all(t: &mut Target) {
     t.draw.hull_dirty = true;
     update_scale(t);
@@ -1238,7 +1252,16 @@ fn pen_update(p: &mut Pen) { let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0
 fn pen_apply(p: &mut Pen, c: [f64; 3]) {
     let a = 1.0 - p.tra / 100.0;
     p.c4 = [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, a];
-    p.rgba = [(p.c4[0] * a) as f32, (p.c4[1] * a) as f32, (p.c4[2] * a) as f32, a as f32];
+    p.ink[2] = f32::from_bits(c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16 | if a == 1.0 { 0 } else { ink_fix(c, a) << 24 });
+    p.ink[3] = a as f32;
+}
+/// 不透明度を掛けた色を、頂点シェーダーが f32 で求めたときの最下位ビットのずれ (1色 -3〜2 を6進で3桁)。
+/// 半透明の色はちょうど x.5 階調になりやすく、1ビットのずれで画素が変わる
+fn ink_fix(c: [f64; 3], a: f64) -> u32 {
+    (0..3).rev().fold(0, |n, i| {
+        let (want, got) = ((c[i] / 255.0 * a) as f32, c[i] as f32 / 255.0 * a as f32);
+        n * 6 + (want.to_bits() as i32).wrapping_sub(got.to_bits() as i32).clamp(-3, 2).rem_euclid(6) as u32
+    })
 }
 fn to_hsv(c: [f64; 3]) -> [f64; 3] {
     let [r, g, b] = c.map(|x| x / 255.0);
@@ -1283,13 +1306,13 @@ fn draw_bubble(t: &mut Target) {
     t.bubble.w = size[0]; t.bubble.h = size[1];
 }
 fn show_bubble(t: &mut Target) {
-    if !t.bubble.shown { t.bubble.shown = true; rt().draw_order.push(t as *mut Target as usize | 1) }
+    if !t.talking { t.talking = true; rt().draw_order.push(t as *mut Target as usize | 1) }
     draw_bubble(t);
     place_bubble(t);
 }
 fn hide_bubble(t: *mut Target) {
     let t = tg(t as u32);
-    if t.bubble.shown { t.bubble.shown = false; let k = t as *mut Target as usize | 1; rt().draw_order.retain(|&x| x != k); rt().flags.redraw = true }
+    if t.talking { t.talking = false; let k = t as *mut Target as usize | 1; rt().draw_order.retain(|&x| x != k); rt().flags.redraw = true }
 }
 fn place_bubble(t: &mut Target) {
     if t.visible == 0 { return }

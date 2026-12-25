@@ -135,7 +135,7 @@ const recordTtw = () => {
                 if (!r[name]) continue;
                 wrap(name, (...a) => {
                     count.calls++;
-                    if (name === 'penLines') { count.line += a[2]; calls.push([name, keep(a[0], a[1] >>> 2, a[2] * 10) * 4, a[2]]); }
+                    if (name === 'penLines') { count.line += a[2]; calls.push([name, keep(a[0], a[1] >>> 2, a[2] * 8) * 4, a[2]]); }
                     else if (name === 'penStamps') { count.stamp += a[2]; calls.push([name, keep(a[0], a[1], a[2] * 24), a[2]]); }
                     else if (name === 'draw') { count.items += a[2]; calls.push([name, keep(a[0], a[1] >>> 2, a[2] * 20) * 4, a[2]]); }
                     else { if (name === 'penClear') count.clear++; calls.push([name, ...a]); }

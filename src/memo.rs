@@ -355,7 +355,7 @@ impl Attrs {
         Attrs { n: [t.x, t.y, t.dir, t.size, t.volume].map(f64::to_bits), costume: t.costume, visible: t.visible, style: t.style, effects: t.effects.map(f64::to_bits), pen: t.pen.clone() }
     }
     fn same(&self, o: &Attrs) -> bool {
-        let p = |p: &Pen| ([p.hue, p.sat, p.bri, p.tra, p.shade, p.size, p.c4[0], p.c4[1], p.c4[2], p.c4[3]].map(f64::to_bits), p.down, p.rgba.map(f32::to_bits));
+        let p = |p: &Pen| ([p.hue, p.sat, p.bri, p.tra, p.shade, p.size, p.c4[0], p.c4[1], p.c4[2], p.c4[3]].map(f64::to_bits), p.down, p.ink.map(f32::to_bits));
         self.n == o.n && self.costume == o.costume && self.visible == o.visible && self.style == o.style && self.effects == o.effects && p(&self.pen) == p(&o.pen)
     }
     fn put_back(&self, t: &mut Target) {
@@ -377,7 +377,7 @@ extern "C" fn memo_begin(id: u32) -> i32 {
 }
 fn begin(m: &mut Memo, id: u32) -> i32 {
     let t = unsafe { &mut *(m.target as *mut Target) };
-    if m.on || unsafe { id < RANGE.0 || id >= RANGE.1 } || t.dragging || t.bubble.text != EMPTY || t.bubble.shown { return 0 }
+    if m.on || unsafe { id < RANGE.0 || id >= RANGE.1 } || t.dragging || t.bubble.text != EMPTY || t.talking { return 0 }
     let args = unsafe { &(&*(&raw const ARGS))[..m.nparams] };
     let attrs = if m.attr { Some(Attrs::of(t)) } else { None };
     let input = if m.input { unsafe { INPUT } } else { 0 };

@@ -2,7 +2,7 @@
 // 精度指定 (mediump) と式の形は scratch-render に合わせる。変えると画素値が±1ずれ、色の当たり判定が変わり得る
 const penVs = `#version 300 es
 precision mediump float;
-layout(location=0) in vec2 p; layout(location=1) in vec4 color; layout(location=2) in vec2 tl0; layout(location=3) in vec4 pts0;
+layout(location=0) in vec2 p; layout(location=1) in highp vec4 rgb; layout(location=2) in vec2 tl0; layout(location=3) in vec4 pts0; layout(location=4) in highp float a;
 uniform vec2 stage; uniform float k;
 out vec4 vc; out float th; out float len; out vec2 uv;
 void main() {
@@ -21,7 +21,10 @@ void main() {
   q += pts.xy;
   q *= 2.0 / stage;
   gl_Position = vec4(q, 0, 1);
-  vc = color; th = tl.x; len = tl.y;
+  // rgb.a: CPU で求めた正しい値との最下位ビットのずれ (src/rt.rs の ink_fix)
+  highp ivec3 fix = (ivec3(rgb.a * 255.0 + 0.5) / ivec3(1, 6, 36)) % 6;
+  highp vec3 c = rgb.rgb * a;
+  vc = vec4(intBitsToFloat(floatBitsToInt(c) + fix - ivec3(greaterThan(fix, ivec3(2))) * 6), a); th = tl.x; len = tl.y;
 }`;
 const PEN_FS = `#version 300 es
 precision mediump float;
@@ -167,7 +170,8 @@ export class Renderer {
         buffer([0, 0, 1, 0, 0, 1, 1, 1]);
         attribs([[0, 2, 0]], 2);
         this.lines = buffer();
-        attribs([[1, 4, 0], [3, 4, 4], [2, 2, 8]], 10, true);
+        attribs([[3, 4, 0], [2, 2, 4], [4, 1, 7]], 8, true);
+        gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 32, 24); gl.vertexAttribDivisor(1, 1);
         this.itemVao = vao();
         gl.bindBuffer(gl.ARRAY_BUFFER, corners); attribs(quad, 4);
         this.items = buffer();
@@ -346,7 +350,7 @@ export class Renderer {
         this.use(this.pen);
         gl.bindVertexArray(this.lineVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.lines);
-        gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, ptr >>> 2, n * 10);
+        gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, ptr >>> 2, n * 8);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
     }
     /** f32[i..] から STAMP 個ずつ n 件 */

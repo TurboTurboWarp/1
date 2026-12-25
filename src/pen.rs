@@ -17,8 +17,8 @@ extern "C" {
     fn js_pen_settle();
 }
 
-/// 線1本 [r, g, b, a, x, y, dx, dy, 太さ, 長さ] / スタンプ1個の数の個数
-pub const LINE: usize = 10;
+/// 線1本 [x, y, dx, dy, 太さ, 長さ, 色 (8ビットずつの RGB), 不透明度] / スタンプ1個の数の個数
+pub const LINE: usize = 8;
 pub const STAMP: usize = 24;
 /// これだけ溜まったら、step の途中でも描き始める
 const CHUNK: usize = 65536 * LINE;
@@ -72,9 +72,9 @@ impl Stream {
 /// 画面の外にあるか、透明な線
 fn hidden(l: &[f32]) -> bool {
     let c = &rt::rt().cfg;
-    let m = l[8] * 0.5 + 2.0;
+    let m = l[4] * 0.5 + 2.0;
     let out = |a: f32, d: f32, half: f64| { let (b, h) = (a + d, half as f32 + m); a < -h && b < -h || a > h && b > h };
-    l[3] == 0.0 || out(l[4], l[6], c.hw) || out(l[5], l[7], c.hh)
+    l[7] == 0.0 || out(l[0], l[2], c.hw) || out(l[1], l[3], c.hh)
 }
 /// 先頭から何個がビット単位で同じか
 fn equal(a: &[f32], b: &[f32]) -> usize {
@@ -270,7 +270,6 @@ unsafe fn put(at: *mut f32, pen: &Pen, from: v128, to: v128) {
     let e = f64x2_mul(d, d);
     let len = f64x2_sqrt(f64x2_add(e, i64x2_shuffle::<1, 0>(e, e)));
     let at = at as *mut v128;
-    v128_store(at, v128_load(pen.rgba.as_ptr() as *const v128));
-    v128_store(at.add(1), i64x2_shuffle::<0, 2>(f32x4_demote_f64x2_zero(p), f32x4_demote_f64x2_zero(d)));
-    v128_store64_lane::<0>(f32x4_demote_f64x2_zero(v128_load64_lane::<0>(len, &pen.size as *const f64 as *const u64)), at.add(2) as *mut u64);
+    v128_store(at, i64x2_shuffle::<0, 2>(f32x4_demote_f64x2_zero(p), f32x4_demote_f64x2_zero(d)));
+    v128_store(at.add(1), i32x4_shuffle::<0, 4, 2, 3>(v128_load(pen.ink.as_ptr() as *const v128), f32x4_demote_f64x2_zero(len)));
 }
