@@ -6,7 +6,7 @@ use crate::value::*;
 use crate::{esc, out};
 
 /// state() の1件の長さ。並びは web/host.js の STATE と揃える
-const ROW: usize = 28;
+const ROW: usize = 32;
 static mut ROWS: Vec<f64> = Vec::new();
 
 fn target(t: u32) -> &'static mut Target { unsafe { &mut *(t as *mut Target) } }
@@ -28,6 +28,7 @@ extern "C" fn state(all: u32) -> u32 {
         o.extend(t.effects);
         let k = &t.pen;
         o.extend([k.down as u32 as f64, k.hue, k.sat, k.bri, k.tra, k.shade, k.size]);
+        o.extend(k.c4);
         o.push(t.bubble.think as u32 as f64);
         debug_assert!(o.len() - n == ROW);
     }

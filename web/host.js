@@ -4,7 +4,7 @@
 export const STATE = [
     'ptr', 'sprite', 'original', 'x', 'y', 'direction', 'size', 'volume', 'costume', 'visible', 'style', 'draggable', 'layer',
     'color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost',
-    'penDown', 'penColor', 'penSaturation', 'penBrightness', 'penTransparency', 'penShade', 'penSize', 'think'
+    'penDown', 'penColor', 'penSaturation', 'penBrightness', 'penTransparency', 'penShade', 'penSize', 'penR', 'penG', 'penB', 'penA', 'think'
 ];
 /** 'style' の番号 → Scratch の回転方法 */
 export const STYLES = ['all around', 'left-right', "don't rotate"];
