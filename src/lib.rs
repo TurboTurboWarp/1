@@ -180,7 +180,8 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     }
     info.push_str("],\"sprites\":[");
     for (i, s) in r.sprites.iter().enumerate() { if i > 0 { info.push(',') } esc(&mut info, &s.name) }
-    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"colors\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching_color" | "color_touching"))), codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
+    r.pen.exact = ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching_color" | "color_touching")));
+    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"colors\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, r.pen.exact, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
     unsafe { INFO = info }

@@ -236,7 +236,7 @@ const calibrate = async (module, kind, n) => {
     core.rt.memo_range(1, 0); // 再利用を止める
     core.rt.green_flag();
     // 時計の刻みが粗いので、1回に測る量はそろえる
-    const steps = 40000 / n;
+    const steps = 400000 / n;
     let best = Infinity;
     for (let i = 0; i < 300; i++) { lines = stamps = 0; const t = now(); for (let j = 0; j < steps; j++) core.rt.step(); const d = now() - t; if (i > 50) best = Math.min(best, d / steps); }
     if (kind === 'line' && lines < n || kind === "stamp" && stamps < n || still && lines) throw new Error(`較正に失敗: ${kind} ${lines} ${stamps}`);
@@ -247,6 +247,6 @@ const calibrate = async (module, kind, n) => {
 window.calibrate = async (url = '../dist/ttw.wasm') => {
     const module = await WebAssembly.compileStreaming(fetch(url)), best = {}, runs = {move: 40000, line: 40000, still: 40000, few: 1000, stamp: 1000};
     for (let i = 0; i < 8; i++) for (const k in runs) best[k] = Math.min(best[k] ?? Infinity, await calibrate(module, k, runs[k]));
-    return {move: best.move, line: best.line - best.move, stamp: best.stamp - best.few, same: Math.max(0, best.still - best.line)};
+    return {move: best.move, line: best.line - best.move, stamp: best.stamp - best.few, same: best.still - best.line};
 };
 window.ready = true;

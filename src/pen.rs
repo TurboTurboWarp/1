@@ -1,5 +1,5 @@
 //! ペンへの出力をまとめる。線とスタンプを1本の列に溜め、step の終わりか、ペン画面の画素が要るときに描く。
-//! 全消しから始まる列が、いまペン画面に描いてある列と同じなら描き直さない (続きが増えただけなら、増えた分だけ描く)。
+//! 全消しから始まる列は、いまペン画面に描いてある列をなぞりながら比べ、最後まで同じなら描き直さない (続きが増えただけなら、増えた分だけ描く)。
 //! 画面の外や透明の線は、違っていても絵は同じなので数えない。
 //! 全消しせずに毎回同じ列を重ねるときは、重ねても絵が変わらなくなったのを描く側が確かめたら、描くのをやめる。
 use crate::memo;
@@ -17,7 +17,7 @@ extern "C" {
     fn js_pen_settle();
 }
 
-/// 線1本 [x, y, dx, dy, 太さ, 長さ, 色 (8ビットずつの RGB), 不透明度] / スタンプ1個の数の個数
+/// 線1本 [x, y, dx, dy, 太さ, 長さ (exact でなければ 0), 色 (8ビットずつの RGB), 不透明度] / スタンプ1個の数の個数
 pub const LINE: usize = 8;
 pub const STAMP: usize = 24;
 /// これだけ溜まったら、step の途中でも描き始める
@@ -29,44 +29,28 @@ const MAX: usize = CHUNK * 4;
 struct Stream { data: Vec<f32>, runs: Vec<(usize, bool)> } // runs: (始まり, スタンプか)
 impl Stream {
     fn clear(&mut self) { self.data.clear(); self.runs.clear() }
-    fn starts_with(&self, o: &Stream) -> bool {
-        self.data.len() >= o.data.len() && self.runs.len() >= o.runs.len() && self.runs[..o.runs.len()] == o.runs[..] && equal(&self.data, &o.data) == o.data.len()
-    }
+    /// 始めの n 個だけにする
+    fn cut(&mut self, n: usize) { self.data.truncate(n); while self.runs.last().map_or(false, |r| r.0 >= n) { self.runs.pop(); } }
     /// i 番目の区間の終わり
     fn end(&self, i: usize) -> usize { self.runs.get(i + 1).map_or(self.data.len(), |r| r.0) }
-    /// この列をどこまで描けば o を全部描いたのと同じ絵になるか。見えない線は、増えても減っても変わっても同じとみなす
-    fn covers(&self, o: &Stream) -> Option<usize> {
-        let (mut i, mut j, mut a, mut b) = (0, 0, 0, 0);
-        loop {
-            while a < self.runs.len() && i == self.end(a) { a += 1 }
-            while b < o.runs.len() && j == o.end(b) { b += 1 }
-            if b == o.runs.len() { return Some(i) }
-            let (p, q) = (self.runs.get(a).map(|r| r.1), o.runs[b].1);
-            if p == Some(q) {
-                let n = equal(&self.data[i..self.end(a)], &o.data[j..o.end(b)]);
-                let n = n - n % if q { STAMP } else { LINE };
-                i += n; j += n;
-                if n > 0 { continue }
-            }
-            // ここで違っている。どちらかが見えない線なら飛ばす
-            let (u, v) = (p == Some(false) && hidden(&self.data[i..]), !q && hidden(&o.data[j..]));
-            if !u && !v { return None }
-            if u { i += LINE }
-            if v { j += LINE }
-        }
-    }
-    /// at 以降に見えるものがあるか
-    fn visible(&self, at: usize) -> bool {
+    /// from から to までに見えるものがあるか
+    fn visible(&self, from: usize, to: usize) -> bool {
         let mut any = false;
-        self.each(at, |stamp, v| any = any || stamp || !v.chunks_exact(LINE).all(hidden));
+        self.each(from, to, |stamp, v| any = any || stamp || !v.chunks_exact(LINE).all(hidden));
         any
     }
-    /// at 以降を種類ごとに分けて渡す
-    fn each(&self, at: usize, mut f: impl FnMut(bool, &[f32])) {
-        for (i, &(from, stamp)) in self.runs.iter().enumerate() {
-            let (a, b) = (from.max(at), self.runs.get(i + 1).map_or(self.data.len(), |r| r.0));
+    /// from から to までを種類ごとに分けて渡す
+    fn each(&self, from: usize, to: usize, mut f: impl FnMut(bool, &[f32])) {
+        for (i, &(start, stamp)) in self.runs.iter().enumerate() {
+            let (a, b) = (start.max(from), self.end(i).min(to));
             if a < b { f(stamp, &self.data[a..b]) }
         }
+    }
+    fn draw(&self, from: usize) {
+        self.each(from, usize::MAX, |stamp, v| unsafe {
+            let p = v.as_ptr() as u32;
+            if stamp { js_pen_stamps(p, (v.len() / STAMP) as u32) } else { js_pen_lines(p, (v.len() / LINE) as u32) }
+        })
     }
 }
 /// 画面の外にあるか、透明な線
@@ -91,10 +75,18 @@ fn equal(a: &[f32], b: &[f32]) -> usize {
 }
 
 pub struct Out {
-    /// 次の線を書く場所。end より手前なら、確かめることは何も無くそのまま書ける。
-    /// 場所が足りない・線を溜めている途中でない・更新要求が降りている・記録中のどれかなら end は 0 で、add_slow を通る
+    /// 次の線を置く場所。end より手前なら、確かめることは何も無くそのまま進める。
+    /// 場所が足りない・線を溜めている途中でない・更新要求が降りている・記録中のどれかなら end は 0 で、line_slow を通る。
+    /// なぞっている間 (echo) は held の中を指し、end が 0 でも正しい
     at: *mut f32, end: *mut f32,
-    /// 中身の長さは、線を直に書いた分だけ遅れる。使う前に settle を呼ぶ
+    /// なぞっている: ここまでの列は、前に描いた held の先頭と同じ絵になる。書かずに、同じかどうかだけを確かめながら進む。
+    /// 違うものが来たら、そこから先を上書きする (split)
+    echo: bool,
+    /// 色を判定に使う作品なので、線の長さも正確に求めて渡す。ほかの作品では 0 にしておき、頂点シェーダーが求める
+    pub exact: bool,
+    /// なぞっているのが held の何番目の区間か
+    run: usize,
+    /// 中身の長さは、線を直に書いた分だけ遅れる。使う前に settle を呼ぶ。なぞっている間は使わない
     cur: Stream,
     /// held_ok なら、ペン画面 = 全消し + held
     held: Stream, held_ok: bool,
@@ -102,12 +94,11 @@ pub struct Out {
     repeat: u32,
     /// もう一度 held を重ねても、ペン画面は変わらない
     calm: bool,
-    /// 控え (held) を取るかの見込み。2つの列を交互に使うと、キャッシュから溢れて書くのが遅くなる。
-    /// miss: 全消しから始まる列が、続けて何回控えと違ったか / head: 重ねる列の長さと始めの数本
-    miss: u32, head: (usize, [u32; LINE * 8]),
+    /// 1つの step で何度も全消しする作品なら 1以上。次の全消しの後に備えて held を残す。/ この step で、控えと違うものを書いた
+    spare: u32, spoilt: bool,
     /// 長すぎて、cur は途中からしか残っていない
     cut: bool,
-    /// cur は全消しから始まる / その全消しをまだ画面に反映していない
+    /// 今の列は全消しから始まる / その全消しをまだ画面に反映していない
     fresh: bool, due: bool,
     /// cur のうち描き終えたところ
     sent: usize,
@@ -123,19 +114,34 @@ pub struct Out {
 impl Out {
     pub fn new() -> Self {
         let p = std::ptr::null_mut();
-        Out { at: p, end: p, cur: Stream::default(), held: Stream::default(), held_ok: false, repeat: 0, calm: false, miss: 0, head: (0, [0; LINE * 8]), cut: false, fresh: false, due: false, sent: 0, kind: 0, limit: 0, version: 0, seen: 0, blank: true }
+        Out { at: p, end: p, echo: false, exact: false, run: 0, cur: Stream::default(), held: Stream::default(), held_ok: false, repeat: 0, calm: false, spare: 0, spoilt: false, cut: false, fresh: false, due: false, sent: 0, kind: 0, limit: 0, version: 0, seen: 0, blank: true }
     }
     /// 直に書いた線の分だけ長さを合わせ、次の線からは確かめる道を通らせる
     fn settle(&mut self) {
-        if !self.end.is_null() { let n = self.len(); unsafe { self.cur.data.set_len(n) } self.end = std::ptr::null_mut() }
+        if !self.end.is_null() { if !self.echo { let n = self.len(); unsafe { self.cur.data.set_len(n) } } self.end = std::ptr::null_mut() }
     }
     /// 更新要求を降ろしたときに呼ぶ。次の線でまた立てる
     pub fn rest(&mut self) { self.settle() }
+    pub fn len(&self) -> usize {
+        if self.echo { (self.at as usize - self.held.data.as_ptr() as usize) / 4 }
+        else if self.end.is_null() { self.cur.data.len() }
+        else { (self.at as usize - self.cur.data.as_ptr() as usize) / 4 }
+    }
+    /// at 以降に溜めたもの
+    pub fn since(&mut self, at: usize, f: impl FnMut(bool, &[f32])) { self.settle(); let n = self.len(); (if self.echo { &self.held } else { &self.cur }).each(at, n, f) }
+
     /// from から to への線。ペンを使う作品で最も多く通る
     #[inline(always)]
     pub fn line(&mut self, pen: &Pen, from: v128, to: v128) {
         if self.at >= self.end { return self.line_slow(pen, from, to) }
-        unsafe { put(self.at, pen, from, to); self.at = self.at.add(LINE) }
+        unsafe {
+            let ((a, d), b, p) = (place(pen, from, to), v128_load(pen.ink.as_ptr() as *const v128), self.at as *mut v128);
+            if !(self.echo | self.exact) { v128_store(p, a); v128_store(p.add(1), b) }
+            // 長さは位置で決まるので、比べるときは要らない
+            else if !self.echo { v128_store(p, a); v128_store(p.add(1), i32x4_shuffle::<0, 4, 2, 3>(b, length(d))) }
+            else if v128_any_true(v128_or(v128_xor(v128_load(p), a), v128_and(v128_xor(v128_load(p.add(1)), b), i32x4(-1, 0, -1, -1)))) { return self.line_slow(pen, from, to) }
+            self.at = self.at.add(LINE)
+        }
     }
     #[inline(never)]
     fn line_slow(&mut self, pen: &Pen, from: v128, to: v128) {
@@ -146,18 +152,33 @@ impl Out {
             for v in [from, to] { rt::hash_f(f64x2_extract_lane::<0>(v)); rt::hash_f(f64x2_extract_lane::<1>(v)) }
             for v in [pen.size, pen.c4[0], pen.c4[1], pen.c4[2], pen.c4[3]] { rt::hash_f(v) }
         }
-        if self.kind != 1 { self.begin(1) }
         let mut l = [0.0; LINE];
-        unsafe { put(l.as_mut_ptr(), pen, from, to) }
-        self.push(&l);
-        // more で空になっていたら、次の線も begin から
-        if self.kind == 1 && !r.trace { unsafe {
+        let (a, d) = unsafe { place(pen, from, to) };
+        unsafe { v128_store(l.as_mut_ptr() as *mut v128, a) }
+        l[4..].copy_from_slice(&pen.ink);
+        if self.exact { l[5] = f32x4_extract_lane::<0>(length(d)) }
+        self.push(1, &l);
+        if r.trace { return }
+        // 次の線からは速い道を通れるか。more で空になっていたら、次の線も begin から
+        if self.echo { if let Some(&(_, false)) = self.held.runs.get(self.run) { self.end = unsafe { self.held.data.as_mut_ptr().add(self.held.end(self.run)) } } }
+        else if self.kind == 1 { unsafe {
             let p = self.cur.data.as_mut_ptr();
             self.at = p.add(self.cur.data.len()); self.end = p.add(self.limit);
         } }
     }
-    pub fn stamp(&mut self, l: [v128; STAMP / 4]) { 
+    pub fn stamp(&mut self, l: [v128; STAMP / 4]) {
         self.settle();
+        // 書く先と比べる先は、どちらも v128 のまま扱う (f32 で書いてすぐ v128 で読むと待たされる。逆も同じ)
+        if self.echo {
+            let n = self.len();
+            if self.held.end(self.run) <= n { self.run += 1 }
+            if n + STAMP <= self.held.data.len() && self.held.runs[self.run].1 {
+                let p = self.at as *const v128;
+                let x = |i: usize| unsafe { v128_xor(v128_load(p.add(i)), l[i]) };
+                if !v128_any_true(v128_or(v128_or(v128_or(x(0), x(1)), v128_or(x(2), x(3))), v128_or(x(4), x(5)))) { self.at = unsafe { self.at.add(STAMP) }; return }
+            }
+            if self.trace(true, unsafe { &*(&l as *const _ as *const [f32; STAMP]) }) { return }
+        }
         if self.kind != 2 { self.begin(2) }
         let d = &mut self.cur.data;
         let n = d.len() + STAMP;
@@ -168,12 +189,61 @@ impl Out {
         }
         if n >= self.limit { self.more() }
     }
+    /// 線・スタンプ1個
     #[inline(always)]
-    fn push(&mut self, l: &[f32]) {
+    fn push(&mut self, kind: u8, l: &[f32]) {
+        if self.echo && self.trace(kind == 2, l) { return }
+        if self.kind != kind { self.begin(kind) }
         let d = &mut self.cur.data;
         let n = d.len() + l.len();
         unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), d.as_mut_ptr().add(n - l.len()), l.len()); d.set_len(n) }
         if n >= self.limit { self.more() }
+    }
+    /// なぞっているときに l が来た。まだ同じ絵なら進めて true。違ってきたら、なぞるのをやめて false。
+    /// 見えない線は、増えても減っても変わっても同じとみなす
+    fn trace(&mut self, stamp: bool, l: &[f32]) -> bool {
+        let faint = !stamp && hidden(l);
+        // 再利用の記録中は、出てきたとおりの列を残す
+        let exact = memo::recording();
+        loop {
+            let n = self.len();
+            if n == self.held.data.len() {
+                if faint && !exact { return true }
+                self.split();
+                // 前の分はもう描いてある
+                if self.fresh { self.due = false; self.sent = n }
+                return false
+            }
+            while self.held.end(self.run) <= n { self.run += 1 }
+            let kind = self.held.runs[self.run].1;
+            let old = &mut self.held.data[n..n + if kind { STAMP } else { LINE }];
+            if kind == stamp && old.iter().zip(l).enumerate().all(|(i, (a, b))| a.to_bits() == b.to_bits() || !stamp && i == 5) { self.at = unsafe { self.at.add(l.len()) }; return true }
+            let gone = !kind && hidden(old);
+            if faint && gone { old.copy_from_slice(l); self.at = unsafe { self.at.add(LINE) }; return true }
+            if exact || !faint && !gone { self.split(); return false }
+            if faint { return true }
+            self.at = unsafe { self.at.add(LINE) }
+        }
+    }
+    /// なぞるのをやめ、ここまでを cur にする。前の列の残りは捨てる
+    fn split(&mut self) {
+        let n = self.len();
+        self.echo = false; self.end = std::ptr::null_mut();
+        if self.fresh { self.spoilt = true }
+        if self.fresh && self.spare > 0 {
+            self.cur.clear();
+            self.cur.data.extend_from_slice(&self.held.data[..n]);
+            self.cur.runs.extend(self.held.runs.iter().filter(|r| r.0 < n));
+        } else {
+            std::mem::swap(&mut self.cur, &mut self.held);
+            self.cur.cut(n);
+            self.held_ok = false; self.repeat = 0; self.calm = false;
+        }
+        // cur の続きから書けるようにする
+        let d = &self.cur.data;
+        self.limit = d.capacity().saturating_sub(STAMP).min((n / CHUNK + 1) * CHUNK);
+        if self.limit < n { self.grow(n + CHUNK / 16) }
+        self.kind = self.cur.runs.last().map_or(0, |r| 1 + r.1 as u8);
     }
     #[inline(never)]
     fn begin(&mut self, kind: u8) {
@@ -186,90 +256,109 @@ impl Out {
     fn more(&mut self) {
         let n = self.cur.data.len();
         if n < CHUNK { return self.grow((n * 4).min(CHUNK)) }
-        // いま描いてある絵と同じ途中なら、最後まで待つ
-        if !((self.due && self.held_ok || self.calm && !self.fresh && !self.cut) && self.held.starts_with(&self.cur)) { self.flush() }
-        if n + CHUNK <= MAX { return self.grow(n + CHUNK) }
         self.flush();
+        if n + CHUNK <= MAX { return self.grow(n + CHUNK) }
         if memo::recording() { memo::log_pen(self, true) }
-        self.empty();
+        self.cur.clear();
+        self.reset();
         self.cut = true;
     }
     /// 線・スタンプの列をまとめて足す
     pub fn extend(&mut self, stamp: bool, v: &[f32]) {
         self.settle();
-        for c in v.chunks(if stamp { STAMP } else { LINE } * 4096) {
-            let kind = 1 + stamp as u8;
+        let (kind, unit) = (1 + stamp as u8, if stamp { STAMP } else { LINE });
+        let mut v = v;
+        while self.echo && !v.is_empty() {
+            let n = self.len();
+            while self.run < self.held.runs.len() && self.held.end(self.run) <= n { self.run += 1 }
+            if self.held.runs.get(self.run).map_or(false, |r| r.1 == stamp) {
+                let k = equal(&self.held.data[n..self.held.end(self.run)], v) / unit * unit;
+                self.at = unsafe { self.at.add(k) };
+                v = &v[k..];
+            }
+            if !v.is_empty() && self.trace(stamp, &v[..unit]) { v = &v[unit..] }
+        }
+        for c in v.chunks(unit * 4096) {
             if self.kind != kind { self.begin(kind) }
             // 場所は STAMP 個しか余らせていないので、足りなければ先に広げる
-            let need = self.cur.data.len() + c.len();
-            if need > self.limit { self.cur.data.reserve(c.len() + STAMP) }
-            self.push(c);
+            let n = self.cur.data.len() + c.len();
+            if n > self.limit { self.cur.data.reserve(c.len() + STAMP) }
+            self.cur.data.extend_from_slice(c);
+            if n >= self.limit { self.more() }
         }
     }
-    fn empty(&mut self) {
-        self.cur.clear();
-        self.sent = 0; self.kind = 0; self.fresh = false; self.due = false;
+    fn reset(&mut self) {
+        self.sent = 0; self.kind = 0; self.fresh = false; self.due = false; self.echo = false;
+        self.end = std::ptr::null_mut();
         self.limit = self.cur.data.capacity().saturating_sub(STAMP).min(CHUNK);
     }
+    /// held を先頭からなぞり始める
+    fn follow(&mut self) { self.echo = true; self.run = 0; self.at = self.held.data.as_mut_ptr() }
     /// 全消し。再利用の記録中なら、先に memo::log_clear を呼ぶこと
-    pub fn clear(&mut self) { self.settle(); self.empty(); self.cut = false; self.fresh = true; self.due = true }
+    pub fn clear(&mut self) {
+        self.settle();
+        if self.spoilt { self.spare = 60; self.spoilt = false }
+        self.cur.clear(); self.reset();
+        self.cut = false; self.fresh = true; self.due = true;
+        if self.held_ok { self.follow() }
+    }
     /// 溜まっている分を描く
     pub fn flush(&mut self) {
         self.settle();
-        if self.due {
-            self.due = false;
-            let n = if self.held_ok { self.cur.covers(&self.held) } else { None };
-            self.miss = if n.is_some() { 0 } else { self.miss.wrapping_add(1) };
-            if let Some(n) = n { self.sent = n }
-            else { self.touched(); self.blank = true; unsafe { js_pen_clear() } }
+        if self.echo {
+            let n = self.len();
+            // 今のペン画面が、ちょうどここまでの絵になっているか
+            if if self.fresh { !self.held.visible(n, usize::MAX) } else { !self.held.visible(0, n) } { return }
+            self.split();
         }
-        if !self.cur.visible(self.sent) { self.sent = self.cur.data.len(); return }
-        self.touched();
-        self.cur.each(self.sent, |stamp, v| unsafe {
-            let p = v.as_ptr() as u32;
-            if stamp { js_pen_stamps(p, (v.len() / STAMP) as u32) } else { js_pen_lines(p, (v.len() / LINE) as u32) }
-        });
-        self.sent = self.cur.data.len();
+        if self.due { self.due = false; self.touched(); self.blank = true; unsafe { js_pen_clear() } }
+        let n = self.cur.data.len();
+        if self.cur.visible(self.sent, n) { self.touched(); self.cur.draw(self.sent) }
+        self.sent = n;
     }
     /// step の終わり
     pub fn finish(&mut self) {
         self.settle();
-        let k = self.repeat;
-        if k > 0 && !self.fresh && !self.cut && !self.cur.data.is_empty() && self.cur.data.len() == self.held.data.len() && self.cur.starts_with(&self.held) {
-            let r = if self.calm { 1 } else { unsafe { js_pen_again(k) } };
-            if r != 1 { self.flush() }
-            if r == 2 { unsafe { js_pen_settle() } }
-            self.repeat = k + 1; self.calm = r == 1;
+        let (k, n) = (self.repeat, self.len());
+        if self.echo && !self.fresh && (n == 0 || !self.held.visible(n, usize::MAX)) {
+            if n > 0 {
+                let r = if self.calm { 1 } else { unsafe { js_pen_again(k) } };
+                if r != 1 { self.changed(); self.held.draw(0) }
+                if r == 2 { unsafe { js_pen_settle() } }
+                self.repeat = k + 1; self.calm = r == 1;
+            }
         } else {
             self.flush();
-            if self.fresh {
-                // 違い続けているなら、ときどき確かめるだけにする
-                self.held_ok = self.miss < 4 || self.miss % 8 == 0;
-                if self.held_ok { std::mem::swap(&mut self.cur, &mut self.held) }
-            } else if !self.cut && self.version != self.seen {
-                let d = &self.cur.data;
-                let mut head = (d.len(), [0; LINE * 8]);
-                for (a, b) in head.1.iter_mut().zip(d) { *a = b.to_bits() }
-                if head == self.head { std::mem::swap(&mut self.cur, &mut self.held); self.repeat = 1 } else { self.head = head }
+            // なぞり終えたなら、控えはそのまま使える
+            if !self.echo && !self.cut && (self.fresh || self.version != self.seen) {
+                std::mem::swap(&mut self.cur, &mut self.held);
+                self.held_ok = self.fresh; self.repeat = !self.fresh as u32; self.calm = false;
             }
         }
-        self.empty();
-        self.cut = false;
+        self.cur.clear();
+        self.reset();
+        self.cut = false; self.spoilt = false; self.spare = self.spare.saturating_sub(1);
         self.seen = self.version;
+        if self.repeat > 0 { self.follow() }
     }
+    fn changed(&mut self) { self.version += 1; self.blank = false }
     /// ペン画面が、描いた列とは違うものになった
-    pub fn touched(&mut self) { self.held_ok = false; self.repeat = 0; self.calm = false; self.version += 1; self.blank = false }
-    pub fn len(&self) -> usize { if self.end.is_null() { self.cur.data.len() } else { (self.at as usize - self.cur.data.as_ptr() as usize) / 4 } }
-    pub fn since(&mut self, at: usize, f: impl FnMut(bool, &[f32])) { self.settle(); self.cur.each(at, f) }
+    pub fn touched(&mut self) {
+        if self.echo { self.settle(); self.split() }
+        self.held_ok = false; self.repeat = 0; self.calm = false; self.changed()
+    }
 }
+/// 線の位置 [x, y, dx, dy] と、f64 の dx, dy
 #[inline(always)]
-unsafe fn put(at: *mut f32, pen: &Pen, from: v128, to: v128) {
+unsafe fn place(pen: &Pen, from: v128, to: v128) -> (v128, v128) {
     let k = v128_load64_splat(&pen.edge as *const f64 as *const u64);
     let (p, q) = (f64x2_add(from, k), f64x2_add(to, k));
     let d = f64x2_sub(q, p);
+    (i64x2_shuffle::<0, 2>(f32x4_demote_f64x2_zero(p), f32x4_demote_f64x2_zero(d)), d)
+}
+/// 線の長さ (f32)。GPU の sqrt は最下位ビットがずれて、縁の画素が ±1 階調変わることがある
+#[inline(always)]
+fn length(d: v128) -> v128 {
     let e = f64x2_mul(d, d);
-    let len = f64x2_sqrt(f64x2_add(e, i64x2_shuffle::<1, 0>(e, e)));
-    let at = at as *mut v128;
-    v128_store(at, i64x2_shuffle::<0, 2>(f32x4_demote_f64x2_zero(p), f32x4_demote_f64x2_zero(d)));
-    v128_store(at.add(1), i32x4_shuffle::<0, 4, 2, 3>(v128_load(pen.ink.as_ptr() as *const v128), f32x4_demote_f64x2_zero(len)));
+    f32x4_demote_f64x2_zero(f64x2_sqrt(f64x2_add(e, i64x2_shuffle::<1, 0>(e, e))))
 }
