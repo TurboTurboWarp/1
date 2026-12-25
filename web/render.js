@@ -3,12 +3,12 @@
 const penVs = `#version 300 es
 precision mediump float;
 layout(location=0) in vec2 p; layout(location=1) in highp vec4 rgb; layout(location=2) in vec2 tl0; layout(location=3) in vec4 pts0; layout(location=4) in highp float a;
-uniform vec2 stage; uniform float k, up;
-out vec4 vc; out float th; out float len; out vec2 uv;
+uniform highp vec2 stage; uniform float k, up, edge;
+flat out vec4 vc; out float th; out float len; out vec2 uv;
 void main() {
   vec2 tl = vec2(tl0.x, tl0.y > 0.0 ? tl0.y : length(pts0.zw)) * k; vec4 pts = pts0 * vec4(k, -k, k, -k);
   vec2 q = p;
-  float r = (tl.x * 0.5) + 1.4142135623730951;
+  float r = (tl.x * 0.5) + edge;
   uv.x = mix(0.0, tl.y + (r * 2.0), p.x) - r;
   uv.y = ((p.y - 0.5) * r) + 0.5;
   q.x *= tl.y + (2.0 * r);
@@ -20,7 +20,8 @@ void main() {
   q = mat2(n.x, n.y, -n.y, n.x) * q;
   q += pts.xy;
   q *= 2.0 / stage;
-  gl_Position = vec4(q.x, q.y * up, 0, 1);
+  // 完全に透明な線は描かない
+  gl_Position = a == 0.0 ? vec4(2, 2, 2, 1) : vec4(q.x, q.y * up, 0, 1);
   // rgb.a: CPU で求めた正しい値との最下位ビットのずれ (src/rt.rs の ink_fix)
   highp ivec3 fix = (ivec3(rgb.a * 255.0 + 0.5) / ivec3(1, 6, 36)) % 6;
   highp vec3 c = rgb.rgb * a;
@@ -28,12 +29,21 @@ void main() {
 }`;
 const PEN_FS = `#version 300 es
 precision mediump float;
-in vec4 vc; in vec2 uv; in float th; in float len; out vec4 o;
+flat in vec4 vc; in vec2 uv; in float th; in float len; out vec4 o;
 void main() {
   float d = ((uv.x - clamp(uv.x, 0.0, len)) * 0.5) + 0.5;
   float line = distance(vec2(0.5), vec2(d, uv.y)) * 2.0;
   line -= ((th - 1.0) * 0.5);
   o = vc * clamp(1.0 - line, 0.0, 1.0);
+}`;
+// ペン画面より細かい画面 (1画素が zoom×zoom 画素) に直に描くとき。ペン画面の画素の中心で計算し、ペン画面を拡大したのと同じ絵にする
+const BLOCK_VS = penVs.replace('out vec2 uv;', 'vec2 uv; flat out highp vec4 at;').replace('  q *= 2.0 / stage;', '  at = vec4(pts.xy, n);\n  q *= 2.0 / stage;');
+const BLOCK_FS = `#version 300 es
+precision highp float;
+flat in mediump vec4 vc; in mediump float th; in mediump float len; flat in vec4 at; uniform vec2 stage; uniform float zoom; out vec4 o;
+void main() {
+  vec2 p = (floor(gl_FragCoord.xy / zoom) + 0.5 - stage * 0.5) * vec2(1, -1) - at.xy, q = vec2(dot(at.zw, p), dot(vec2(-at.w, at.z), p));
+  o = vc * clamp((th + 1.0) * 0.5 - length(vec2(q.x - clamp(q.x, 0.0, len), q.y)), 0.0, 1.0);
 }`;
 // 2枚の絵で値が違う画素だけを塗る
 const ALL_VS = `#version 300 es
@@ -108,19 +118,25 @@ void main() {
 const FEW = 20;
 /** 1件の平均がこの画素数を超えても、1件ずつ描く */
 const LARGE = 20000;
-/** まとめて描くためのもの。n: 選べるテクスチャの数。fx: 効果を使う絵が含まれるか */
-const MANY_FS = (n, fx) => FS
-    .replace('uniform sampler2D s; uniform int bits; uniform float e[7]; uniform vec2 size;', `uniform sampler2D s[${n}]; flat in int slot; ${fx ? 'flat in int bits; flat in float e[7]; flat in vec2 size;' : 'const int bits = 0; uniform float e[7]; uniform vec2 size;'}
-vec4 pick(vec2 c) { switch (slot) { ${Array.from({length: n}, (_, i) => `${i === n - 1 ? 'default' : `case ${i}`}: return textureLod(s[${i}], c, 0.0);`).join(' ')} } }`).replace('texture(s, c)', 'pick(c)');
+/** まとめて描くものの種類: 使う効果の集まり。1件ごとに使う効果が違うなら MIXED も足す */
+const MIXED = 128, ALL = 255;
+/** 効果の値の受け渡し。画素ごとに受け取る値と分岐が多いほど遅い (ALL は、決まった効果だけのときの約3倍かかる) ので、使うものだけにする */
+const pass = (fx, dir) => [0, 1, 2, 3, 4, 5, 6].map(i => (fx >> i & 1 ? `flat ${dir} float e${i};` : dir === 'in' ? `const float e${i} = 0.0;` : '')).join(' ')
+    + (fx & MIXED ? ` flat ${dir} int kind;` : '') + (fx & 8 ? ` flat ${dir} vec2 size;` : '');
+/** n: 選べるテクスチャの数 */
+const MANY_FS = (n, fx) => FS.replace(/\be\[(\d)\]/g, 'e$1')
+    .replace('uniform sampler2D s; uniform int bits; uniform float e7; uniform vec2 size;', `uniform sampler2D s[${n}]; flat in int slot; ${pass(fx, 'in')} ${fx & 8 ? '' : 'const vec2 size = vec2(1);'}
+vec4 pick(vec2 c) { switch (slot) { ${Array.from({length: n}, (_, i) => `${i === n - 1 ? 'default' : `case ${i}`}: return textureLod(s[${i}], c, 0.0);`).join(' ')} } }`)
+    .replace('texture(s, c)', 'pick(c)').replace('void main() {', `void main() {\n  ${fx & MIXED ? 'int bits = kind &' : 'const int bits ='} ${fx & 127};`);
 const MANY_VS = (fx, inputs, uniforms, body) => `#version 300 es
 precision mediump float;
 layout(location=0) in vec2 p; layout(location=1) in vec2 tc;
 layout(location=2) in vec4 head; layout(location=3) in vec4 m; layout(location=4) in vec2 at;${fx ? ' layout(location=5) in vec4 ea; layout(location=6) in vec3 eb; layout(location=7) in vec2 sz;' : ''} ${inputs}
 ${uniforms}
-out vec2 uv; flat out int slot;${fx ? ' flat out int bits; flat out float e[7]; flat out vec2 size;' : ''}
+out vec2 uv; flat out int slot; ${pass(fx, 'out')}
 void main() {
   uv = tc; slot = int(head.x);
-  ${fx ? 'bits = int(head.z); size = sz; e = float[7](ea.x, ea.y, ea.z, ea.w, eb.x, eb.y, eb.z);' : ''}
+  ${['ea.x', 'ea.y', 'ea.z', 'ea.w', 'eb.x', 'eb.y', 'eb.z'].map((v, i) => (fx >> i & 1 ? `e${i} = ${v};` : '')).join(' ')} ${fx & MIXED ? 'kind = int(head.z);' : ''} ${fx & 8 ? 'size = sz;' : ''}
   // 絵の無いもの
   if (head.x < 0.0) { gl_Position = vec4(2, 2, 2, 1); return; }
   mat4 model = mat4(m.x, m.y, 0, 0, m.z, m.w, 0, 0, 0, 0, 1, 0, at, 0, 1);
@@ -150,18 +166,19 @@ const ROOM = Math.min(globalThis.navigator?.deviceMemory || 8, 16) * 2 ** 26;
 /** しばらく使っていないとみなすまでの、描画の回数 */
 const IDLE = 60;
 /** 絵をこの画素数より大きく描くときに、中身のあるマスだけを塗る */
-const BROAD = 20000;
+const BROAD = 50000;
 /** 1度に調べる絵の数 */
 const LOOK = 16;
+/** 画面に直に描く線の数の上限。多いと、切り替えを省ける分より調べる手間の方が大きい */
+const DIRECT = 5000;
+/** 不透明度がこれより低いものをこの数より多く重ねるなら、直には描かない。誤差が溜まって、ペン画面を通した絵と色がずれる */
+const THIN = .25, THINS = 32;
+/** 描き足しを溜める上限: 命令の数と、手間を画素の数に直したもの */
+const PILE = 8, PILED = 400000;
 const CLEAR = new Float32Array(4), WHITE = new Float32Array([1, 1, 1, 1]);
 
 /** マスの頂点の番号を組み立てる所 */
 const INDEX = new Uint16Array(CELLS * CELLS * 6);
-const cell = (n, x, y, size) => {
-    const a = y * (CELLS + 1) + x, b = a + size, c = a + size * (CELLS + 1), d = c + size;
-    INDEX[n] = a; INDEX[n + 1] = b; INDEX[n + 2] = c; INDEX[n + 3] = c; INDEX[n + 4] = b; INDEX[n + 5] = d;
-    return n + 6;
-};
 
 export class Renderer {
     constructor (canvas, W = 480, H = 360) {
@@ -175,7 +192,8 @@ export class Renderer {
             return s;
         });
         // 初めて使うときに止まらないよう全部を先に頼んでおき、出来上がりは使うときに確かめる
-        this.pen0 = this.link(penVs, PEN_FS, (at, s) => { s.stage = at('stage'); s.k = at('k'); s.up = at('up'); });
+        const pen = (vs, fs) => this.link(vs, fs, (at, s) => { for (const n of ['stage', 'k', 'up', 'edge', 'zoom']) s[n] = at(n); });
+        this.pen0 = pen(penVs, PEN_FS); this.blocks = pen(BLOCK_VS, BLOCK_FS);
         // 1件ずつ描くもの。効果の組み合わせごとに専用のものを使う。よく使う効果なし (0) と幽霊だけ (64) 以外は、出てきてから作る
         this.one = bits => this.link(VS, bits === null ? FS : FS.replace('uniform int bits;', `const int bits = ${bits};`), (at, s) => {
             for (const n of ['proj', 'model', 'bits', 'e', 'size']) s[n] = at(n);
@@ -183,12 +201,17 @@ export class Renderer {
         });
         this.any = this.one(null); this.ones = Array(128).fill(null); this.ones[0] = this.one(0); this.ones[64] = this.one(64);
         this.parallel = gl.getExtension('KHR_parallel_shader_compile');
-        // まとめて描くもの [効果なし, 効果あり]
-        const many = (vs, first) => [0, 1].map(fx => this.link(vs(fx), MANY_FS(UNITS - first, fx), (at, s) => {
-            s.k = at('k'); s.up = at('up'); s.size0 = at('size0');
-            gl.uniform1iv(at('s'), Int32Array.from({length: UNITS - first}, (_, i) => i + first));
-            gl.uniformMatrix4fv(at('proj'), false, this.proj);
-        }));
+        // まとめて描くもの。効果の種類ごと
+        const many = (vs, first) => {
+            const list = Array(256).fill(null);
+            list.make = fx => (list[fx] = this.link(vs(fx), MANY_FS(UNITS - first, fx), (at, s) => {
+                s.k = at('k'); s.up = at('up'); s.size0 = at('size0');
+                gl.uniform1iv(at('s'), Int32Array.from({length: UNITS - first}, (_, i) => i + first));
+                gl.uniformMatrix4fv(at('proj'), false, this.proj);
+            }));
+            list.make(0); list.make(ALL);
+            return list;
+        };
         this.screens = many(SCREEN_VS, 0);
         this.stampers = many(STAMP_VS(W, H), 1);
 
@@ -232,10 +255,12 @@ export class Renderer {
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.warped = gl.createBuffer());
         gl.bindVertexArray(null);
         // 中身を調べてほしい絵 / 調べている途中の絵
-        this.asks = []; this.look = null;
+        this.asks = []; this.look = null; this.reach = [];
 
         this.model = new Float32Array(16); this.model[10] = this.model[15] = 1;
         this.proj = ortho(-W / 2, W / 2, -H / 2, H / 2);
+        // スタンプ1件ごとの proj と番号 (0 は this.proj)
+        this.proj1 = ortho(-1, 1, -1, 1); this.serial = 0;
         // SPARE に貼ってあるテクスチャと補間
         this.spare = null; this.spareNear = -1;
         // ユニットごとの、貼ってあるテクスチャ・補間・最後に使った描画の番号
@@ -248,7 +273,9 @@ export class Renderer {
         this.onPen = false;
         // defer: ペン画面は queue を描いたものになるはずだが、まだ描いていない
         // steady: 「全消しから描き直して画面に出す」が続いた回数 / begun: 前に画面に出した後で全消しした
-        this.queue = []; this.defer = this.begun = false; this.steady = 0;
+        this.queue = []; this.defer = this.begun = this.blank = false; this.steady = this.piled = this.thin = 0;
+        // rough: この回までは直に描かない
+        this.rough = -1;
         this.setPen(0);
         // 絵のテクスチャの一覧と合計の大きさ / draw を呼ばれた回数 / 次に古いものを捨ててよい回
         this.live = []; this.held = 0; this.clock = 0; this.trimAt = 0; this.room = ROOM;
@@ -260,9 +287,18 @@ export class Renderer {
         this.reader = document.createElement('canvas').getContext('2d');
         this.penClear();
     }
+    /**
+     * 色を判定に使う作品か (描画の結果で動きが変わる)。
+     * 線を囲む四角は scratch-render だと線の縁より 0.9 画素ほど広い。縁までに縮めると、補間の丸めで ±1〜2 階調ずれることがある
+     */
+    get exact () { return this._exact; }
+    set exact (on) { this._exact = on; this.edge = on ? Math.SQRT2 : .5625; }
     get skins () { return this._skins; }
     set skins (s) {
+        if (this.queue.length) this.paint();
         this._skins = s; this.stale = true;
+        // 番号ごとの、最後に使った大きさとテクスチャ
+        this.slots = [];
         // 使わなくなった絵のテクスチャは、渡す側が消す
         const now = new Set(s);
         this.live = this.live.filter(t => now.has(t.skin) && (t.level < 0 ? t.skin.tex : t.skin.mips[t.level]) === t || (t.skin = null));
@@ -279,6 +315,14 @@ export class Renderer {
         gl.linkProgram(p);
         // now: 最後に渡した行列かペン画面の版
         return {p, init, now: null, wait: 0};
+    }
+    /** まとめて描くものを選ぶ。専用のものが出来るまでは、何にでも使えるもので描く */
+    choose (list, fx) {
+        const s = list[fx];
+        if (s && !s.wait) return s;
+        if (!s) list.make(fx).wait = 30;
+        else if (!--s.wait && this.parallel && !this.gl.getProgramParameter(s.p, this.parallel.COMPLETION_STATUS_KHR)) s.wait = 30;
+        return list[ALL];
     }
     use (s) {
         const {gl} = this, {p, init} = s;
@@ -313,22 +357,33 @@ export class Renderer {
         c.drawImage(skin.img, 0, 0);
         return c.canvas;
     }
-    skinTexture (skin, scale) {
-        if (!skin.img) return null;
-        let t;
-        if (!skin.svg) t = skin.tex || (skin.tex = this.hold(skin, -1, this.texture(skin.img)));
-        else if (skin.scale === scale) t = skin.now;
-        else {
-            const level = Math.max(Math.ceil(Math.log2(Math.min(scale / 100, skin.max))) + 8, 0);
-            if (!(level in skin.mips)) {
-                const c = this.raster(skin, 2 ** (level - 8));
-                skin.mips[level] = c && this.hold(skin, level, this.texture(c));
+    /** id 番の絵を scale で描くときのテクスチャ。絵が無ければ null */
+    skinTexture (id, scale) {
+        // 同じフレームで同じ大きさ
+        const q = this.slots[id];
+        return q !== undefined && q.at === this.clock && q.scale === scale ? q.now : this.pick(id, scale);
+    }
+    pick (id, scale) {
+        const skin = this._skins[id];
+        if (!skin?.img) return null;
+        let q = this.slots[id];
+        // skin はあとから入ることも、入れ替わることもある
+        if (q?.skin !== skin) q = this.slots[id] = {skin, scale: -1, now: null, at: -1};
+        if (q.scale !== scale) {
+            q.scale = scale;
+            if (!skin.svg) q.now = skin.tex || (skin.tex = this.hold(skin, -1, this.texture(skin.img)));
+            else {
+                const level = Math.max(Math.ceil(Math.log2(Math.min(scale / 100, skin.max))) + 8, 0);
+                if (!(level in skin.mips)) {
+                    const c = this.raster(skin, 2 ** (level - 8));
+                    skin.mips[level] = c && this.hold(skin, level, this.texture(c));
+                }
+                q.now = skin.mips[level];
             }
-            skin.scale = scale;
-            t = skin.now = skin.mips[level];
         }
-        if (t) t.used = this.clock;
-        return t;
+        q.at = this.clock;
+        if (q.now) q.now.used = this.clock;
+        return q.now;
     }
     /**
      * 絵のテクスチャを数え、多すぎるなら長く使っていないものから捨てる。要るときにまた作る。
@@ -350,12 +405,12 @@ export class Renderer {
         for (const t of old) {
             if (this.held <= this.room * .75) break;
             const {skin} = t;
-            if (t.level < 0) skin.tex = undefined;
-            else { delete skin.mips[t.level]; if (skin.now === t) skin.now = skin.scale = undefined; }
+            if (t.level < 0) skin.tex = undefined; else delete skin.mips[t.level];
+            for (const q of this.slots) if (q?.now === t) { q.now = null; q.scale = q.at = -1; }
             if (this.units[t.unit] === t) this.units[t.unit] = null;
             if (this.spare === t) this.spare = null;
             if (t.query) gl.deleteQuery(t.query);
-            if (t.mesh) gl.deleteBuffer(t.mesh.buffer);
+            if (t.ink) gl.deleteBuffer(t.ink.buffer);
             gl.deleteTexture(t);
             this.held -= t.w * t.h * 4;
             t.skin = null;
@@ -367,7 +422,7 @@ export class Renderer {
      * SVG は使う大きさが決まってから描く
      */
     prepare () {
-        for (const s of this._skins) if (s.img && !s.svg && this.held < this.room / 2) this.skinTexture(s, 0);
+        this._skins.forEach((s, i) => { if (s.img && !s.svg && this.held < this.room / 2) this.skinTexture(i, 0); });
         // 絵の無いものを1度ずつ描く
         const gl = this.gl, none = new Float32Array(STAMP); none[0] = -1;
         gl.activeTexture(gl.TEXTURE0 + SPARE); gl.bindTexture(gl.TEXTURE_2D, this.spare = null);
@@ -375,7 +430,7 @@ export class Renderer {
             gl.bindVertexArray(this.quadVao);
             for (const s of [this.any, this.ones[0], this.ones[64]]) { this.use(s); gl.uniformMatrix4fv(s.model, false, new Float32Array(16)); gl.drawArrays(gl.TRIANGLES, 0, 6); }
             gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, none, gl.STREAM_DRAW);
-            for (const s of list) { this.use(s); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1); }
+            for (const s of [list[0], list[ALL]]) { this.use(s); gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, 1); }
         };
         this.toPen(); warm(this.stampers, this.stampSpot(0).vao, this.stampSpot(0).buffer);
         this.toScreen(); warm(this.screens, this.itemVao, this.items);
@@ -423,7 +478,6 @@ export class Renderer {
         const gl = this.gl, k = hq || 1, w = Math.round(this.W * k), h = Math.round(this.H * k);
         const same = this.penFb && w === this.penW && h === this.penH, old = this.penFb, tex = this.penTex, [ow, oh] = [this.penW, this.penH];
         this.hq = hq; this.penK = k; this.penW = w; this.penH = h;
-        const s = this.use(this.pen0); gl.uniform2f(s.stage, w, h); gl.uniform1f(s.k, k);
         this.penVersion = (this.penVersion || 0) + 1;
         if (same) return false;
         this.penTex = this.texture(null, w, h);
@@ -451,81 +505,120 @@ export class Renderer {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.penFb); gl.viewport(0, 0, this.penW, this.penH);
     }
     /**
-     * 毎フレーム全消しから描き直す作品では、ペン画面を通さず画面に直に描く (draw)。描く先を切り替えるだけで 13µs ほどかかるため。
+     * ペンの命令はすぐには描かず溜めておき、draw で画面に直に重ねる。描く先をペン画面と画面とで切り替えるだけで 13µs ほどかかるため。
+     *   blank: 全消しから始まる (毎フレーム描き直す作品)。溜めたものだけでペン画面と同じ絵になる
+     *   それ以外: ペン画面に描いてあるものの上に重ねる。数フレーム分が溜まったら、まとめてペン画面に描く
      * ペン画面そのものが要るときは paint で作る。半透明の縁が ±1 階調ずれることがあるので、色を判定に使う作品 (exact) ではやらない
      */
     penClear () {
         this.begun = true;
         this.queue.length = 0;
-        this.defer = this.steady > 3 && !this.exact && this.fits();
+        this.blank = this.defer = this.steady > 3 && !this.exact && this.clock > this.rough && this.fits() > 0; this.piled = this.thin = 0;
         if (this.defer) { this.penStale = true; return; }
         this.toPen(); this.gl.clearBufferfv(this.gl.COLOR, 0, CLEAR);
     }
-    /** ペン画面と画面の画素が1対1か */
-    fits () { return this.canvas.width === this.penW && this.canvas.height === this.penH; }
-    /** 溜めておいた命令でペン画面を作る */
+    /** ペン画面の1画素が画面の何画素に当たるか。整数でなければ 0 (直には描けない) */
+    fits () { const {width, height} = this.canvas, n = width / this.penW; return Number.isInteger(n) && height === this.penH * n ? n : 0; }
+    /** 溜めておいた命令をペン画面に描く */
     paint () {
-        this.defer = false; this.steady = 0;
+        this.defer = false;
         const stale = this.penStale;
         this.toPen(); this.penStale = stale;
-        this.gl.clearBufferfv(this.gl.COLOR, 0, CLEAR);
+        if (this.blank) { this.steady = 0; this.gl.clearBufferfv(this.gl.COLOR, 0, CLEAR); }
         for (const c of this.queue) this.perform(c, 1);
-        this.queue.length = 0;
+        this.queue.length = this.thin = 0;
     }
-    /** 命令を描くか、溜める */
-    pen (c) {
-        if (this.defer) { this.penStale = true; this.queue.push(c); }
-        else { this.toPen(); this.perform(c, 1); }
+    /** 描き始める。全消しせずに描き足すなら、少しだけ溜める (溜めたものは毎フレーム描くことになる)。cost: 描く手間を画素の数に直したもの */
+    penStart (cost) {
+        this.steady = 0;
+        if (this.defer && (this.blank || this.queue.length >= PILE || this.piled + cost > PILED)) this.paint();
+        if (this.defer) this.piled += cost;
+        else if (cost <= PILED / 3 && this.clock > this.rough && !this.exact && !this.calm?.armed && this.fits() > 0) { this.defer = true; this.blank = false; this.piled = cost; }
+        if (this.defer) this.penStale = true;
     }
-    /** 全消しせずに描き始めたら、ペン画面が要る */
-    penStart () { if (!this.begun) { this.steady = 0; if (this.defer) this.paint(); } }
-    /** @param {number} up 1: ペン画面へ, -1: 画面へ直に (上下が逆) */
+    /** 溜めた命令を描く。up: 1: ペン画面へ, -1: 画面へ直に (上下が逆) */
     perform (c, up) {
-        const gl = this.gl;
-        if (c.each) return this.each(c, up);
-        const s = this.use(c.program);
-        if (s.up0 !== up) gl.uniform1f(s.up, s.up0 = up);
-        if (c.binds) {
-            if (s.now !== this.penVersion) { s.now = this.penVersion; gl.uniform1f(s.k, this.hq); gl.uniform2f(s.size0, this.W * this.penK, this.H * this.penK); }
+        if (c.line) this.strokes(c.spot, c.n, up);
+        else if (c.tex) this.each(c.f, 0, c.n, c.tex, up);
+        else {
+            // 溜めている間に、ほかの絵が貼られたかもしれない
             for (const [u, t, near] of c.binds) this.bind(u, t, near);
+            this.swarm(c.program, c.spot, c.n, up);
         }
-        gl.bindVertexArray(c.spot.vao);
-        if (c.binds) gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, c.n);
-        else gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, c.n);
+    }
+    strokes (spot, n, up) {
+        const gl = this.gl, zoom = up < 0 ? this.fits() : 1, s = this.use(zoom > 1 ? this.blocks : this.pen0), edge = zoom > 1 ? Math.SQRT2 : this.edge;
+        if (s.now !== this.penVersion) { s.now = this.penVersion; gl.uniform2f(s.stage, this.penW, this.penH); gl.uniform1f(s.k, this.penK); }
+        if (s.up0 !== up) gl.uniform1f(s.up, s.up0 = up);
+        if (s.edge0 !== edge) gl.uniform1f(s.edge, s.edge0 = edge);
+        if (zoom > 1) gl.uniform1f(s.zoom, zoom);
+        gl.bindVertexArray(spot.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+    }
+    swarm (program, spot, n, up) {
+        const gl = this.gl, s = this.use(program);
+        if (s.up0 !== up) gl.uniform1f(s.up, s.up0 = up);
+        if (s.now !== this.penVersion) { s.now = this.penVersion; gl.uniform1f(s.k, this.hq); gl.uniform2f(s.size0, this.W * this.penK, this.H * this.penK); }
+        gl.bindVertexArray(spot.vao);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
     }
     load (spot, f32, at, n) { const gl = this.gl; gl.bindBuffer(gl.ARRAY_BUFFER, spot.buffer); gl.bufferData(gl.ARRAY_BUFFER, f32, gl.STREAM_DRAW, at, n); return spot; }
     penLines (f32, ptr, n) {
-        this.penStart();
-        this.pen({program: this.pen0, spot: this.load(this.lineSpot(this.queue.length), f32, ptr >>> 2, n * 8), n});
+        if (this.defer || !this.begun && !this.exact) this.weigh(f32, ptr >>> 2, n);
+        else if (!this.begun) this.penStart(Infinity);
+        const spot = this.load(this.lineSpot(this.queue.length), f32, ptr >>> 2, n * 8);
+        if (this.defer) this.queue.push({line: true, spot, n}); else { this.toPen(); this.strokes(spot, n, 1); }
+    }
+    /** これから描く線を、画面に直に描いてよいか調べる */
+    weigh (f32, at, n) {
+        const zoom = this.fits(), more = !this.begun, end = at + n * 8;
+        // 描き足すときと、拡大して描くときは、塗る画素の数も効く
+        const area = more || zoom > 1 ? (this.penK * zoom) ** 2 : 0;
+        let cost = n * (more ? 400 : area ? 250 : PILED / DIRECT);
+        for (let j = at; j < end && cost <= PILED; j += 8) {
+            const a = f32[j + 7];
+            if (a < THIN && a > 0 && ++this.thin > THINS) { this.rough = this.clock + 300; cost = Infinity; }
+            if (area) cost += (Math.abs(f32[j + 2]) + Math.abs(f32[j + 3]) + f32[j + 4]) * f32[j + 4] * area;
+        }
+        if (more) this.penStart(cost); else if ((this.piled += cost) > PILED) this.paint();
     }
     /** f32[i..] から STAMP 個ずつ n 件 */
     penStamps (f32, i, n) {
-        this.penStart();
-        if (this.exact || n <= FEW) return this.penStampsEach(f32, i, n);
         let area = 0;
-        for (let k = 0, j = i + 20; k < n; k++, j += STAMP) area += (f32[j + 1] - f32[j]) * (f32[j + 3] - f32[j + 2]);
-        if (area * this.penK * this.penK > LARGE * n) return this.penStampsEach(f32, i, n);
-        let from = 0, id = -1, scale = 0, near = 0, slot = -1, fx = 0, binds = [];
+        for (let k = 0, j = i + 20; k < n; k++, j += STAMP) {
+            area += (f32[j + 1] - f32[j]) * (f32[j + 3] - f32[j + 2]);
+            if (f32[j - 18] & 64 && f32[j - 4] < THIN && f32[j - 4] > 0) this.thin++;
+        }
+        area *= this.penK * this.penK;
+        if (this.thin > THINS) this.rough = this.clock + 300;
+        // 拡大して描くのは線だけ
+        const never = this.clock <= this.rough || this.fits() > 1;
+        if (!this.begun) this.penStart(never ? Infinity : area + n * 30000); else if (never && this.defer) this.paint();
+        if (this.exact || n <= FEW || area > LARGE * n) return this.penStampsEach(f32, i, n);
+        let from = 0, id = -1, scale = 0, near = 0, slot = -1, fx = f32[i + 2], binds = this.defer ? [] : null;
         const flush = to => {
             if (from === to) return;
-            this.pen({program: this.stampers[fx], spot: this.load(this.stampSpot(this.queue.length), f32, i + from * STAMP, (to - from) * STAMP), n: to - from, binds});
-            from = to; fx = 0; binds = []; this.batch++;
+            const program = this.choose(this.stampers, fx), spot = this.load(this.stampSpot(this.queue.length), f32, i + from * STAMP, (to - from) * STAMP), n = to - from;
+            if (binds) { this.queue.push({program, spot, n, binds}); binds = []; } else { this.toPen(); this.swarm(program, spot, n, 1); }
+            from = to; fx = f32[i + to * STAMP + 2]; this.batch++;
         };
         this.batch++;
         for (let k = 0, j = i; k < n; k++, j += STAMP) {
             if (f32[j + 1] !== id || f32[j + 19] !== scale || f32[j + 3] !== near) {
                 id = f32[j + 1]; scale = f32[j + 19]; near = f32[j + 3];
-                const tex = this.skinTexture(this.skins[id], scale * this.penK);
+                const tex = this.skinTexture(id, scale * this.penK);
                 slot = -1;
                 if (tex) {
                     slot = this.unit(tex, near);
                     if (!slot) { flush(k); slot = this.unit(tex, near); }
-                    binds.push([slot, tex, near]);
+                    binds?.push([slot, tex, near]);
                     slot--;
                 }
             }
-            if (f32[j + 2]) fx = 1;
-            f32[j] = slot;
+            const bits = f32[j + 2];
+            if (bits !== fx) fx |= bits | MIXED;
+            // 完全に透明なものは描かない
+            f32[j] = bits & 64 && f32[j + 16] === 0 ? -1 : slot;
         }
         flush(n);
         // wasm が次のフレームと比べるので、書き換えた欄を戻す
@@ -534,8 +627,10 @@ export class Renderer {
     /**
      * f[i..] の絵を1件描く。quadVao と SPARE を選んでから呼ぶ
      * @param {object} on 直前の戻り値
+     * @param {number} serial proj の番号。前に描いたときと同じなら渡し直さない
+     * @param {number} mesh gridVao の番号の数。0: 四角
      */
-    single (on, f, i, tex, proj, mesh) {
+    single (on, f, i, tex, proj, serial, mesh) {
         const {gl, model: m} = this, bits = f[i + 2], near = f[i + 3];
         let s = this.ones[bits];
         if (!s) { s = this.ones[bits] = this.one(bits); s.wait = 30; }
@@ -545,7 +640,7 @@ export class Renderer {
             s = this.any;
         }
         if (s !== on) this.use(s);
-        if (s.now !== proj) gl.uniformMatrix4fv(s.proj, false, s.now = proj);
+        if (s.now !== serial) { s.now = serial; gl.uniformMatrix4fv(s.proj, false, proj); }
         if (bits) {
             gl.uniform1fv(s.e, f, i + 10, 7);
             if (bits & 8) gl.uniform2f(s.size, f[i + 17], f[i + 18]);
@@ -555,53 +650,59 @@ export class Renderer {
         if (this.spareNear !== near) gl.bindSampler(SPARE, this.samplers[this.spareNear = near]);
         m[0] = f[i + 4]; m[1] = f[i + 5]; m[4] = f[i + 6]; m[5] = f[i + 7]; m[12] = f[i + 8]; m[13] = f[i + 9];
         gl.uniformMatrix4fv(s.model, false, m);
-        if (mesh) {
-            gl.bindVertexArray(this.gridVao);
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.buffer);
-            gl.drawElements(gl.TRIANGLES, mesh.n, gl.UNSIGNED_SHORT, 0);
-            gl.bindVertexArray(this.quadVao);
-        } else gl.drawArrays(gl.TRIANGLES, 0, 6);
+        if (mesh) gl.drawElements(gl.TRIANGLES, mesh, gl.UNSIGNED_SHORT, 0);
+        else gl.drawArrays(gl.TRIANGLES, 0, 6);
         return s;
     }
     /**
-     * 中身のあるマスだけを塗るための頂点の番号。全部塗った方がよければ null。
+     * 中身のあるマスだけを塗るよう gridVao に番号を用意し、その数を返す。全部塗った方がよければ 0。
      * 輪や細い模様を画面いっぱいに何十枚も重ねる作品では、塗る画素のほとんどが透明で、それが描く時間の大半になる
      */
     sparse (t, f, i) {
-        const bits = f[i + 2];
+        const bits = f[i + 2], gl = this.gl;
         // 渦巻き・ピクセル化・モザイクは、どこが塗られるかが簡単には決まらない。最近傍で読むときは、画素の境目がずれないようにする
-        if (bits & 28 || f[i + 3]) return null;
-        if (!t.ink) { if (!t.asked) { t.asked = true; this.asks.push(t); } return null; }
-        if (!(bits & 2)) return t.mesh;
-        const n = this.bulge(t.ink, f[i + 11]);
-        if (n < 0) return null;
-        const gl = this.gl;
-        gl.bindVertexArray(this.gridVao);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.warped);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, INDEX, gl.STREAM_DRAW, 0, n);
-        gl.bindVertexArray(this.quadVao);
-        return {buffer: this.warped, n};
+        if (bits & 28 || f[i + 3]) return 0;
+        if (!t.ink) { if (!t.asked) { t.asked = true; this.asks.push(t); } return 0; }
+        const n = bits & 2 ? this.bulge(t.ink, f[i + 11]) : t.ink.n;
+        if (!n) return 0;
+        if (!this.onGrid) { this.onGrid = true; gl.bindVertexArray(this.gridVao); }
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bits & 2 ? this.warped : t.ink.buffer);
+        if (bits & 2) gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, INDEX, gl.STREAM_DRAW, 0, n);
+        return n;
     }
     /**
      * 魚眼の効果があるときに塗るマス。中心からの距離だけが変わるので、マスの行き先は扇形になる。それを囲む四角に中身があるかを見る
-     * @returns {number} INDEX に入れた番号の数。-1: 全部塗る
+     * @returns {number} INDEX に入れた番号の数。0: 全部塗る
      */
     bulge (ink, power) {
-        const G = CELLS / 4, sum = ink.sum, W = CELLS + 1, half = CELLS / 2;
+        // 行き先は強さだけで決まる。強さを約4%の幅で区切り、区切りごとに1度だけ計算する
+        const step = Math.max(-128, Math.min(128, Math.floor(Math.log2(power) * 16))), to = this.reach[step + 128] ||= this.spread(step === -128 ? 0 : 2 ** (step / 16), step === 128 ? Infinity : 2 ** ((step + 1) / 16)), sum = ink.sum;
         let n = 0;
+        for (let i = 0; i < to.length; i += 5) if (sum[to[i]] - sum[to[i + 1]] - sum[to[i + 2]] + sum[to[i + 3]]) {
+            const a = to[i + 4], c = a + 2 * (CELLS + 1);
+            INDEX[n] = a; INDEX[n + 1] = a + 2; INDEX[n + 2] = c; INDEX[n + 3] = c; INDEX[n + 4] = a + 2; INDEX[n + 5] = c + 2;
+            n += 6;
+        }
+        return n > CELLS * CELLS / 4 * 6 * .85 ? 0 : n;
+    }
+    /** 魚眼の強さが low〜high のときの、マスの行き先。2×2マスごとに [行き先を囲む四角の角4つの sum での番号, 最初の頂点の番号] */
+    spread (low, high) {
+        const G = CELLS / 4, W = CELLS + 1, half = CELLS / 2, to = new Uint16Array(G * G * 4 * 5), len = (x, y) => Math.sqrt(x * x + y * y);
+        let i = 0;
         for (let b = 0; b < G; b++) for (let a = 0; a < G; a++) {
-            const x0 = a / G, x1 = (a + 1) / G, y0 = b / G, y1 = (b + 1) / G, near = Math.hypot(x0, y0), far = Math.hypot(x1, y1);
-            const p = near === 0 ? 0 : near < 1 ? near ** power : near, q = far < 1 ? far ** power : far;
-            const l = Math.max(0, Math.floor(p * x0 / Math.hypot(x0, y1) * half - 1e-3)), r = Math.min(half, Math.ceil(q * x1 / Math.hypot(x1, y0) * half + 1e-3));
-            const t = Math.max(0, Math.floor(p * y0 / Math.hypot(x1, y0) * half - 1e-3)), u = Math.min(half, Math.ceil(q * y1 / Math.hypot(x0, y1) * half + 1e-3));
-            for (let k = 0; k < 4; k++) {
-                const [X0, X1] = k & 1 ? [half + l, half + r] : [half - r, half - l], [Y0, Y1] = k & 2 ? [half + t, half + u] : [half - u, half - t];
+            const x0 = a / G, x1 = (a + 1) / G, y0 = b / G, y1 = (b + 1) / G, near = len(x0, y0), far = len(x1, y1);
+            const p = near < 1 ? near ** high : near, q = far < 1 ? far ** low : far;
+            const l = Math.max(0, Math.floor(p * x0 / len(x0, y1) * half - 1e-3)), r = Math.min(half, Math.ceil(q * x1 / len(x1, y0) * half + 1e-3));
+            const t = Math.max(0, Math.floor(p * y0 / len(x1, y0) * half - 1e-3)), u = Math.min(half, Math.ceil(q * y1 / len(x0, y1) * half + 1e-3));
+            for (let k = 0; k < 4; k++, i += 5) {
                 // 端より外は、端の画素が伸びる
-                const L = Math.min(X0, CELLS - 1), T = Math.min(Y0, CELLS - 1), R = Math.max(X1, 1), B = Math.max(Y1, 1);
-                if (sum[B * W + R] - sum[T * W + R] - sum[B * W + L] + sum[T * W + L]) n = cell(n, k & 1 ? half + a * 2 : half - a * 2 - 2, k & 2 ? half + b * 2 : half - b * 2 - 2, 2);
+                const L = Math.min(k & 1 ? half + l : half - r, CELLS - 1), R = Math.max(k & 1 ? half + r : half - l, 1);
+                const T = Math.min(k & 2 ? half + t : half - u, CELLS - 1) * W, B = Math.max(k & 2 ? half + u : half - t, 1) * W;
+                to[i] = B + R; to[i + 1] = T + R; to[i + 2] = B + L; to[i + 3] = T + L;
+                to[i + 4] = (k & 2 ? half + b * 2 : half - b * 2 - 2) * W + (k & 1 ? half + a * 2 : half - a * 2 - 2);
             }
         }
-        return n > CELLS * CELLS / 4 * 6 * .85 ? -1 : n;
+        return to;
     }
     /** sparse が欲しがった絵を GPU に調べさせ、前に頼んだ分の答えが出ていれば受け取る。draw の始めに呼ぶ */
     inspect () {
@@ -644,48 +745,55 @@ export class Renderer {
         look.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
         gl.flush();
     }
-    /** 中身のあるマスが分かった。sum: 左上からの個数の合計 / mesh: そのまま塗るときの頂点の番号 */
+    /** 中身のあるマスが分かった。sum: 左上からの個数の合計 / buffer, n: そのまま塗るときの頂点の番号と数 */
     inked (t, data, x0) {
         const gl = this.gl, W = CELLS + 1, sum = new Uint16Array(W * W);
         let n = 0;
         for (let y = 0; y < CELLS; y++) for (let x = 0; x < CELLS; x++) {
             const on = data[(y * CELLS * LOOK + x0 + x) * 4] ? 1 : 0;
             sum[(y + 1) * W + x + 1] = on + sum[y * W + x + 1] + sum[(y + 1) * W + x] - sum[y * W + x];
-            if (on) n = cell(n, x, y, 1);
+            if (!on) continue;
+            const a = y * W + x;
+            INDEX.set([a, a + 1, a + W, a + W, a + 1, a + W + 1], n);
+            n += 6;
         }
-        t.ink = {sum}; t.mesh = null;
+        t.ink = {sum, buffer: null, n: 0};
         if (n > CELLS * CELLS * 6 * .85) return;
-        t.mesh = {buffer: gl.createBuffer(), n};
+        t.ink.buffer = gl.createBuffer(); t.ink.n = n;
         gl.bindVertexArray(this.gridVao);
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.mesh.buffer);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, t.ink.buffer);
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, INDEX, gl.STATIC_DRAW, 0, n);
         gl.bindVertexArray(null);
     }
     /** 1件ずつ、scratch-render と同じ小さな viewport で描く */
     penStampsEach (f, i, n) {
-        // 絵にする順番は変えない (src/rt.rs の emit)
-        const tex = Array.from({length: n}, (_, j) => this.skinTexture(this.skins[f[i + j * STAMP + 1]], f[i + j * STAMP + 19] * this.penK));
-        let area = 0;
-        for (let j = i + 4, k = 0; k < n; k++, j += STAMP) area += Math.abs(f[j] * f[j + 3] - f[j + 1] * f[j + 2]);
-        if (this.defer) { f = f.slice(i, i + n * STAMP); i = 0; }
-        // 画面何枚分も塗るなら、中身のあるマスだけにする。頂点が増えて縁が ±1 階調ずれることがあるので、軽い作品ではやらない
-        this.pen({each: true, f, i, tex, sparse: !this.exact && area > this.W * this.H * 3});
+        if (!this.defer) { this.toPen(); return this.each(f, i, n, null, 1); }
+        this.queue.push({n, f: f.slice(i, i + n * STAMP), tex: Array.from({length: n}, (_, j) => this.skinTexture(f[i + j * STAMP + 1], f[i + j * STAMP + 19] * this.penK))});
     }
-    each ({f, i, tex, sparse}, up) {
-        const gl = this.gl, k = this.penK;
+    /** tex: 溜めたときに用意した絵 */
+    each (f, i, n, tex, up) {
+        const gl = this.gl, k = this.penK, {W, H, proj1: p} = this;
+        let area = 0, on = null;
+        if (!this.exact) for (let j = i + 4, end = i + n * STAMP; j < end; j += STAMP) area += Math.abs(f[j] * f[j + 3] - f[j + 1] * f[j + 2]);
+        // 画面何枚分も塗るなら、中身のあるマスだけにする。頂点が増えて縁が ±1 階調ずれることがあるので、軽い作品ではやらない
+        const sparse = area > W * H * 3;
         gl.bindVertexArray(this.quadVao);
         gl.activeTexture(gl.TEXTURE0 + SPARE);
-        let on = null;
-        for (const t0 of tex) {
-            const j = i; i += STAMP;
+        this.onGrid = false;
+        // 絵にする順番は変えない (src/rt.rs の emit)
+        for (let c = 0; c < n; c++, i += STAMP) {
+            const t0 = tex ? tex[c] : this.skinTexture(f[i + 1], f[i + 19] * k);
             // 絵が無いか、完全に透明
-            if (!t0 || f[j + 2] & 64 && f[j + 16] === 0) continue;
-            let l = f[j + 20], r = f[j + 21], b = f[j + 22], t = f[j + 23];
+            if (!t0 || f[i + 2] & 64 && f[i + 16] === 0) continue;
+            let l = f[i + 20], r = f[i + 21], b = f[i + 22], t = f[i + 23];
             if (this.hq) { l = Math.floor(l * k); r = Math.ceil(r * k); b = Math.floor(b * k); t = Math.ceil(t * k); }
-            const y = this.H / 2 * k - t;
-            gl.viewport(this.W / 2 * k + l, up > 0 ? y : this.penH - y - (t - b), r - l, t - b);
-            const mesh = sparse && Math.abs(f[j + 4] * f[j + 7] - f[j + 5] * f[j + 6]) * k * k > BROAD ? this.sparse(t0, f, j) : null;
-            on = this.single(on, f, j, t0, up > 0 ? ortho(l / k, r / k, t / k, b / k) : ortho(l / k, r / k, b / k, t / k), mesh);
+            const y = H / 2 * k - t;
+            gl.viewport(W / 2 * k + l, up > 0 ? y : this.penH - y - (t - b), r - l, t - b);
+            const mesh = sparse && Math.abs(f[i + 4] * f[i + 7] - f[i + 5] * f[i + 6]) * k * k > BROAD ? this.sparse(t0, f, i) : 0;
+            if (!mesh && this.onGrid) { this.onGrid = false; gl.bindVertexArray(this.quadVao); }
+            l /= k; r /= k; b /= k; t /= k;
+            p[0] = 2 / (r - l); p[5] = 2 * up / (b - t); p[12] = (l + r) / (l - r); p[13] = up * (t + b) / (t - b);
+            on = this.single(on, f, i, t0, p, ++this.serial, mesh);
         }
         gl.viewport(0, 0, this.penW, this.penH);
     }
@@ -754,16 +862,16 @@ export class Renderer {
         for (let j = at + n * ITEM; n > 0; n--, j -= ITEM) {
             // 大きさ・位置・傾き (向き90度でも 1e-14 ほどの誤差がある)・種類・効果。大きさで大半が外れる
             if (!(Math.abs(f32[j + 4]) / 2 - Math.abs(f32[j + 8]) >= w && Math.abs(f32[j + 7]) / 2 - Math.abs(f32[j + 9]) >= h)) continue;
-            if (Math.abs(f32[j + 5]) < 1e-3 && Math.abs(f32[j + 6]) < 1e-3 && f32[j] === 0 && f32[j + 2] === 0 && this.solid(this._skins[f32[j + 1]], f32[j + 19] * scale)) break;
+            if (Math.abs(f32[j + 5]) < 1e-3 && Math.abs(f32[j + 6]) < 1e-3 && f32[j] === 0 && f32[j + 2] === 0 && this.solid(f32[j + 1], f32[j + 19] * scale)) break;
         }
         if (n <= 0) return 0;
         // 絵にする順番は変えない (src/rt.rs の emit)
-        for (let i = 0, j = at; i < n; i++, j += ITEM) if (f32[j] === 0) { const s = this._skins[f32[j + 1]]; if (s.svg) this.skinTexture(s, f32[j + 19] * scale); }
+        for (let i = 0, j = at; i < n; i++, j += ITEM) if (f32[j] === 0 && this._skins[f32[j + 1]].svg) this.skinTexture(f32[j + 1], f32[j + 19] * scale);
         return n;
     }
     /** どの画素も不透明か。しばらく使われ続けた絵だけを GPU に調べさせ、結果は後のフレームで受け取る (待たない) */
-    solid (skin, scale) {
-        const gl = this.gl, t = this.skinTexture(skin, scale);
+    solid (id, scale) {
+        const gl = this.gl, t = this.skinTexture(id, scale);
         if (!t || t.solid !== undefined) return !!t && t.solid;
         if (t.query) {
             if (!gl.getQueryParameter(t.query, gl.QUERY_RESULT_AVAILABLE)) return false;
@@ -801,7 +909,7 @@ export class Renderer {
         count -= top;
         if (this.kinds.length < count) { this.last = new Float32Array(ITEM * count * 2); this.kinds = new Uint8Array(count * 2); this.stale = true; }
         const last = this.last, kinds = this.kinds;
-        let same = !this.stale && count === this.count && width === size[0] && height === size[1], fx = 0, pen = false;
+        let same = !this.stale && count === this.count && width === size[0] && height === size[1], fx = count ? f32[at + 2] : 0, pen = false;
         for (let n = 0, i = 0, j = at; n < count; n++, i += ITEM, j += ITEM) {
             if (kinds[n] !== f32[j]) { kinds[n] = f32[j]; same = false; }
             for (let k = 1; k < ITEM; k++) {
@@ -809,7 +917,7 @@ export class Renderer {
                 // NaN どうしは同じとみなす
                 if (w !== v && (w === w || v === v)) { last[i + k] = v; same = false; }
             }
-            if (last[i + 2]) fx = 1;
+            if (last[i + 2] !== fx) fx |= last[i + 2] | MIXED;
             if (kinds[n] === 1) pen = true;
         }
         // ペン画面が隠れているなら、変わっていてもよい
@@ -821,7 +929,7 @@ export class Renderer {
         if (pen) { if (this.defer && !direct) this.paint(); this.steady = changed && this.begun ? this.steady + 1 : 0; }
         this.begun = false;
         const gl = this.gl, scale = width / this.W;
-        const tex = (n, i) => (kinds[n] === 1 ? this.penTex : kinds[n] ? this.bubbles.get(last[i + 1])?.tex : this.skinTexture(this._skins[last[i + 1]], last[i + 19] * scale));
+        const tex = (n, i) => (kinds[n] === 1 ? this.penTex : kinds[n] ? this.bubbles.get(last[i + 1])?.tex : this.skinTexture(last[i + 1], last[i + 19] * scale));
         this.toScreen();
         gl.clearBufferfv(gl.COLOR, 0, WHITE);
         let area = 0;
@@ -830,8 +938,9 @@ export class Renderer {
             gl.bindVertexArray(this.quadVao);
             gl.activeTexture(gl.TEXTURE0 + SPARE);
             for (let n = 0, i = 0, on = null; n < count; n++, i += ITEM) {
-                if (direct && kinds[n] === 1) { this.penDirect(); gl.bindVertexArray(this.quadVao); gl.activeTexture(gl.TEXTURE0 + SPARE); on = null; continue; }
-                const t = tex(n, i); if (t) on = this.single(on, last, i, t, this.proj);
+                const over = direct && kinds[n] === 1, t = over && this.blank ? null : tex(n, i);
+                if (t && !(last[i + 2] & 64 && last[i + 16] === 0)) on = this.single(on, last, i, t, this.proj, 0, 0);
+                if (over) { this.penDirect(); gl.bindVertexArray(this.quadVao); gl.activeTexture(gl.TEXTURE0 + SPARE); on = null; }
             }
             return true;
         }
@@ -840,17 +949,17 @@ export class Renderer {
             if (from === to) return;
             gl.bindVertexArray(this.itemVao);
             gl.bindBuffer(gl.ARRAY_BUFFER, this.items);
-            this.use(this.screens[fx]);
+            this.use(this.choose(this.screens, fx));
             gl.bufferData(gl.ARRAY_BUFFER, last, gl.STREAM_DRAW, from * ITEM, (to - from) * ITEM);
             gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, to - from);
             from = to; this.batch++;
         };
         this.batch++;
         for (let n = 0, i = 0; n < count; n++, i += ITEM) {
-            if (direct && kinds[n] === 1) { flush(n); this.penDirect(); from = n + 1; continue; }
+            if (direct && kinds[n] === 1) { last[i] = 0; flush(this.blank ? n : n + 1); this.penDirect(); from = n + 1; continue; }
             const t = kinds[n] !== 1 && tex(n, i);
             let u = t === false ? 0 : -1;
-            if (t) {
+            if (t && !(last[i + 2] & 64 && last[i + 16] === 0)) {
                 u = this.unit(t, last[i + 3]);
                 if (!u) { flush(n); u = this.unit(t, last[i + 3]); }
             }

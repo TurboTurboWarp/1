@@ -103,13 +103,14 @@ const playReference = (rec, r, draws) => {
     };
 };
 
-window.renderReference = async (id, {frames, budget, scale}) => {
+window.renderReference = async (id, {frames, budget, scale, hq}) => {
     const rec0 = recordReference();
     const res = await window.runReference(id, {frames, budget, recorder: rec0});
     const rec = window.rec = rec0.done(), files = await load(id);
     window.open1 = async () => {
         const c = canvas(1, 1), {rt, W, H} = await openReference(files, c);
         rt.renderer.resize(W * scale, H * scale);
+        if (hq) rt.renderer.setUseHighQualityRender(true);
         return {c, gl: rt.renderer.gl, r: rt.renderer};
     };
     window.player = ({r}, draws = true) => playReference(rec, r, draws);
@@ -159,15 +160,15 @@ const recordTtw = () => {
         }
     };
 };
-window.renderTtw = async (id, {frames, budget, scale}) => {
+window.renderTtw = async (id, {frames, budget, scale, hq}) => {
     const rec0 = recordTtw();
     const res = await window.runTtw(id, {frames, budget, recorder: rec0});
     const {f, calls, ends, count, lists, p} = rec0.done();
     window.open1 = async () => {
         const c = canvas(p.width * scale, p.height * scale), r = new Renderer(c, p.width, p.height);
         r.exact = p.renderer.exact;
-        r.skins = p.renderer.skins.map(s => ({...s, tex: undefined, now: undefined, scale: undefined, mips: {}}));
-        if (p.core.info.hq) r.setPen(scale);
+        r.skins = p.renderer.skins.map(s => ({...s, tex: undefined, mips: {}}));
+        if (hq || p.core.info.hq) r.setPen(scale);
         r.prepare();
         return {c, gl: r.gl, r};
     };

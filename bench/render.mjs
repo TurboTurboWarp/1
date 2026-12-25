@@ -1,9 +1,9 @@
-// 描画だけの計測: node bench/render.mjs [--frames N] [--budget ms] [--scale 画面の倍率] [--passes N] [--out 名前] [--only tw|ttw] [id...]
+// 描画だけの計測: node bench/render.mjs [--frames N] [--budget ms] [--scale 画面の倍率] [--hq 1 (高品質ペンにする)] [--passes N] [--out 名前] [--only tw|ttw] [id...]
 // 結果は bench/out/render-名前.json。要約は node bench/render-report.mjs 名前 [比べる名前]
 import fs from 'node:fs';
 import {arg, ids, launch, serve, titles} from './common.mjs';
 
-const frames = arg('frames', 120), budget = arg('budget', 4000), scale = arg('scale', 2), passes = arg('passes', 3), out = arg('out', 'last'), only = arg('only', '');
+const frames = arg('frames', 120), budget = arg('budget', 4000), scale = arg('scale', 2), passes = arg('passes', 3), out = arg('out', 'last'), only = arg('only', ''), hq = !!arg('hq', 0);
 const {base, close} = await serve();
 let browser = await launch();
 // 位置 (updateDrawablePosition)・その他の状態 (向き・大きさ・コスチューム・効果) を描画用に控える時間 (ns)。
@@ -23,7 +23,7 @@ const run = async (fn, id, n) => {
     try {
         await page.goto(`${base}render.html`);
         await page.waitForFunction('window.ready');
-        const r = await page.evaluate((f, i, o) => window[f](i, o), fn, id, {frames: n, budget, scale});
+        const r = await page.evaluate((f, i, o) => window[f](i, o), fn, id, {frames: n, budget, scale, hq});
         // 最初の画像の転送やシェーダーの用意は測らない
         const F = r.frames, W = Math.min(20, F >> 2), main = [], wall = [], state = [], gpu = [], streams = [], idle = [];
         let drawn = 0;
