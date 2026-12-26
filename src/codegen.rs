@@ -112,6 +112,9 @@ struct G<'a, 'b> {
     checked: Vec<(u32, u32, i32, i32)>, dup: u32,
     /// ループの間ずっと範囲内と確かめてある添字: (リスト, 添字の変数の番号, 先頭の要素の1つ手前の番地)
     sure: Vec<(u32, u32, u32)>,
+    /// めったに通らない道がある分岐の位置と、条件が真になるのが普通か。V8 はこれで、遅い道の呼び出しのための退避を速い道に置かなくなる。
+    /// NaN の検査・比較・リストの範囲検査だけに付ける。整数のループの入口・剰余・文字列・GC の確認などにも付けると、かえって遅くなった
+    hints: Vec<(u32, bool)>,
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
     /// 結果を再利用する手続きの番号 / 呼び出しを見張る関数か / 非中断のループの深さ
     memo: crate::memo::Plan, loops: u32,
@@ -491,6 +494,8 @@ impl G<'_, '_> {
         if self.memo.any && crate::memo::impure(r) { let at = &raw const crate::memo::TAINT as u32; self.ic(0); self.ic(1); self.istore(at) }
     }
     fn trunc(&mut self) { self.op(0xFC); self.op(2) }
+    /// 次に出す if か br_if の条件が、普通は likely になる
+    fn hint(&mut self, likely: bool) { self.hints.push((self.c.len() as u32, likely)) }
     fn open(&mut self, op: u8, ty: u8) { self.op(op); self.op(ty); self.depth += 1 }
     fn end(&mut self) { self.op(o::END); self.depth -= 1 }
 
@@ -892,7 +897,7 @@ impl G<'_, '_> {
             let t = self.lf();
             self.open(o::BLOCK, F64);
             self.raw(e);
-            self.tee(t); self.get(t); self.get(t); self.op(o::F_EQ); self.u(o::BR_IF, 0); self.op(o::DROP);
+            self.tee(t); self.get(t); self.get(t); self.op(o::F_EQ); self.hint(true); self.u(o::BR_IF, 0); self.op(o::DROP);
             self.nocache += 1;
             self.exact_op(e);
             if cast && own { self.nan0() }
@@ -1225,7 +1230,7 @@ impl G<'_, '_> {
         self.index_off(i, -1);
         self.tee(x);
         self.list_len(l);
-        self.op(o::I_GEU); self.u(o::BR_IF, 0);
+        self.op(o::I_GEU); self.hint(false); self.u(o::BR_IF, 0);
         self.list_ptr(l); self.get(x); self.ic(3); self.op(o::I_SHL); self.op(o::I_ADD); self.fload(0);
         self.u(o::BR, 1);
         self.end();
@@ -1342,6 +1347,7 @@ impl G<'_, '_> {
                 if !sx && !sy { self.op(o::I_AND) }
             }
             self.op(o::I_OR);
+            self.hint(true);
             self.u(o::BR_IF, 0);
             self.op(o::DROP);
             self.nocache += 1;
@@ -2150,10 +2156,10 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
         inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0, im: Default::default(), free_l: Vec::new(), idup: 0, stirred: false, stirs: vec![0; nf],
-        avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0, sure: Vec::new(),
+        avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0, sure: Vec::new(), hints: Vec::new(),
     };
     for h in ir.hats.iter().rev() { g.need(h.func) }
-    let finish = |g: &G, code: &mut Vec<u8>, head: &[u8]| {
+    let finish = |g: &G, code: &mut Vec<u8>, head: &[u8]| -> Vec<u8> {
         let mut l = Vec::new();
         let mut runs: Vec<(u32, u8)> = Vec::new();
         for &t in &g.locals { match runs.last_mut() { Some(r) if r.1 == t => r.0 += 1, _ => runs.push((1, t)) } }
@@ -2161,20 +2167,29 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
         for (n, t) in runs { leb(&mut l, n); l.push(t) }
         leb(code, (l.len() + head.len() + g.c.len()) as u32);
         code.extend_from_slice(&l); code.extend_from_slice(head); code.extend_from_slice(&g.c);
+        // 位置は本体の先頭から数える
+        let mut h = Vec::with_capacity(g.hints.len() * 5 + 4);
+        if g.hints.is_empty() { return h }
+        leb(&mut h, g.hints.len() as u32);
+        for &(at, likely) in &g.hints { leb(&mut h, (l.len() + head.len()) as u32 + at); h.extend([1, likely as u8]) }
+        h
     };
     let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
-        g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
+        g.f = f; g.c.clear(); g.hints.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
         g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.sure.clear(); g.dup = 1200; g.loops = 0; g.free_l.clear(); g.im = Default::default(); g.idup = 1500; g.stirred = false;
     };
     let pt = type_of(vec![0x60, 1, I32, 1, I32]);
     let mut preds = Vec::new();
+    // 先頭の npred 個は条件 (並びでは手続きの後ろ)、その後は作った順の手続き
+    let mut hints: Vec<(u32, Vec<u8>)> = Vec::new();
     // 条件の中からも手続きが呼ばれ得るので先に作る
     for h in &ir.hats {
         if let Some(p) = h.pred {
             reset(&mut g, h.func as usize, 1, false);
             g.bool(p);
             g.op(o::END);
-            finish(&g, &mut preds, &[]);
+            let h = finish(&g, &mut preds, &[]);
+            hints.push((hints.len() as u32, h));
         }
     }
     while let Some(f) = g.todo.pop() {
@@ -2203,7 +2218,8 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
             head.push(0x0E); leb(&mut head, n);
             for i in 0..=n { leb(&mut head, i) }
             head.push(o::END);
-            finish(&g, &mut text, &head);
+            let h = finish(&g, &mut text, &head);
+            hints.push((f as u32, h));
             slots[f] = g.nslots;
         } else {
             let mut t = vec![0x60];
@@ -2227,7 +2243,8 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
             g.block(fun.body, false);
             g.leave(0);
             g.op(o::END);
-            finish(&g, &mut text, &[]);
+            let h = finish(&g, &mut text, &[]);
+            hints.push((f as u32, h));
         }
         bodies[f] = at..text.len();
     }
@@ -2252,6 +2269,14 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     leb(&mut el, (nf + npred) as u32);
     for i in 0..(nf + npred) as u32 { leb(&mut el, RT.len() as u32 + 2 + i) }
     section(&mut out, 9, el);
+    for h in &mut hints[..npred] { h.0 += nf as u32 }
+    hints.retain(|h| !h.1.is_empty());
+    hints.sort_unstable_by_key(|h| h.0);
+    let mut hs = Vec::with_capacity(32 + hints.iter().map(|h| h.1.len() + 5).sum::<usize>());
+    leb(&mut hs, 25); hs.extend_from_slice(b"metadata.code.branch_hint");
+    leb(&mut hs, hints.len() as u32);
+    for (f, h) in &hints { leb(&mut hs, RT.len() as u32 + 2 + f); hs.extend_from_slice(h) }
+    section(&mut out, 0, hs);
     section(&mut out, 10, code);
     Output { wasm: out, slots }
 }
