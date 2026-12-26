@@ -7,6 +7,7 @@
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Host.h>
+#include <llvm/Support/CommandLine.h>
 #include <mutex>
 using namespace llvm;
 
@@ -18,6 +19,8 @@ static void init() {
 #else
         LLVMInitializeX86TargetInfo(); LLVMInitializeX86Target(); LLVMInitializeX86TargetMC(); LLVMInitializeX86AsmPrinter();
 #endif
+        // 命令の数だけを見て分岐を選択命令に替える段は、偏りの大きい分岐 (NaN かどうか等) まで替え、ループの前後をつなぐ待ちを増やす
+        if (auto *o = cl::getRegisteredOptions().lookup("aarch64-enable-early-ifcvt")) *static_cast<cl::opt<bool> *>(o) = false;
     });
 }
 Machine host_machine(bool jit) {
