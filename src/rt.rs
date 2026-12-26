@@ -33,7 +33,7 @@ extern "C" {
 }
 
 pub struct Costume { pub key: V, pub name: String, pub skin: u32 }
-pub struct Sound { pub name: String, pub id: u32 }
+pub struct Sound { pub key: V, pub id: u32 }
 pub struct Script { pub func: u32, pub kind: HatKind, pub msg: u32, pub pred: u32, pub edge: u32 }
 pub struct Sprite {
     pub name: String, pub costumes: Vec<Costume>, pub sounds: Vec<Sound>, pub scripts: Vec<Script>,
@@ -84,6 +84,11 @@ pub struct Thread {
     pub target: *mut Target, pub func: u32, pub st: St, pub killed: bool, pub listed: bool,
     pub stack: Vec<u64>, pub fp: usize, pub wait: Wait, pub deadline: f64, pub kind: u8, pub usage: u32,
 }
+impl Thread {
+    /// 今の手続きの番号と、その中で次に動かす所
+    #[inline(always)]
+    fn at(&self) -> u64 { unsafe { *self.stack.as_ptr().add(self.fp) } }
+}
 pub type Th = Rc<UnsafeCell<Thread>>;
 #[inline(always)]
 fn th(t: &Th) -> &mut Thread { unsafe { &mut *t.get() } }
@@ -104,7 +109,11 @@ pub struct Rt {
     /// 当たり判定用に読み出してあるペン画面の版
     pub pen_read: Option<u32>,
     pub cfg: Cfg,
-    pub hash: u32, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4],
+    pub hash: u32, pub trace: bool, out: Vec<f32>, pub rng: [u32; 4], short: bool, by_hand: bool,
+    /// 1フレームの周回の数を外から決めるときの、残りの回数
+    pub passes: Option<u32>, pub done: u32,
+    /// 絵の画素を見る (触れたかを調べる・押されたかを見る) 作品か / 押されたときのハットがあるか
+    pub looks: bool, pub clicks: bool,
 }
 /// 更新要求。線1本ごとに立てるので、1回の書き込みで済むように並べる
 #[repr(C, align(4))]
@@ -138,7 +147,7 @@ fn rand32() -> u32 {
     s[2] = s[2].rotate_left(21).wrapping_add(t);
     t
 }
-pub fn random() -> f64 { let a = rand32() >> 5; let b = rand32() >> 6; (a as f64 * 67108864.0 + b as f64) / 9007199254740992.0 }
+pub fn random() -> f64 { if rt().short { return rand32() as f64 / 4294967296.0 } let a = rand32() >> 5; let b = rand32() >> 6; (a as f64 * 67108864.0 + b as f64) / 9007199254740992.0 }
 
 /// 検証用ハッシュ (JS側の実装と同じ)
 pub fn hash_f(n: f64) {
@@ -185,7 +194,7 @@ pub fn init() {
             threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
             over: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
             answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), point: None, tempo: 60.0, usage: 0, ask: Vec::new(),
-            flags: Flags::default(), pen_skin, pen_draw: Draw::new(), pen: crate::pen::Out::new(), pen_read: None, cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4],
+            flags: Flags::default(), pen_skin, pen_draw: Draw::new(), pen: crate::pen::Out::new(), pen_read: None, cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4], short: false, by_hand: false, passes: None, done: 0, looks: false, clicks: false,
         });
     }
 }
@@ -304,11 +313,11 @@ fn stop_for(t: *mut Target, except: Option<&Th>) {
     }
 }
 
-fn run_thread(h: &Th) {
+/// t は r.active に入れてから呼び、済んだら外す。呼び出し先が r.active を通して書き換えるので、&mut では受け取れない
+fn run_thread(t: *mut Thread) {
     let r = rt();
-    r.active = Some(h.clone());
+    let t = unsafe { &mut *t };
     memo::reset();
-    let t = th(h);
     loop {
         let fp = unsafe { t.stack.as_mut_ptr().add(t.fp) };
         let func = unsafe { *fp } as u32;
@@ -324,7 +333,6 @@ fn run_thread(h: &Th) {
         }
         if t.st == St::Done { break }
     }
-    r.active = None;
 }
 #[no_mangle]
 pub extern "C" fn push(_table: u32, func: u32) -> u32 {
@@ -368,6 +376,43 @@ pub extern "C" fn step() {
     r.pen.finish();
     if unsafe { GC_FLAG } != 0 { gc() }
 }
+/// この周で、スレッドの外から見えるものか、続きを動かすのに要るものを変えたかもしれない。生成コードが立てる
+pub static mut BUSY: u32 = 0;
+/// この周で、スレッドのスタックを書き換えた。1周して元に戻っていることもある
+pub static mut SLOT: u32 = 0;
+/// スレッドの続きを動かすのに要るものを、1つの数にまとめる
+fn threads_hash() -> u64 {
+    let r = rt();
+    let mut h = 0xcbf29ce484222325u64;
+    let mut p = |x: u64| { h = (h.rotate_left(5) ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15); h ^= h >> 32 };
+    for x in r.threads.borrow().iter() {
+        let t = th(x);
+        p(x.get() as u64); p(t.st as u64 | (t.fp as u64) << 8);
+        for &x in &t.stack[..(t.fp + r.slots[t.at() as u32 as usize] as usize).min(t.stack.len())] { p(x) }
+    }
+    h
+}
+/// 検査用: 作品の状態を1つの数にまとめる
+fn state_hash() -> u64 {
+    let r = rt();
+    let mut h = 0xcbf29ce484222325u64;
+    let mut p = |x: u64| { h = (h ^ x).wrapping_mul(0x100000001b3); h ^= h >> 29; };
+    for &t in &r.targets {
+        let t = unsafe { &*t };
+        p(t as *const Target as u64);
+        for x in [t.x, t.y, t.dir, t.size, t.volume, t.pitch, t.pan, t.pen.hue, t.pen.sat, t.pen.bri, t.pen.tra, t.pen.size, t.pen.shade].iter().chain(&t.effects) { p(x.to_bits()) }
+        for x in [t.costume as u64, t.visible as u64, t.pen.down as u64, t.style as u64, t.bubble.text, t.bubble.usage as u64] { p(x) }
+        for &(off, list, _) in &r.sprites[t.sprite as usize].vars {
+            let at = t as *const Target as u32 + off;
+            if list { let l = unsafe { &*(at as *const List) }; p(l.len as u64); for &v in l.items() { p(v) } } else { p(unsafe { *(at as *const V) }) }
+        }
+    }
+    p(threads_hash());
+    for x in r.rng { p(x as u64) }
+    for x in &r.draw_order { p(*x as u64) }
+    p(r.pen.len() as u64); p(r.timer.to_bits()); p(r.counter.to_bits()); p(r.tempo.to_bits());
+    h
+}
 fn step_threads() {
     let r = rt();
     r.msecs = unsafe { js_now() };
@@ -375,25 +420,68 @@ fn step_threads() {
     let mut active = usize::MAX;
     let mut first = true;
     r.over = false;
-    while !r.over && !r.threads.borrow().is_empty() && active > 0 && unsafe { js_elapsed(0) } < 750.0 / r.cfg.fps && (r.turbo || !r.flags.redraw) {
+    let end = 750.0 / r.cfg.fps;
+    r.done = 0;
+    // 回っている間はめったに差し替わらないので、差し替わったときだけ持ち直す
+    let mut list = r.threads.clone();
+    // スレッドのスタックだけが動いているときに、前と同じ形に戻ったかを見る: (形, そのときの周, 次に控え直す間隔), 調べた回数
+    let mut seen: Option<(u64, u32, u32)> = None;
+    let mut looked = 0;
+    // 検査用: 繰り返しに入ったと判断してからの状態と、周期
+    let mut still: Option<(Vec<u64>, u32)> = None;
+    while !r.over && active > 0 && !r.threads.borrow().is_empty() && (match r.passes { Some(n) => r.done < n, None => (unsafe { js_elapsed(0) }) < end }) && (r.turbo || !r.flags.redraw) {
+        r.done += 1;
         active = 0;
         let mut stopped = false;
-        let list = r.threads.clone();
+        let mut moved = false;
+        unsafe { BUSY = 0; SLOT = 0 }
+        if !Rc::ptr_eq(&list, &r.threads) { list = r.threads.clone() }
         let mut i = 0;
-        loop {
-            let Some(h) = list.borrow().get(i).cloned() else { break };
+        // 途中で増えることがあるので、毎回長さを見る
+        while let Some(x) = unsafe { &*list.as_ptr() }.get(i) {
             i += 1;
-            let t = th(&h);
-            if t.st == St::Done { stopped = true; continue }
-            if t.st == St::YieldTick && first { t.st = St::Run }
-            if t.st == St::Run || t.st == St::Yield {
-                t.st = St::Run;
-                run_thread(&h);
-                if unsafe { GC_FLAG } != 0 { gc() }
+            let p = x.get();
+            let t = unsafe { &mut *p };
+            match t.st {
+                St::Done => { stopped = true; continue }
+                St::YieldTick if !first => continue,
+                St::Promise => continue,
+                _ => {}
             }
+            t.st = St::Run;
+            let at = (t.fp, t.at());
+            // 動いている間は r.active が持っているので、消えない
+            r.active = Some(x.clone());
+            run_thread(p);
+            if unsafe { GC_FLAG } != 0 { gc() }
+            let t = unsafe { &mut *p };
+            moved |= t.st != St::Run || (t.fp, t.at()) != at;
             if t.st == St::Run { active += 1 }
             if t.st == St::Done { stopped = true }
+            r.active = None;
         }
+        // 何周かして全く同じ状態に戻ったなら、入力も時刻もフレームの間は同じなので、残りの周も同じことの繰り返しになる
+        let mut period = 0;
+        if first || stopped || unsafe { BUSY } != 0 { seen = None }
+        else if !moved && unsafe { SLOT } == 0 { period = 1 }
+        else if looked < 64 {
+            looked += 1;
+            let h = threads_hash();
+            match &mut seen {
+                Some((old, at, _)) if *old == h => period = r.done - *at,
+                Some((old, at, gap)) => if r.done - *at >= *gap { (*old, *at, *gap) = (h, r.done, *gap * 2) },
+                None => seen = Some((h, r.done, 1)),
+            }
+        }
+        if !memo::checking() {
+            // 周回の数が決まっているなら、端数だけを回せば終わりの状態になる
+            if period > 0 { match r.passes { Some(n) if (n - r.done) % period != 0 => { r.done = n - (n - r.done) % period; seen = None; looked = 64 } Some(n) => { r.done = n; break } None => break } }
+        } else if let Some((l, period)) = &mut still {
+            let h = state_hash();
+            if l.len() >= *period as usize && l[l.len() - *period as usize] != h { memo::complain("繰り返しに入ったはずの周で状態が変わった\n"); break }
+            l.push(h);
+            if l.len() > *period as usize * 3 + 8 { break }
+        } else if period > 0 { still = Some((vec![state_hash()], period)) }
         first = false;
         if stopped {
             r.threads.borrow_mut().retain(|h| {
@@ -535,6 +623,17 @@ impl Memo {
 static mut NAME_MEMO: Memo = Memo::new();
 static mut MSG_MEMO: Memo = Memo::new();
 static mut PARAM_MEMO: Memo = Memo::new();
+/// そのキーが押されているか。キーの状態が変わったら空にする
+static mut KEY_MEMO: Memo = Memo::new();
+/// 名前ではない相手 (1: マウス, 2: 端, 3: でたらめな場所)
+static mut PLACE_MEMO: Memo = Memo::new();
+fn special(v: V) -> u32 { match &*to_string(v) { "_mouse_" => 1, "_edge_" => 2, "_random_" => 3, _ => 0 } }
+/// マウスか、その名前のスプライトの場所
+fn where_is(v: V) -> Option<(f64, f64)> {
+    if unsafe { (*(&raw mut PLACE_MEMO)).get(v, || special(v)) } == 1 { return Some((mouse_x(), mouse_y())) }
+    let t = tg(*rt().sprites[sprite_index(v)?].clones.first()? as u32);
+    Some((t.x, t.y))
+}
 /// その名前のスプライトの番号
 fn sprite_index(v: V) -> Option<usize> {
     let i = unsafe { (*(&raw mut NAME_MEMO)).get(v, || { let n = to_string(v); rt().sprites.iter().skip(1).position(|s| s.name == n).map_or(0, |i| i as u32 + 1) }) };
@@ -672,16 +771,17 @@ ex! {
     distance(t: T, v: V) -> f64 {
         let s = tg(t);
         if s.stage { return 10000.0 }
-        let n = to_string(v);
-        let (x, y) = if n == "_mouse_" { (mouse_x(), mouse_y()) } else { match by_name(&n) { Some(o) => (tg(o as u32).x, tg(o as u32).y), None => return 10000.0 } };
+        let (x, y) = match where_is(v) { Some(p) => p, None => return 10000.0 };
         let (dx, dy) = (s.x - x, s.y - y);
         (dx * dx + dy * dy).sqrt()
     }
     key_down(v: V) -> i32 {
-        let r = rt();
-        if is_str(v) && to_string(v) == "any" { return !r.keys.is_empty() as i32 }
-        let k = key_arg(v);
-        r.keys.iter().any(|&x| same(x, k)) as i32
+        unsafe { (*(&raw mut KEY_MEMO)).get(v, || {
+            let r = rt();
+            if is_str(v) && to_string(v) == "any" { return !r.keys.is_empty() as u32 }
+            let k = key_arg(v);
+            r.keys.iter().any(|&x| same(x, k)) as u32
+        }) as i32 }
     }
     touching(t: T, v: V) -> i32 {
         let s = tg(t);
@@ -691,9 +791,10 @@ ex! {
             if l.iter().any(|&c| tg(c as u32).dragging) { let l: Vec<_> = l.iter().copied().filter(|&c| !tg(c as u32).dragging).collect(); return touching_sprites(s, &l) as i32 }
             return touching_sprites(s, l) as i32;
         }
-        (match &*to_string(v) {
-            "_mouse_" => { let (x, y) = r.point.unwrap_or((-r.cfg.hw, r.cfg.hh)); touching_point(s, x.floor(), y.ceil()) }
-            "_edge_" => { let b = exact_bounds(s, false); let c = &r.cfg; b.l < -c.hw || b.r > c.hw || b.t > c.hh || b.b < -c.hh }
+        let what = unsafe { (*(&raw mut PLACE_MEMO)).get(v, || special(v)) };
+        (match what {
+            1 => { let (x, y) = r.point.unwrap_or((-r.cfg.hw, r.cfg.hh)); touching_point(s, x.floor(), y.ceil()) }
+            2 => { let b = exact_bounds(s, false); let c = &r.cfg; b.l < -c.hw || b.r > c.hw || b.t > c.hh || b.b < -c.hh }
             _ => false,
         }) as i32
     }
@@ -821,6 +922,7 @@ ex! {
                 } else { set_xy(tg(t), to.0, to.1); 0 }
             }
         };
+        if r == 0 || !matches!(c.wait, Wait::Threads(_)) { unsafe { BUSY = 1 } }
         if r == 0 { c.wait = Wait::None }
         r
     }
@@ -859,13 +961,13 @@ ex! {
         if d <= 0.0 { return 0 }
         promise(unsafe { js_now() } + d * 1000.0, 3)
     }
-    set_volume(t: T, v: f64) -> i32 { let s = tg(t); s.volume = v.max(0.0).min(100.0); sync_sound(s); misc_wait() }
+    set_volume(t: T, v: f64) -> i32 { let s = tg(t); let v = v.max(0.0).min(100.0); if s.volume.to_bits() != v.to_bits() { s.volume = v; unsafe { BUSY = 1 } sync_sound(s) } misc_wait() }
     change_volume(t: T, v: f64) -> i32 { let n = tg(t).volume + v; set_volume(t, n) }
     sound_effect(t: T, k: f64, v: f64, add: i32) -> i32 {
         let s = tg(t);
         let (p, lim) = if k == 0.0 { (&mut s.pitch, if rt().cfg.misc { 360.0 } else { 1000.0 }) } else { (&mut s.pan, 100.0) };
-        *p = (if add != 0 { *p + v } else { v }).max(-lim).min(lim);
-        sync_sound(s);
+        let n = (if add != 0 { *p + v } else { v }).max(-lim).min(lim);
+        if p.to_bits() != n.to_bits() { *p = n; unsafe { BUSY = 1 } sync_sound(s) }
         misc_wait()
     }
     clear_sound_effects(t: T) { let s = tg(t); s.pitch = 0.0; s.pan = 0.0; sync_sound(s) }
@@ -892,12 +994,11 @@ fn glide_start(t: T, s: f64, to: (f64, f64), rand: bool) -> i32 {
 fn play_sound(s: &mut Target, v: V) -> f64 {
     let l = &rt().sprites[s.sprite as usize].sounds;
     if l.is_empty() { return 0.0 }
-    let n = to_string(v);
-    let named = if is_str(v) { l.iter().position(|x| x.name == n) } else { None };
+    let named = if is_str(v) { l.iter().position(|x| same(x.key, v)) } else { None };
     let i = match named {
         Some(i) => i,
         None => {
-            let d: String = n.trim_start().chars().enumerate().take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-')).map(|x| x.1).collect();
+            let d: String = to_string(v).trim_start().chars().enumerate().take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-')).map(|x| x.1).collect();
             match d.parse::<f64>() { Ok(k) => (k - 1.0).rem_euclid(l.len() as f64) as usize, Err(_) => return 0.0 }
         }
     };
@@ -939,7 +1040,7 @@ extern "C" fn set_username(p: u32, n: u32) { rt().username = text_in(p, n) }
 extern "C" fn on_key(p: u32, n: u32, down: u32) {
     let r = rt();
     let raw = text_in(p, n);
-    unsafe { memo::INPUT += 1 }
+    unsafe { memo::INPUT += 1; KEY_MEMO = Memo::new() }
     let name = to_string(raw);
     let k = if name.encode_utf16().count() == 1 { string(&name.to_uppercase()) } else { raw };
     if down != 0 {
@@ -959,12 +1060,14 @@ extern "C" fn on_mouse(x: f64, y: f64, down: u32, inside: u32) {
     r.point = Some((x, y));
     for i in 0..r.targets.len() {
         let t = tg(r.targets[i] as u32);
-        if t.dragging { if down == 0 { t.dragging = false } else { drag(t, x, y) } }
+        if t.dragging && !r.by_hand { if down == 0 { t.dragging = false } else { drag(t, x, y) } }
     }
     if was == (down != 0) || inside == 0 { return }
+    // 押されて動くものが1つも無ければ、何を押したかを調べなくてよい
+    if !r.clicks && !r.targets.iter().any(|&t| tg(t as u32).draggable) { return }
     let hit = pick_target(x, y);
     let t = tg(hit as u32);
-    if t.draggable && down != 0 { t.dragging = true }
+    if t.draggable && down != 0 && !r.by_hand { t.dragging = true }
     if t.draggable != (down != 0) {
         start_hats(true, Some(hit), |s| matches!(s.kind, HatKind::Click));
         start_hats(true, Some(hit), |s| matches!(s.kind, HatKind::StageClick));
@@ -981,6 +1084,59 @@ pub fn pick_target(x: f64, y: f64) -> *mut Target {
     }
     r.stage
 }
+/// 車輪を回した。上下の矢印キーのハットだけが動く
+#[no_mangle]
+extern "C" fn on_wheel(dy: f64) {
+    let k = if dy < 0.0 { "UP ARROW" } else if dy > 0.0 { "DOWN ARROW" } else { return };
+    start_hats(false, None, |s| matches!(&s.kind, HatKind::Key(x) if x == k));
+}
+/// 1フレームの周回の数を決める。時間では打ち切らなくなる
+#[no_mangle]
+extern "C" fn set_passes(n: u32) { rt().passes = Some(n) }
+#[no_mangle]
+extern "C" fn passes() -> u32 { rt().done }
+/// 触れたか・押されたかを調べるのに要りそうな絵: [[絵の番号, 大きさ], ...]。見えているものの今のコスチュームから先に
+#[no_mangle]
+extern "C" fn looks() -> u32 {
+    let r = rt();
+    let mut l: Vec<(u32, f64)> = Vec::new();
+    if r.looks || r.clicks {
+        for all in [false, true] {
+            for &t in &r.targets {
+                let t = unsafe { &*t };
+                if t.stage || !all && t.visible == 0 { continue }
+                for (i, c) in r.sprites[t.sprite as usize].costumes.iter().enumerate() {
+                    if !all && i as i32 != t.costume { continue }
+                    let s = &r.skins[c.skin as usize];
+                    let x = (c.skin, if s.svg { s.mip([t.size as f32; 2]) } else { 1.0 });
+                    if s.w > 0.0 && !l.contains(&x) { l.push(x) }
+                }
+            }
+        }
+    }
+    crate::out(format!("[{}]", l.iter().map(|x| format!("[{},{}]", x.0, x.1)).collect::<Vec<_>>().join(",")).into_bytes())
+}
+/// 組み込む側がドラッグを受け持つ (掴む・動かす・離す)。on_mouse は動かさなくなる
+#[no_mangle]
+extern "C" fn drag_start(x: f64, y: f64) -> u32 {
+    let r = rt();
+    r.by_hand = true;
+    let p = pick_target(x, y);
+    let t = tg(p as u32);
+    if t.stage || !t.draggable { return 0 }
+    move_draw(p, f64::INFINITY, false); move_exec(p, f64::INFINITY);
+    t.dragging = true;
+    p as u32
+}
+#[no_mangle]
+extern "C" fn drag_to(t: u32, x: f64, y: f64) { if rt().targets.contains(&(t as *mut Target)) { drag(tg(t), x, y) } }
+/// 掴んだものの位置 (x, y) の置き場所
+#[no_mangle]
+extern "C" fn drag_at(t: u32) -> u32 { &raw const tg(t).x as u32 }
+#[no_mangle]
+extern "C" fn drag_end(t: u32) { if rt().targets.contains(&(t as *mut Target)) { tg(t).dragging = false } }
+#[no_mangle]
+extern "C" fn drag_by_hand() { rt().by_hand = true }
 fn drag(t: &mut Target, x: f64, y: f64) { t.dragging = false; let p = t.pen.down; t.pen.down = false; set_xy(t, x, y); t.pen.down = p; t.dragging = true }
 
 // ---- 動きと見た目 ----
@@ -1103,11 +1259,8 @@ fn backdrop(v: V) -> Vec<Th> {
     backdrop_hats()
 }
 fn target_xy(v: V) -> Option<(f64, f64)> {
-    match &*to_string(v) {
-        "_mouse_" => Some((mouse_x(), mouse_y())),
-        "_random_" => { let x = crate::math::round(rt().cfg.hw * 2.0 * (random() - 0.5)); Some((x, crate::math::round(rt().cfg.hh * 2.0 * (random() - 0.5)))) }
-        n => by_name(n).map(|t| (tg(t as u32).x, tg(t as u32).y)),
-    }
+    if unsafe { (*(&raw mut PLACE_MEMO)).get(v, || special(v)) } == 3 { let x = crate::math::round(rt().cfg.hw * 2.0 * (random() - 0.5)); return Some((x, crate::math::round(rt().cfg.hh * 2.0 * (random() - 0.5)))) }
+    where_is(v)
 }
 fn resize(t: &mut Target, s: f64) {
     if t.stage { return }
@@ -1478,6 +1631,9 @@ extern "C" fn thread_count() -> u32 { rt().threads.borrow().len() as u32 }
 extern "C" fn set_turbo(on: u32) { rt().turbo = on != 0 }
 #[no_mangle]
 extern "C" fn redraw_requested() -> u32 { rt().flags.redraw as u32 }
+#[no_mangle]
+/// 計測用: 1回の乱数に 32 ビットを1つだけ使う (scratch-bench の再生と同じ列にする)
+extern "C" fn seed_short(a: u32, b: u32, c: u32, d: u32) { let r = rt(); r.rng = [a, b, c, d]; r.short = true }
 #[no_mangle]
 extern "C" fn seed(a: u32, b: u32, c: u32, d: u32) { rt().rng = [a, b, c, d]; if d == 0 { rt().rng[3] = 1; } for _ in 0..12 { rand32(); } }
 #[no_mangle]

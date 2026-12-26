@@ -438,6 +438,20 @@ fn lower_wide(s: &[u16]) -> Vec<u16> {
     }
     String::from_utf16_lossy(s).to_lowercase().encode_utf16().collect()
 }
+/// 1文字だけを見て小文字にできるもの。None なら文字列全体で考える
+#[inline(always)]
+fn lo16(c: u16) -> Option<u16> {
+    match c {
+        0..=0xFF => Some(lo8(c as u8) as u16),
+        // 記号・かな・漢字・ハングルなど、大文字と小文字の区別が無いもの
+        0x2000..=0x20FF | 0x2200..=0x23FF | 0x2500..=0x2BFF | 0x2E80..=0xA63F | 0xAC00..=0xD7FF | 0xE000..=0xFAFF => Some(c),
+        _ => None,
+    }
+}
+fn simple(c: Chars) -> bool { match c { L(_) => true, W(s) => s.iter().all(|&c| lo16(c).is_some()) } }
+/// 小文字にした i 番目。simple なものにだけ使う
+#[inline(always)]
+fn low_at(c: Chars, i: usize) -> u16 { match c { L(s) => lo8(s[i]) as u16, W(s) => lo16(s[i]).unwrap_or(0) } }
 fn lower(c: Chars) -> Vec<u16> {
     match c { L(s) => s.iter().map(|&c| lo8(c) as u16).collect(), W(s) => lower_wide(s) }
 }
@@ -449,11 +463,20 @@ pub fn cmp_ci(a: Chars, b: Chars) -> std::cmp::Ordering {
         }
         return x.len().cmp(&y.len());
     }
+    if simple(a) && simple(b) {
+        for i in 0..a.len().min(b.len()) {
+            let (p, q) = (low_at(a, i), low_at(b, i));
+            if p != q { return p.cmp(&q) }
+        }
+        return a.len().cmp(&b.len());
+    }
     lower(a).cmp(&lower(b))
 }
 pub fn eq_ci(a: Chars, b: Chars) -> bool {
     match (a, b) {
         (L(x), L(y)) => x.len() == y.len() && (x == y || x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q))),
+        (W(x), W(y)) if x == y => true,
+        _ if simple(a) && simple(b) => a.len() == b.len() && (0..a.len()).all(|i| low_at(a, i) == low_at(b, i)),
         _ => lower(a) == lower(b),
     }
 }
@@ -486,6 +509,11 @@ pub fn contains(a: V, b: V) -> bool {
         }
         while i <= last { if (x[i] == c || x[i] == up) && hit(i) { return true } i += 1 }
         return false;
+    }
+    if simple(a) && simple(b) {
+        if b.len() > a.len() { return false }
+        let c = low_at(b, 0);
+        return (0..=a.len() - b.len()).any(|i| low_at(a, i) == c && (1..b.len()).all(|k| low_at(a, i + k) == low_at(b, k)));
     }
     let (a, b) = (lower(a), lower(b));
     a.windows(b.len()).any(|w| w == &b[..])

@@ -115,6 +115,8 @@ struct G<'a, 'b> {
     memo: crate::memo::Plan, loops: u32,
     /// 今のループで整数として持っている変数 / 整数版を作ってよい残りの大きさ
     im: ints::IntMode, free_l: Vec<u32>, idup: u32,
+    /// ここまでに必ず BUSY を立てているか / 手続きごとに、呼ぶと何かが変わり得るか (0: 未調査, 1: 変わり得る, 2: 変わらない)
+    stirred: bool, stirs: Vec<u8>,
 }
 
 pub struct Analysis {
@@ -948,6 +950,7 @@ impl G<'_, '_> {
             }
             E::OfAttr(t, a) => { let p = self.env.targets[t as usize]; self.ic(p as i32); self.attr(a) }
             E::Call(p, a) => {
+                if self.stirs_f(p) { self.stir_here() }
                 self.ic(0); self.fc(EMPTY); let r = self.env.ret; self.fstore(r);
                 if !self.ir.funcs[p as usize].yields { self.plain_call(p, a) }
                 self.ic(0); self.fload(r);
@@ -962,10 +965,12 @@ impl G<'_, '_> {
             E::Rt(r, a) if is!(r, "letter") => { let (i, x) = (self.ir.args[a.0 as usize], self.ir.args[a.0 as usize + 1]); self.letter(i, x, None) }
             E::Rt(r, a) if is!(r, "random") && self.random_kind(a).is_some() => {
                 let k = self.random_kind(a).unwrap();
+                self.stir_here();
                 for i in 0..2 { let e = self.ir.args[(a.0 + i) as usize]; self.num(e) }
                 self.call(if k { rid!("random_int") } else { rid!("random_float") });
             }
             E::Rt(r, a) if RT[r as usize].2 != 'b' => {
+                if !steady(r) { self.stir_here() }
                 self.rt_args(r, a);
                 self.call(r as u32);
                 match RT[r as usize].2 { 'v' => self.op(o::F_BITS), 'i' => self.op(o::F_FROM_I), _ => {} }
@@ -1498,13 +1503,87 @@ impl G<'_, '_> {
     }
 
     fn block(&mut self, b: Block, last: bool) {
+        let was = self.stirred;
+        let sets = (b.a..b.a + b.n).filter(|&i| matches!(self.ir.st[i as usize], S::Set(..))).count();
         for i in b.a..b.a + b.n {
             let s = self.ir.st[i as usize];
             let l = last && i + 1 == b.a + b.n;
+            let old = self.stir(i, s, sets);
             if self.loops == 0 && self.memo.loops.contains_key(&i) && !self.stmt_y(i) { self.memo_loop(i, s); continue }
             if self.loops == 0 && !self.memo.ids.is_empty() && self.memo.outer[self.f] { self.touch_lists(i, s) }
             if self.stmt_y(i) { self.ystmt(s, l) } else { self.stmt(s) }
+            if let Some(o) = old { self.stir_set(s, o) }
         }
+        self.stirred &= was;
+    }
+    /// 状態機械の中で、文 i が何かを変え得るなら BUSY を立てる。どの周でも BUSY が立たなければ、残りの周は省ける (rt::step_threads)。
+    /// 変数への代入は前と同じ値かを後で比べるので、前の値を持つローカルを返す
+    fn stir(&mut self, i: u32, s: S, sets: usize) -> Option<u32> {
+        if !self.coro || self.loops > 0 || self.stirred { return None }
+        match s {
+            // 中の文が自分で立てる
+            S::If(..) | S::WaitUntil(_) => return None,
+            S::Repeat(..) | S::While(..) | S::ForEach(..) | S::Call(..) if self.stmt_y(i) => return None,
+            S::Wait(_) => { self.stir_slot(); return None }
+            S::Call(p, _) if self.can_inline(p) => return None,
+            // 同じ瞬間に同じ音を鳴らし直しても、聞こえるものは変わらない。引数の中の乱数などは、式の側で立てる
+            S::Rt(r, _) if is!(r, "play") => return None,
+            // 音量などは、変わったときに命令の側で立てる。待つことになれば、スレッドの状態が変わる
+            S::Promise(r, _) if is!(r, "set_volume" | "change_volume" | "sound_effect" | "play_wait") => return None,
+            // 動いたらスレッドが終わる
+            S::DeleteClone | S::StopAll => return None,
+            S::Set(v, e) if sets <= 6 && !self.ir.vars[v as usize].cloud && self.prom_of(v).is_none() && !self.int_on() && !self.stirs_e(e) => {
+                let old = self.local(I64);
+                let a = self.addr(v); self.mem(0x29, 3, a); self.set(old);
+                return Some(old);
+            }
+            _ => {}
+        }
+        if self.stirs_s(s) { self.stir_here(); self.stirred = true }
+        None
+    }
+    fn stir_set(&mut self, s: S, old: u32) {
+        let S::Set(v, _) = s else { return };
+        let busy = &raw const crate::rt::BUSY as u32;
+        self.ic(0);
+        self.ic(0); self.iload(busy);
+        let a = self.addr(v); self.mem(0x29, 3, a); self.get(old); self.op(0x52); self.op(o::I_OR); // i64.ne
+        self.istore(busy);
+        self.free_l.push(old);
+    }
+    /// スレッドのスタックだけを変える。1周の間に元に戻ることがあるので、BUSY とは分けて印を付ける
+    fn stir_slot(&mut self) { let slot = &raw const crate::rt::SLOT as u32; self.ic(0); self.ic(1); self.istore(slot) }
+    fn stir_here(&mut self) {
+        if self.coro && !self.stirred { let busy = &raw const crate::rt::BUSY as u32; self.ic(0); self.ic(1); self.istore(busy) }
+    }
+    /// 実行すると何かが変わり得る文か。中の文も調べる
+    fn stirs_s(&mut self, s: S) -> bool {
+        match s {
+            S::If(e, a, b) => self.stirs_e(e) || self.stirs_b(a) || self.stirs_b(b),
+            S::Repeat(e, b) => self.stirs_e(e) || self.stirs_b(b),
+            S::While(e, b, stuck) => stuck || self.stirs_e(e) || self.stirs_b(b),
+            S::Call(p, (a, n)) => (a..a + n).any(|i| self.stirs_e(self.ir.args[i as usize])) || self.stirs_f(p),
+            S::Return(e) => e.map_or(false, |e| self.stirs_e(e)),
+            S::WaitUntil(e) => self.stirs_e(e),
+            _ => true,
+        }
+    }
+    fn stirs_b(&mut self, b: Block) -> bool { (b.a..b.a + b.n).any(|i| self.stirs_s(self.ir.st[i as usize])) }
+    fn stirs_f(&mut self, p: u32) -> bool {
+        if self.stirs[p as usize] == 0 {
+            // 再帰は、変わり得るものとして扱う
+            self.stirs[p as usize] = 1;
+            let f = &self.ir.funcs[p as usize];
+            if !f.yields && !self.stirs_b(f.body) { self.stirs[p as usize] = 2 }
+        }
+        self.stirs[p as usize] == 1
+    }
+    fn stirs_e(&mut self, e: Eid) -> bool {
+        let own = match self.ir.ex[e as usize] { E::Rt(r, _) => !steady(r), E::Call(p, _) => self.stirs_f(p), _ => false };
+        if own { return true }
+        let mut l = Vec::new();
+        each_child(self.ir, e, &mut |x| l.push(x));
+        l.into_iter().any(|x| self.stirs_e(x))
     }
     /// 文 i が書き得るリストに新しい内容番号を振る。呼び出し先や分岐の中では、そこで振る
     fn touch_lists(&mut self, i: u32, s: S) {
@@ -1538,7 +1617,16 @@ impl G<'_, '_> {
         let t = self.ir.funcs[self.f].target as usize;
         let own = self.ir.targets[t].cloneable;
         if own { self.get_target(); let at = self.env.targets[t]; self.ic(at as i32); self.op(0x46); self.open(o::IF, I32) }
+        // 当分控えないと決まっている間は、残りの回数を減らすだけで済ませる
+        let skip = crate::memo::skip_at(id);
+        let k = self.li();
+        self.ic(0); self.iload(skip); self.tee(k);
+        self.open(o::IF, I32);
+        self.ic(0); self.get(k); self.ic(1); self.op(0x6B); self.istore(skip); self.ic(0);
+        self.op(o::ELSE);
         self.ic(id as i32); self.call(rid!("memo_begin"));
+        self.end();
+        self.fi(k);
         if own { self.op(o::ELSE); self.ic(0); self.end() }
     }
     /// ループを1つ、前回と同じ入力なら結果を書き戻して済ませる
@@ -1845,6 +1933,7 @@ impl G<'_, '_> {
 
     fn label(&mut self) -> u32 { self.labels.push(u32::MAX); self.labels.len() as u32 - 1 }
     fn bind(&mut self, l: u32) {
+        self.stirred = false;
         self.kill(!0);
         // 依存のない値 (定数だけの式など) も捨てる
         while let Some(a) = self.avail.pop() { self.drop_av(a) }
@@ -1889,6 +1978,7 @@ impl G<'_, '_> {
             }
             S::Repeat(c, b) => {
                 let (top, end, cont, n) = (self.label(), self.label(), self.label(), self.slot());
+                self.stir_slot();
                 self.get(0); self.num(c); self.round(); self.fstore(n);
                 self.bind(top);
                 self.get(0); self.fload(n); self.fc(0); self.op(o::F_GT);
@@ -1896,7 +1986,7 @@ impl G<'_, '_> {
                 self.cont.push(cont);
                 self.block(b, true);
                 self.cont.pop();
-                let dec = |g: &mut Self| { g.get(0); g.get(0); g.fload(n); g.fc((-1f64).to_bits()); g.op(o::F_ADD); g.fstore(n) };
+                let dec = |g: &mut Self| { g.stir_slot(); g.get(0); g.get(0); g.fload(n); g.fc((-1f64).to_bits()); g.op(o::F_ADD); g.fstore(n) };
                 dec(self);
                 self.loop_back(top);
                 self.bind(cont);
@@ -1922,12 +2012,14 @@ impl G<'_, '_> {
             }
             S::ForEach(v, c, b) => {
                 let (top, end, cont, n) = (self.label(), self.label(), self.label(), self.slot());
+                self.stir_slot();
                 self.get(0); self.fc(0); self.fstore(n);
                 self.bind(top);
                 self.get(0); self.fload(n); self.num(c); self.op(o::F_LT);
                 self.unless_goto(end);
                 let l = self.lf();
                 self.get(0); self.fload(n); self.set(l);
+                self.stir_here();
                 self.inc_foreach(v, l);
                 self.get(0); self.get(l); self.fstore(n);
                 self.ff(l);
@@ -1985,6 +2077,7 @@ impl G<'_, '_> {
                 let after = self.label();
                 let mut ls = Vec::new();
                 for i in 0..a.1 { self.arg(p, a, i); let l = self.lf(); self.set(l); ls.push(l) }
+                self.stir_slot();
                 self.get(0); self.state_const(after); self.istore(4);
                 let recursive = p as usize == self.f && !self.ir.funcs[self.f].warp;
                 let fp = self.li();
@@ -2001,6 +2094,11 @@ impl G<'_, '_> {
 }
 fn bump(w: &mut Vec<(u32, f64, bool, bool)>, v: u32, k: f64, wr: bool, rs: bool) {
     if let Some(x) = w.iter_mut().find(|x| x.0 == v) { x.1 += k; x.2 |= wr; x.3 |= rs } else { w.push((v, k, wr, rs)) }
+}
+/// 何も変わっていなければ、同じフレームの間は同じ値を返す式の命令
+fn steady(r: u16) -> bool {
+    is!(r, "eq_s" | "eq_n" | "join" | "letter" | "length" | "letter2" | "contains" | "last_key" | "backdrop_name" | "costume_name" | "answer" | "username" | "timer" | "mouse_x" | "mouse_y" | "mouse_down"
+        | "counter" | "distance" | "key_down" | "touching" | "touching_color" | "color_touching" | "tempo" | "sensing_of")
 }
 /// 関数番号 (固定長LEB)
 fn func_index(p: u32) -> [u8; 5] { leb5(RT.len() as u32 + 2 + p) }
@@ -2045,7 +2143,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
-        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0, im: Default::default(), free_l: Vec::new(), idup: 0,
+        inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0, im: Default::default(), free_l: Vec::new(), idup: 0, stirred: false, stirs: vec![0; nf],
         avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0,
     };
     for h in ir.hats.iter().rev() { g.need(h.func) }
@@ -2060,7 +2158,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     };
     let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
         g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
-        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200; g.loops = 0; g.free_l.clear(); g.im = Default::default(); g.idup = 1500;
+        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200; g.loops = 0; g.free_l.clear(); g.im = Default::default(); g.idup = 1500; g.stirred = false;
     };
     let pt = type_of(vec![0x60, 1, I32, 1, I32]);
     let mut preds = Vec::new();

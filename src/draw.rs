@@ -29,7 +29,7 @@ impl Skin {
         self.shown |= bit;
         new
     }
-    fn mip(&self, s: [f32; 2]) -> f64 {
+    pub fn mip(&self, s: [f32; 2]) -> f64 {
         let m = (s[0].abs()).max(s[1].abs()) as f64;
         let r = (m / 100.0).min(self.max_scale);
         2f64.powi((r.log2().ceil() as i32 + 8).max(0) - 8)

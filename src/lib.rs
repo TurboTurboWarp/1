@@ -110,7 +110,7 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
             let g = |k: &str| s.get(k).map(|x| x.str().into_owned()).unwrap_or_default();
             if nsound > 0 { sounds.push(',') }
             esc(&mut sounds, &if g("md5ext").is_empty() { format!("{}.{}", g("assetId"), g("dataFormat")) } else { g("md5ext") });
-            snd.push(Sound { name: g("name"), id: nsound });
+            snd.push(Sound { key: immortal(string(&g("name"))), id: nsound });
             nsound += 1;
         }
         let vars = ir.vars.iter().filter(|v| v.target == ti as u32).map(|v| (v.off, v.list, v.ty as u32)).collect();
@@ -181,6 +181,8 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     info.push_str("],\"sprites\":[");
     for (i, s) in r.sprites.iter().enumerate() { if i > 0 { info.push(',') } esc(&mut info, &s.name) }
     r.pen.exact = ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching_color" | "color_touching")));
+    r.looks = ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching" | "touching_color" | "color_touching"))) || ir.st.iter().any(|s| matches!(*s, ir::S::Rt(r, _) if is!(r, "bounce")));
+    r.clicks = ir.hats.iter().any(|h| matches!(h.kind, HatKind::Click | HatKind::StageClick));
     info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"colors\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, r.pen.exact, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
@@ -239,6 +241,44 @@ extern "C" fn dump() -> u32 {
             unsafe { if v.list { digest(&mut o, (*(p as *const List)).items()) } else { digest(&mut o, &[*(p as *const V)]) } }
         }
         o.push_str("}]");
+    }
+    o.push(']');
+    out(o.into_bytes())
+}
+/// 検証用: 全状態の値そのもの。長いリスト (limit 件を超えるもの) は等間隔に samples 件だけ
+/// [[スプライト番号, 本体か, x, y, 向き, 大きさ, コスチューム, 表示, 回転方法, ドラッグ可, 重なり順, 効果 x7, [[変数, 値または [長さ, [値...]]]...]]...]
+#[no_mangle]
+extern "C" fn dump_all(limit: u32, samples: u32) -> u32 {
+    let r = rt();
+    let mut o = String::from("[");
+    let text = |o: &mut String, v: V| esc(o, &to_string(v));
+    for (i, &p) in r.targets.iter().enumerate() {
+        let t = unsafe { &*p };
+        if i > 0 { o.push(',') }
+        o.push_str(&format!("[{},{}", t.sprite, t.original));
+        for v in [t.x, t.y, t.dir, t.size] { o.push(','); text(&mut o, num(v)) }
+        let layer = r.draw_order.iter().position(|&d| d == p as usize).map_or(-1, |n| n as i32);
+        o.push_str(&format!(",{},{},{},{},{}", t.costume, t.visible != 0, t.style, t.draggable, layer));
+        for v in t.effects { o.push(','); text(&mut o, num(v)) }
+        o.push_str(",[");
+        let mut first = true;
+        for (k, v) in r.vars.iter().enumerate() {
+            if v.target != t.sprite { continue }
+            if !first { o.push(',') }
+            first = false;
+            o.push_str(&format!("[{},", k));
+            let at = p as u32 + v.off;
+            if v.list {
+                let l = unsafe { (*(at as *const List)).items() };
+                o.push_str(&format!("[{},[", l.len()));
+                let n = if l.len() > limit as usize { samples as usize } else { l.len() };
+                let step = l.len() as f64 / n.max(1) as f64;
+                for j in 0..n { if j > 0 { o.push(',') } text(&mut o, l[if n == l.len() { j } else { (j as f64 * step) as usize }]) }
+                o.push_str("]]");
+            } else { text(&mut o, unsafe { *(at as *const V) }) }
+            o.push(']');
+        }
+        o.push_str("]]");
     }
     o.push(']');
     out(o.into_bytes())

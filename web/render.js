@@ -290,6 +290,8 @@ export class Renderer {
         // 輪郭のアンチエイリアスまで TurboWarp と揃えるため、描画用と読み出し用を分ける
         this.scratch = document.createElement('canvas').getContext('2d');
         this.reader = document.createElement('canvas').getContext('2d');
+        // 写すだけの絵は、GPU を通さずに読む
+        this.copier = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
         this.penClear();
     }
     /**
@@ -440,6 +442,9 @@ export class Renderer {
         this.toPen(); warm(this.stampers, this.stampSpot(0).vao, this.stampSpot(0).buffer);
         this.toScreen(); warm(this.screens, this.itemVao, this.items);
         gl.flush();
+        // 読み出し用の canvas は、初めの何回かだけ遅い
+        const dot = {svg: true, w: 1, h: 1, img: this.scratch.canvas};
+        for (let i = 0; i < 3; i++) for (const svg of [true, false]) this.pixels(svg ? {...dot, img: document.createElement('canvas')} : {svg, img: this.scratch.canvas}, 1);
     }
     toScreen () { const gl = this.gl; this.onPen = false; gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, this.canvas.width, this.canvas.height); }
     /** 絵を貼ったユニットの番号 (1〜)。全部使用中なら 0 */
@@ -463,12 +468,29 @@ export class Renderer {
     /** 当たり判定用のRGBA画素 */
     pixels (skin, scale) {
         if (!skin.img) return null;
+        const early = skin.early;
+        if (early?.scale === scale) { skin.early = null; return early.data; }
         const src = skin.svg ? this.raster(skin, scale) : skin.img;
         if (!src) return null;
-        const c = this.reader;
+        const c = skin.svg ? this.reader : this.copier;
         c.canvas.width = src.width; c.canvas.height = src.height;
         c.drawImage(src, 0, 0);
         return c.getImageData(0, 0, src.width, src.height);
+    }
+
+    /**
+     * 触れたか・押されたかを調べる絵を先に読んでおく。GPU から読み戻すので、初めて触れたフレームが止まってしまう
+     * @param {[number, number][]} list 絵の番号と大きさ
+     */
+    readAhead (list, ms = 200, room = 16e6) {
+        const end = performance.now() + ms;
+        for (const [id, scale] of list) {
+            const s = this._skins[id], n = s?.img ? s.w * s.h * (s.svg ? scale * scale : 4) : 0;
+            if (!n || s.early || n > room) continue;
+            const data = this.pixels(s, scale);
+            if (data) { s.early = {scale, data}; room -= n; }
+            if (performance.now() > end) break;
+        }
     }
 
     // --- ペン ---

@@ -408,9 +408,15 @@ static mut CHECK: bool = false;
 static mut WRONG: String = String::new();
 #[no_mangle]
 extern "C" fn memo_check(on: u32) { unsafe { CHECK = on != 0 } }
+pub fn checking() -> bool { unsafe { CHECK } }
+pub fn complain(s: &str) { unsafe { let w = &mut *(&raw mut WRONG); if w.len() < 3000 { w.push_str(s) } } }
 #[no_mangle]
 extern "C" fn memo_hits() -> u32 { unsafe { (*(&raw const MEMOS)).iter().map(|m| m.hits).sum() } }
 
+/// 控えるのを見送る残りの回数。番号が MANY 以上のものは、見送らずに毎回 memo_begin で確かめる
+const MANY: usize = 4096;
+static mut SKIP: [u32; MANY + 1] = [0; MANY + 1];
+pub fn skip_at(id: u32) -> u32 { &raw const SKIP as u32 + (id as usize).min(MANY) as u32 * 4 }
 pub fn new_frame() { unsafe { FRAME += 1 } }
 /// スレッドを動かす前に呼ぶ。前のスレッドが途中で落ちた・抜けたときの後始末
 pub fn reset() {
@@ -548,7 +554,14 @@ extern "C" fn memo_begin(id: u32) -> i32 {
         if BLIND != 0 { return 0 }
     }
     // 控えが無く、新しく控える余裕も無い
-    if m.credit < 0.0 && m.room == 0 { m.credit += m.us.max(0.05) * 0.02; return 0 }
+    if m.credit < 0.0 && m.room == 0 {
+        // 借りを返し終えるまでの回数だけ、呼び出し元で数えて済ませる
+        let step = m.us.max(0.05) * 0.02;
+        let n = (-m.credit / step) as u32;
+        if (id as usize) < MANY { unsafe { SKIP[id as usize] = n } m.credit += n as f64 * step; }
+        m.credit += step;
+        return 0
+    }
     begin(m, id)
 }
 impl Rec {
