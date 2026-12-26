@@ -289,7 +289,8 @@ export class Renderer {
         this.bubbles = new Map();
         // 輪郭のアンチエイリアスまで TurboWarp と揃えるため、描画用と読み出し用を分ける
         this.scratch = document.createElement('canvas').getContext('2d');
-        this.reader = document.createElement('canvas').getContext('2d');
+        // 何度も読み戻すと Chrome は CPU で描く canvas に替え、SVG の縁の画素が TurboWarp とずれる。false と明示すれば替えない
+        this.reader = document.createElement('canvas').getContext('2d', {willReadFrequently: false});
         // 写すだけの絵は、GPU を通さずに読む
         this.copier = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
         this.penClear();

@@ -34,7 +34,9 @@ window.ref = {
         const at = `/corpus/${id}/`, json = new Uint8Array(await (await fetch(at + 'project.json')).arrayBuffer());
         const files = new Map([['project.json', json]]), names = new Set();
         for (const t of JSON.parse(new TextDecoder().decode(json)).targets) for (const a of [...t.costumes, ...t.sounds]) names.add(a.md5ext || `${a.assetId}.${a.dataFormat}`);
-        await Promise.all([...names].map(async n => { const r = await fetch(`${at}assets/${n}`); if (r.ok) files.set(n, new Uint8Array(await r.arrayBuffer())); }));
+        // 一度に千以上取りに行くと、Chrome が ERR_INSUFFICIENT_RESOURCES で断る
+        const rest = [...names];
+        await Promise.all(Array.from({length: 64}, async () => { for (let n; n = rest.pop();) { const r = await fetch(`${at}assets/${n}`); if (r.ok) files.set(n, new Uint8Array(await r.arrayBuffer())); } }));
         const module = await WebAssembly.compileStreaming(fetch('/ttw/dist/ttw.wasm'));
         const p = this.player = await Player.load(module, files, document.querySelector('canvas'), {audio: false, rehearse, host: {
             js_now: () => Date.now()

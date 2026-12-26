@@ -119,5 +119,10 @@ for (const [e, k, note] of [['ttw', 'ratio', ''], ['ttw', 'whole', ' (ペンの�
     const both = Object.values(results).map(r => r.pairs).filter(p => p.ttw?.ratio > 0 && p.bw?.ratio > 0 && p.ttw.at === p.bw.at);
     if (both.length) console.log(`FastWarp に対する ttw の速さ: ${both.length}件  幾何平均 ×${gm(both.map(p => p.ttw.ratio / p.bw.ratio)).toFixed(2)}  ttw が速い ${both.filter(p => p.ttw.ratio > p.bw.ratio).length}件`);
 }
+{
+    // ttw の誤りの疑いが濃いもの: FastWarp は TurboWarp と同じ所まで合っているのに、ttw だけが食い違う
+    const wrong = Object.entries(results).filter(([, r]) => r.pairs.ttw?.why?.includes('不一致') && r.pairs.bw && !r.pairs.bw.why?.includes('不一致'));
+    if (Object.values(results).some(r => r.pairs.ttw && r.pairs.bw)) console.log(`ttw だけが食い違う作品: ${wrong.length}件${wrong.map(([i, r]) => ` ${i} ${r.title.slice(0, 20)} (${r.pairs.ttw.why})`).join(',')}`);
+}
 server.close();
 process.exit(0);
