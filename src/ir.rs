@@ -748,11 +748,12 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
             }
         }
         ir.targets.push(tg);
-        for (id, v) in t.get("variables")?.entries() {
+        // 変数もリストも無いスプライトでは、欄ごと省かれていることがある
+        for (id, v) in t.get("variables").iter().flat_map(|v| v.entries()) {
             let cloud = ti == 0 && v.at(2).map_or(false, |c| c.bool());
             add_var(&mut ir, ti as u32, id, v.at(0)?.str(), false, cloud, v.at(1)?.value(), Vec::new());
         }
-        for (id, v) in t.get("lists")?.entries() {
+        for (id, v) in t.get("lists").iter().flat_map(|v| v.entries()) {
             let items = v.at(1)?.take_list();
             add_var(&mut ir, ti as u32, id, v.at(0)?.str(), true, false, 0, items);
         }

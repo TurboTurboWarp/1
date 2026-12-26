@@ -175,6 +175,8 @@ const THIN = .25, DEEP = 8;
 const PILE = 8, PILED = 400000, FRESH = 600000;
 /** 続いて来た線を1つの命令にまとめる上限 */
 const FLOCK = 1024;
+/** GPU がこれより遅れているなら、ステップも待つ (ms) */
+const STUCK = 100;
 const CLEAR = new Float32Array(4), WHITE = new Float32Array([1, 1, 1, 1]);
 
 /** マスの頂点の番号を組み立てる所 */
@@ -284,6 +286,8 @@ export class Renderer {
         this.setPen(0);
         // 絵のテクスチャの一覧と合計の大きさ / draw を呼ばれた回数 / 次に古いものを捨ててよい回
         this.live = []; this.held = 0; this.clock = 0; this.trimAt = 0; this.room = ROOM;
+        // GPU がまだ描き終えていない画面: [印, 頼んだ時刻]
+        this.marks = [];
         this.skins = [];
         this.exact = false;
         this.bubbles = new Map();
@@ -1027,6 +1031,22 @@ export class Renderer {
         }
         flush(count);
         return true;
+    }
+
+    /** 画面を1枚描いた後に呼ぶ。すぐ GPU に始めさせ、終わったかを behind で調べられるようにする */
+    mark () {
+        const gl = this.gl, sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (sync) this.marks.push([sync, performance.now()]);
+        gl.flush();
+    }
+    /**
+     * GPU がどれだけ遅れているか。続けて頼んでも、溜まって画面に出るのが遅くなるだけ
+     * @returns {number} 0: 描いてよい, 1: 描かずに待つ, 2: 大きく遅れている。描き足すペンはステップのたびに GPU を使うので、ステップも待つ
+     */
+    behind () {
+        const {gl, marks} = this;
+        while (marks.length && gl.clientWaitSync(marks[0][0], 0, 0) !== gl.TIMEOUT_EXPIRED) gl.deleteSync(marks.shift()[0]);
+        return marks.length < 2 ? 0 : performance.now() - marks[0][1] < STUCK ? 1 : 2;
     }
 
     /** 溜めた命令を画面に描く。後でペン画面が要るかもしれないので、命令は残しておく */

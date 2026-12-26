@@ -3,6 +3,7 @@ import {Core} from './core.js';
 import {Renderer} from './render.js';
 import {loadCostume, loadSound, useSvg} from './assets.js';
 import {rehearse} from './rehearse.js';
+import {Pacer} from './pace.js';
 
 useSvg(() => import('../dist/svg.js'));
 
@@ -20,6 +21,7 @@ export class Player {
         p.playing = new Set();
         p.ask = opt.ask || (() => {});
         const c = p.core = await Core.load(module, files.get('project.json'), {...p.host(), ...opt.host});
+        c.rt.pen_lazy(1);
         const {costumes, sounds, width, height} = c.info;
         p.width = width; p.height = height; p.pointer = [0, 0];
         const r = p.renderer = new Renderer(canvas, width, height);
@@ -41,10 +43,14 @@ export class Player {
         c.rt.seed(...seed);
         return p;
     }
-    constructor () { this.sounds = []; this.elapsed = 0; }
+    constructor () {
+        this.sounds = []; this.elapsed = 0;
+        this.pacer = new Pacer({step: () => { this.step(); this.onstep?.(); }, draw: k => this.draw(k), behind: () => this.renderer.behind()});
+    }
     host () {
         const c = () => this.core, r = () => this.renderer;
         return {
+            js_now: () => this.pacer.now(),
             js_elapsed: start => (start ? (this.elapsed = performance.now(), 0) : performance.now() - this.elapsed),
             js_load_skin: (id, scale, dim) => {
                 const px = r().pixels(r().skins[id], scale);
@@ -107,13 +113,18 @@ export class Player {
         const r = this.renderer, k = this.canvas.width / this.width;
         if (this.core.info.hq && r.hq !== k && r.setPen(k)) this.rt.pen_resize(r.penW, r.penH);
     }
-    draw () {
+    /** @param {number|null} [k] フレーム補間の進み具合 */
+    draw (k = null) {
         this.fitPen();
-        const at = this.rt.draw_list(); return this.renderer.draw(this.core.f32, at, this.rt.draw_count());
+        const at = k === null ? this.rt.draw_list() : this.rt.draw_list_at(k), drawn = this.renderer.draw(this.core.f32, at, this.rt.draw_count());
+        if (drawn) this.renderer.mark();
+        return drawn;
     }
+    /** 画面の更新に合わせて進め始める。fps: 省略すると作品の設定 */
+    play (fps = this.core.info.fps) { this.pacer.start(fps, {clock: this.core.info.clock}); }
     key (name, down) { this.rt.on_key(...this.core.send(name), down ? 1 : 0); }
     mouse (x, y, down) { this.pointer = [x, y]; const w = this.width / 2, h = this.height / 2; this.rt.on_mouse(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)), down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }
     /** 音とWebGLの資源を手放す */
-    dispose () { this.stop(); this.audio?.close(); this.renderer.gl.getExtension('WEBGL_lose_context')?.loseContext(); }
+    dispose () { this.pacer.dispose(); this.stop(); this.audio?.close(); this.renderer.gl.getExtension('WEBGL_lose_context')?.loseContext(); }
     answer (text) { this.rt.on_answer(...this.core.send(text)); }
 }

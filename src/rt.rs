@@ -1678,6 +1678,7 @@ fn emit_between(t: &mut Target, a: Origin, k: f64, o: &mut Vec<f32>) {
 }
 fn list(time: Option<f64>) -> u32 {
     let r = rt();
+    r.pen.show();
     let mut o = std::mem::take(&mut r.out);
     o.clear();
     let s = tg(r.stage as u32);

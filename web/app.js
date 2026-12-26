@@ -68,29 +68,25 @@ const open = async get => {
         say('');
         stage.prepend(canvas);
         size = [player.width, player.height];
-        cur = {player, canvas, monitors: new Monitors(layer, player), last: 0, raf: 0, n: 0, since: performance.now(), busy: 0};
+        cur = {player, canvas, monitors: new Monitors(layer, player), raf: 0, n: 0, busy: 0};
         const t = player.core.times, ms = (t.codegen + t.engine).toFixed(1);
         info.textContent = `コンパイル ${ms} ms`;
         layout();
         cur.monitors.update();
         for (const b of ['go', 'halt', 'full']) $(b).disabled = false;
         start.hidden = false;
-        const me2 = cur, frame = 1000 / player.core.info.fps;
-        const tick = now => {
-            if (cur !== me2) return;
-            cur.raf = requestAnimationFrame(tick);
-            // 画面の更新間隔の揺れで1回飛ばさないよう、少し早めでも進める
-            if (now - cur.last < frame - 1.5) return;
-            cur.last = Math.max(cur.last + frame, now - frame);
-            const a = performance.now();
-            player.step(); player.draw(); cur.monitors.update();
-            cur.busy += performance.now() - a; cur.n++;
-            if (now - cur.since > 1000) {
-                info.textContent = `コンパイル ${ms} ms ・ ${Math.round(cur.n * 1000 / (now - cur.since))} fps ・ 1フレーム ${(cur.busy / cur.n).toFixed(1)} ms`;
-                cur.n = 0; cur.busy = 0; cur.since = now;
-            }
+        const me2 = cur;
+        let from = performance.now();
+        player.onstep = () => {
+            cur.n++; cur.busy += player.pacer.cost;
+            const now = performance.now();
+            if (now - from < 1000) return;
+            info.textContent = `コンパイル ${ms} ms ・ ${Math.round(cur.n * 1000 / (now - from))} fps ・ 1フレーム ${(cur.busy / cur.n).toFixed(1)} ms`;
+            cur.n = 0; cur.busy = 0; from = now;
         };
-        cur.raf = requestAnimationFrame(tick);
+        const show = () => { if (cur !== me2) return; cur.raf = requestAnimationFrame(show); cur.monitors.update(); };
+        cur.raf = requestAnimationFrame(show);
+        player.play(player.core.info.fps);
     } catch (e) {
         console.error(e);
         if (me === turn) { close(); say(`読み込めませんでした。\n${/HTTP 404/.test(e.message) ? 'プロジェクトが見つかりません (非公開または削除済み)。' : e.message}`); }

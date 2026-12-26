@@ -99,6 +99,11 @@ extern "C" fn pick_at(x: f64, y: f64) -> u32 { pick_target(x, y) as u32 }
 /// ペン画面の画素を外から書き換えたときに呼ぶ
 #[no_mangle]
 extern "C" fn pen_touched() { rt().pen.touched(); add_flags(true, true) }
+/// 1: 画面に出さない step のペンは、できるだけ描かない。ペン画面を外から読む前には pen_show を呼ぶこと
+#[no_mangle]
+extern "C" fn pen_lazy(on: u32) { let p = &mut rt().pen; p.show(); p.lazy = on != 0 }
+#[no_mangle]
+extern "C" fn pen_show() { rt().pen.show() }
 /// 高品質ペン: ペン画面の画素数が変わったときに呼ぶ
 #[no_mangle]
 extern "C" fn pen_resize(w: u32, h: u32) {

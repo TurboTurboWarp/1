@@ -183,7 +183,9 @@ extern "C" fn compile(p: u32, n: u32, table: u32) -> u32 {
     r.pen.exact = ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching_color" | "color_touching")));
     r.looks = ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "touching" | "touching_color" | "color_touching"))) || ir.st.iter().any(|s| matches!(*s, ir::S::Rt(r, _) if is!(r, "bounce")));
     r.clicks = ir.hats.iter().any(|h| matches!(h.kind, HatKind::Click | HatKind::StageClick));
-    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"colors\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, r.pen.exact, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
+    // 時計を読んで動く作品か
+    let clock = ir.ex.iter().any(|e| matches!(*e, ir::E::Rt(r, _) if is!(r, "timer" | "days2000")));
+    info.push_str(&format!("],\"width\":{},\"height\":{},\"fps\":{},\"hq\":{},\"clock\":{clock},\"colors\":{},\"imports\":{},\"funcs\":{},\"monitors\":", r.cfg.hw * 2.0, r.cfg.hh * 2.0, r.cfg.fps, r.cfg.hq, r.pen.exact, codegen::RT.len() + 2, ir.funcs.len() as u32 + npred));
     match js.root().get("monitors") { Some(m) => write_json(&mut info, m), None => info.push_str("[]") }
     info.push('}');
     unsafe { INFO = info }

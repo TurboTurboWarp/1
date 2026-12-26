@@ -100,6 +100,8 @@ pub struct Out {
     cut: bool,
     /// 今の列は全消しから始まる / その全消しをまだ画面に反映していない
     fresh: bool, due: bool,
+    /// 全消しから始まる列は、step の終わりではなく画面に出すとき (show) に描く。1度も画面に出ないまま、次の step の全消しで要らなくなることがある
+    pub lazy: bool,
     /// cur のうち描き終えたところ
     sent: usize,
     /// 続けて溜めている種類 (0 無し, 1 線, 2 スタンプ)
@@ -114,7 +116,7 @@ pub struct Out {
 impl Out {
     pub fn new() -> Self {
         let p = std::ptr::null_mut();
-        Out { at: p, end: p, echo: false, exact: false, run: 0, cur: Stream::default(), held: Stream::default(), held_ok: false, repeat: 0, calm: false, spare: 0, spoilt: false, cut: false, fresh: false, due: false, sent: 0, kind: 0, limit: 0, version: 0, seen: 0, blank: true }
+        Out { at: p, end: p, echo: false, exact: false, run: 0, cur: Stream::default(), held: Stream::default(), held_ok: false, repeat: 0, calm: false, spare: 0, spoilt: false, cut: false, fresh: false, due: false, lazy: false, sent: 0, kind: 0, limit: 0, version: 0, seen: 0, blank: true }
     }
     /// 直に書いた線の分だけ長さを合わせ、次の線からは確かめる道を通らせる
     fn settle(&mut self) {
@@ -319,6 +321,13 @@ impl Out {
     }
     /// step の終わり
     pub fn finish(&mut self) {
+        // まだ画面に出さない。次の step が続きを足すなら、合わせて1つの列になる
+        if self.lazy && self.fresh { return self.settle() }
+        self.close()
+    }
+    /// 画面に出す前と、ペン画面の画素を外から読む前に呼ぶ
+    pub fn show(&mut self) { if self.fresh { self.close() } }
+    fn close(&mut self) {
         self.settle();
         let (k, n) = (self.repeat, self.len());
         if self.echo && !self.fresh && (n == 0 || !self.held.visible(n, usize::MAX)) {

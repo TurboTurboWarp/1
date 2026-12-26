@@ -34,4 +34,8 @@ const find = () => {
     const s = path.join(d, v, fs.readdirSync(path.join(d, v))[0]);
     return path.join(s, 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
 };
-export const launch = () => puppeteer.launch({executablePath: find(), headless: true, protocolTimeout: 180000, args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]});
+/** window: 実際のウィンドウで動かす。画面の更新や GPU の割り当てまで、ふだん見るのと同じになる */
+export const launch = ({window = false} = {}) => puppeteer.launch({
+    executablePath: find(), headless: !window, protocolTimeout: 180000, ...(window && {defaultViewport: null}),
+    args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required', '--mute-audio', ...(window ? ['--window-size=1280,1000', '--disable-backgrounding-occluded-windows'] : []), ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]
+});
