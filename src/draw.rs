@@ -668,6 +668,15 @@ pub fn fence(t: &mut Target, x: f64, y: f64) -> (f64, f64) {
     if t.draw.ext_ok && x + e[1] > e2.0 && x + e[0] < -e2.0 && y + e[3] > e2.1 && y + e[2] < -e2.1 { return (x, y) }
     fence_slow(t, x, y)
 }
+/// fence が何もしない位置か (すぐ分かるときだけ)
+#[cfg(feature = "native")]
+#[inline(always)]
+pub fn within(t: &Target, x: f64, y: f64) -> bool {
+    let e = t.draw.ext;
+    let c = &rt().cfg;
+    let e2 = (16.0 - c.hw, 16.0 - c.hh);
+    t.draw.ext_ok & (x + e[1] > e2.0) & (x + e[0] < -e2.0) & (y + e[3] > e2.1) & (y + e[2] < -e2.1)
+}
 fn fence_slow(t: &mut Target, mut x: f64, mut y: f64) -> (f64, f64) {
     let r = aabb(t);
     let (px, py) = (t.draw.pos[0] as f64, t.draw.pos[1] as f64);

@@ -145,6 +145,28 @@ impl Out {
             self.at = self.at.add(LINE)
         }
     }
+    /// line のうち、書くか確かめるだけで済むとき。済まなければ、何もせずに false
+    #[cfg(feature = "native")]
+    #[inline(always)]
+    pub fn quick(&mut self, pen: &Pen, from: v128, to: v128) -> bool {
+        if self.at >= self.end { return false }
+        unsafe {
+            let ((a, _), b, p) = (place(pen, from, to), v128_load(pen.ink.as_ptr() as *const v128), self.at as *mut v128);
+            if self.echo | self.exact { return self.same(a, b) }
+            v128_store(p, a); v128_store(p.add(1), b);
+            self.at = self.at.add(LINE)
+        }
+        true
+    }
+    /// なぞっている列の次が、同じ線か。同じなら進める
+    #[cfg(feature = "native")]
+    #[inline(never)]
+    unsafe fn same(&mut self, a: v128, b: v128) -> bool {
+        let p = self.at as *const v128;
+        let ok = self.echo && !v128_any_true(v128_or(v128_xor(v128_load(p), a), v128_and(v128_xor(v128_load(p.add(1)), b), i32x4(-1, 0, -1, -1))));
+        if ok { self.at = self.at.add(LINE) }
+        ok
+    }
     #[inline(never)]
     fn line_slow(&mut self, pen: &Pen, from: v128, to: v128) {
         self.settle();

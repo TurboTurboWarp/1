@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <set>
 using namespace llvm;
 
 int main(int argc, char **argv) {
@@ -75,6 +76,18 @@ int main(int argc, char **argv) {
     for (auto [i, f] : w.elems) el[i] = t.get(f);
     array("ttw_elems", el);
     new GlobalVariable(m, b.getInt32Ty(), true, GlobalValue::ExternalLinkage, b.getInt32(el.size()), "ttw_elem_count");
+
+    // 作品のコードに展開する関数 (src/library.cpp) のために、中身と、そこから呼ぶ関数の番地を入れておく
+    std::set<uint32_t> inner;
+    for (auto &[exported, i] : w.exports) if (exported.starts_with("fast_")) { std::vector<uint32_t> l; scan_calls(w.funcs[i], l); for (auto f : l) if (!w.funcs[f].imported && w.funcs[f].exported.empty()) inner.insert(f); }
+    std::vector<Constant *> shown;
+    for (auto i : inner) shown.push_back(ConstantStruct::get(StructType::get(ctx, {ptr, ptr}), {name("ttw_i" + std::to_string(i)), t.get(i)}));
+    array("ttw_inner", shown);
+    new GlobalVariable(m, b.getInt32Ty(), true, GlobalValue::ExternalLinkage, b.getInt32(shown.size()), "ttw_inner_count");
+    auto code = wasm::code_only(bytes);
+    auto *raw = ConstantDataArray::get(ctx, ArrayRef<uint8_t>(code));
+    new GlobalVariable(m, raw->getType(), true, GlobalValue::ExternalLinkage, raw, "ttw_code");
+    new GlobalVariable(m, b.getInt32Ty(), true, GlobalValue::ExternalLinkage, b.getInt32(code.size()), "ttw_code_size");
 
     if (verifyModule(m, &errs())) return 1;
     if (getenv("TTW_DUMP")) { std::error_code ec; raw_fd_ostream o(getenv("TTW_DUMP"), ec); m.print(o, nullptr); }

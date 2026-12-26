@@ -694,6 +694,9 @@ pub extern "C" fn gc() {
 
 // ---- 値の演算 ----
 macro_rules! ex { ($($n:ident($($a:ident: $t:ty),*) $(-> $r:ty)? $b:block)*) => { $(#[no_mangle] pub extern "C" fn $n($($a: $t),*) $(-> $r)? $b)* } }
+#[cfg(feature = "native")]
+#[path = "fast.rs"]
+pub mod fast;
 type T = u32;
 #[inline(always)]
 fn tg(t: T) -> &'static mut Target { unsafe { &mut *(t as *mut Target) } }
@@ -740,8 +743,14 @@ fn random_block(a: V, b: V) -> f64 {
 }
 fn date(k: u32) -> f64 { unsafe { js_date(k) } }
 
+#[no_mangle]
+extern "C" fn tonum(v: V) -> f64 {
+    #[cfg(feature = "native")]
+    return fast::read(v);
+    #[cfg(not(feature = "native"))]
+    to_num(v)
+}
 ex! {
-    tonum(v: V) -> f64 { to_num(v) }
     tobool(v: V) -> i32 { to_bool(v) as i32 }
     list_get(l: u32, i: V) -> V { let l = ls(l); match l.index(i, l.len) { Some(i) => l.items()[i], None => EMPTY } }
     list_get_num(l: u32, i: V) -> f64 { to_num(list_get(l, i)) }

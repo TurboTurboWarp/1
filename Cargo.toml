@@ -7,6 +7,10 @@ edition = "2021"
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
+[features]
+# デスクトップ用: native/src/gen.cpp に渡す表も作る (build-native.sh)
+native = []
+
 [dependencies]
 ryu-js = "1"
 libm = "0.2"

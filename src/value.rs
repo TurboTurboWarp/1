@@ -675,7 +675,28 @@ pub fn parse(c: Chars) -> f64 {
 #[inline(always)]
 fn never_num(c: u8) -> bool { c > b'9' && c != b'I' && c != 160 || c > b' ' && c < b'+' || c == b',' || c == b'/' }
 
+/// native 版だけ: すぐに済まないものを別の関数にして、速い道がスタックを使わないようにする
+#[cfg(feature = "native")]
+#[inline]
+fn inl_num(v: V) -> f64 {
+    let x = v & 0xFFFF_FFFF_FFFF;
+    let neg = x as u8 == b'-';
+    let y = if neg { x >> 8 } else { x };
+    match decimal(y) { Some(r) => if neg { -r } else { r }, None => if x == 0 { 0.0 } else { inl_odd(v) } }
+}
+#[cfg(feature = "native")]
+#[inline(never)]
+fn inl_odd(v: V) -> f64 { if never_num(v as u8) { f64::NAN } else { parse(view(v, &mut Tmp::new())) } }
+#[cfg(feature = "native")]
+#[inline(never)]
+unsafe fn heap_num(v: V) -> f64 {
+    let o = ptr_of(v);
+    (*o).num = parse(view(v, &mut Tmp::new()));
+    (*o).num_known = 1;
+    (*o).num
+}
 /// 埋め込み文字列の数値化
+#[cfg(not(feature = "native"))]
 #[inline]
 fn inl_num(v: V) -> f64 {
     let mut x = v & 0xFFFF_FFFF_FFFF;
@@ -703,6 +724,44 @@ fn inl_num(v: V) -> f64 {
     if neg { -r } else { r }
 }
 
+/// 数字と、多くて1つの小数点だけなら、その値。長さや点の場所で分岐しない (native 版だけ)
+#[cfg(feature = "native")]
+#[inline(always)]
+fn decimal(x: u64) -> Option<f64> {
+    // 点のある所の最上位ビット (下から見て最初のものは正しい)
+    let z = x ^ 0x2E2E_2E2E_2E2E_2E2E;
+    let at = z.wrapping_sub(0x0101_0101_0101_0101) & !z & 0x8080_8080_8080_8080;
+    // 点を抜いて詰める。点が無ければ low が全体になる
+    let low = (at & at.wrapping_neg()).wrapping_sub(1) >> 7;
+    let y = x & low | x >> 8 & !low;
+    if y == 0 { return None }
+    let pad = y.leading_zeros() & !7;
+    let d = (y << pad).wrapping_sub(0x3030_3030_3030_3030 << pad);
+    if (d.wrapping_add(0x7676_7676_7676_7676) | d) & 0x8080_8080_8080_8080 != 0 { return None }
+    let d = d.wrapping_mul(10).wrapping_add(d >> 8);
+    let (a, b) = (d & 0x0000_00FF_0000_00FF, d >> 16 & 0x0000_00FF_0000_00FF);
+    let m = (a.wrapping_mul(0x000F_4240_0000_0064).wrapping_add(b.wrapping_mul(0x0000_2710_0000_0001)) >> 32) as u32 as f64;
+    // 点より後ろの桁の数
+    let n = (64 - pad) / 8;
+    let k = if at == 0 { 0 } else { n - at.trailing_zeros() / 8 };
+    Some(m / P10[k as usize])
+}
+/// 検査用: 1〜6文字の埋め込み文字列で decimal を通る道と通らない道が同じか。違った数を返す
+#[cfg(feature = "native")]
+#[no_mangle]
+extern "C" fn check_decimal(n: u32) -> u32 {
+    let mut x = 0x1234_5678_9ABC_DEFFu64;
+    let mut r = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+    (0..n).filter(|_| {
+        let k = r();
+        let mut v = 0u64;
+        for i in 0..1 + k % 6 { let c = r(); v |= (if c % 11 < 9 { b'0' + (c >> 8) as u8 % 10 } else { b"..--+e I."[(c >> 8) as usize % 9] }) as u64 * (1u64 << (i * 8)) }
+        let s: Vec<u8> = v.to_le_bytes()[..6].iter().copied().take_while(|&c| c != 0).collect();
+        let (a, b) = (inl_num(EMPTY | v), parse(L(&s)));
+        a.to_bits() != b.to_bits() && !(a != a && b != b)
+    }).count() as u32
+}
+
 /// 数値化。変換できなければ NaN
 #[inline]
 pub fn to_num_nan(v: V) -> f64 {
@@ -711,6 +770,9 @@ pub fn to_num_nan(v: V) -> f64 {
         T_BOOL => (v & 1) as f64,
         T_HEAP => unsafe {
             let o = ptr_of(v);
+            #[cfg(feature = "native")]
+            if (*o).num_known == 0 { return heap_num(v) }
+            #[cfg(not(feature = "native"))]
             if (*o).num_known == 0 {
                 (*o).num = parse(view(v, &mut Tmp::new()));
                 (*o).num_known = 1;

@@ -34,6 +34,7 @@ for (const id of ids) {
         if (x.error && !x.times) { r.error = `${e}: ${x.error}`; break; }
         if (e === 'web' && !k) n = x.frames;
         if (e === 'native' && x.native !== true) r.error = `native で動いていない: ${x.native}`;
+        if (e === 'native' && !x.direct) r.why = x.why;
         (runs[e] ||= []).push(x);
     }
     if (!r.error && check) {
@@ -53,7 +54,8 @@ for (const id of ids) {
 }
 fs.mkdirSync('bench/out', {recursive: true});
 fs.writeFileSync(`bench/out/${out}.json`, JSON.stringify(results, null, 1));
-const good = results.filter(r => !r.error);
+const good = results.filter(r => !r.error), via = results.filter(r => r.why !== undefined);
+if (via.length) console.log(`作品から直接作れなかったもの ${via.length}件:${via.map(r => ` ${r.id} (${r.why})`).join(',')}`);
 if (check) console.log(`一致 ${good.filter(r => !r.diff).length} / 差異 ${good.filter(r => r.diff).length} / エラー ${results.length - good.length}`);
 else {
     const say = (name, f) => { const l = good.map(r => [f(r), r]).filter(x => x[0] > 0 && isFinite(x[0])).sort((a, b) => a[0] - b[0]); if (l.length) console.log(`${name}: ${l.length}件 幾何平均 ×${gm(l.map(x => x[0])).toFixed(2)} 中央値 ×${l[l.length >> 1][0].toFixed(2)} 最小 ×${l[0][0].toFixed(2)} 負け ${l.filter(x => x[0] < 1).length}件${l.filter(x => x[0] < 1).slice(0, 12).map(([x, r]) => ` ${r.id}×${x.toFixed(2)}`).join('')}`); };

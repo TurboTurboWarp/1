@@ -148,11 +148,13 @@ export class NativeCore extends Core {
     native = false;
     /** 機械語を作れなかった理由 */
     nativeError = null;
+    /** 機械語が出来ていれば {ms, bytes, direct: 作品から直接作ったか, why: 直接作れず、V8 用の生成物から作ったときの理由} */
+    nativeStats = null;
     /** 機械語が出来たか、作れないと分かったかを見る */
     check () {
         if (this.native || this.nativeError) return true;
         const s = this.bridge.state(this.id);
-        if (s === 1) { this.native = true; this.times.native = this.bridge.stats(this.id).ms; return true; }
+        if (s === 1) { this.native = true; this.nativeStats = this.bridge.stats(this.id); this.times.native = this.nativeStats.ms; return true; }
         if (s !== 0) { this.nativeError = String(s); return true; }
         return false;
     }

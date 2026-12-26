@@ -18,6 +18,11 @@ struct Naming {
     std::function<void *(const char *)> address = nullptr;
 };
 
+/// f が直に呼ぶ関数
+void scan_calls(const wasm::Func &f, std::vector<uint32_t> &out);
+/// 呼び出しの関係から、入れ子に戻って来得るものを選ぶ
+std::vector<bool> cycles(const std::vector<std::vector<uint32_t>> &calls);
+
 /// 線形メモリの基準番地は、全ての関数が swiftself の引数として受け取る。arm64 では x20、x64 では r13 に居続けるので、呼び出しのたびに渡し直さずに済む
 class Translator {
 public:
@@ -29,6 +34,8 @@ public:
     std::vector<bool> loops;
     /// 作品のコードか。数 (f64/i64) と、整数 (i32) や文字は、違う場所にあると分かっている
     bool program = false;
+    /// あれば、全ての読み書きに付ける場所の種類
+    llvm::MDNode *tag = nullptr;
 private:
     friend struct Body;
     llvm::LLVMContext &C;

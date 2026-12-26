@@ -132,4 +132,11 @@ private:
         }
     }
 };
+/// 初期データと、名前などの付録を除いたもの
+inline std::vector<uint8_t> code_only(const std::vector<uint8_t> &in) {
+    std::vector<uint8_t> out(in.begin(), in.begin() + 8);
+    Reader r{in.data() + 8, in.data() + in.size()};
+    while (r.p < r.end) { auto *at = r.p; uint8_t id = r.u8(); size_t n = r.leb(); r.p += n; if (id != 0 && id != 11) out.insert(out.end(), at, r.p); }
+    return out;
+}
 }

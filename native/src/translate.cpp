@@ -33,6 +33,7 @@ Constant *Translator::global(const char *name, Type *t) {
 }
 Function *Translator::get(uint32_t i) {
     if (fns[i]) return fns[i];
+    if (auto *f = M.getFunction(N.symbol(i))) return fns[i] = f;
     bool plain = N.plain(i);
     auto *f = Function::Create(type(W.types[W.funcs[i].type], plain), GlobalValue::ExternalLinkage, N.symbol(i), M);
     f->setDSOLocal(true);
@@ -48,20 +49,23 @@ Function *Translator::get(uint32_t i) {
 }
 
 std::vector<bool> Translator::recursive(const wasm::Module &m) {
-    // 直接の呼び出しだけを見て、強連結成分を求める (Tarjan)
-    size_t n = m.funcs.size();
-    std::vector<std::vector<uint32_t>> calls(n);
-    for (size_t i = m.imports; i < n; i++) {
-        extern void scan_calls(const wasm::Func &, std::vector<uint32_t> &);
+    // 直接の呼び出しだけを見る
+    std::vector<std::vector<uint32_t>> calls(m.funcs.size());
+    for (size_t i = m.imports; i < calls.size(); i++) {
         scan_calls(m.funcs[i], calls[i]);
     }
+    return cycles(calls);
+}
+std::vector<bool> cycles(const std::vector<std::vector<uint32_t>> &calls) {
+    // 強連結成分 (Tarjan)
+    size_t n = calls.size();
     std::vector<bool> out(n);
     std::vector<int> idx(n, -1), low(n);
     std::vector<char> on(n);
     std::vector<uint32_t> st;
     int next = 0;
     struct F { uint32_t v; size_t k; };
-    for (size_t s = m.imports; s < n; s++) {
+    for (size_t s = 0; s < n; s++) {
         if (idx[s] >= 0) continue;
         std::vector<F> work{{uint32_t(s), 0}};
         while (!work.empty()) {
@@ -172,12 +176,12 @@ struct Body {
     int alias(Type *t) { return t == f64 || t == i64; }
     Value *load(Type *t, uint64_t off) {
         auto *l = B.CreateAlignedLoad(t, addr(pop(), off), Align(1));
-        if (T.program) l->setMetadata(LLVMContext::MD_tbaa, tbaa[alias(t)]);
+        if (auto *n = T.tag ? T.tag : T.program ? tbaa[alias(t)] : nullptr) l->setMetadata(LLVMContext::MD_tbaa, n);
         return l;
     }
     void store(Value *v, uint64_t off) {
         auto *s = B.CreateAlignedStore(v, addr(pop(), off), Align(1));
-        if (T.program) s->setMetadata(LLVMContext::MD_tbaa, tbaa[alias(v->getType())]);
+        if (auto *n = T.tag ? T.tag : T.program ? tbaa[alias(v->getType())] : nullptr) s->setMetadata(LLVMContext::MD_tbaa, n);
     }
 
     // ---- 分岐 ----

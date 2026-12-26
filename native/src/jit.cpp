@@ -1,4 +1,6 @@
 #include "jit.h"
+#include "gen.h"
+#include "library.h"
 #include "llvm.h"
 #include "translate.h"
 #include "symbols.h"
@@ -11,6 +13,8 @@
 #include <chrono>
 #include <csetjmp>
 #include <cstdio>
+#include <cstring>
+#include <functional>
 #include <condition_variable>
 #include <mutex>
 #include <set>
@@ -97,28 +101,63 @@ static thread_local jmp_buf *rescue = nullptr;
 static thread_local std::string fatal;
 static void on_fatal(void *, const char *why, bool) { if (rescue) { fatal = why; longjmp(*rescue, 1); } }
 
-static void run(Build::Work &self, std::vector<uint8_t> bytes, int level, int jobs) {
+namespace {
+/// 作るものの一覧: それぞれの重さと、モジュールに入れる方法
+struct Source {
+    std::vector<size_t> weight;
+    std::function<void(Module &, const std::vector<uint32_t> &)> fill;
+    /// 関数テーブルに入れるもの: 番号 → 記号
+    std::vector<std::pair<uint32_t, std::string>> table;
+    size_t least = 3000;
+};
+/// 作品の wasm から
+Source from_wasm(std::shared_ptr<wasm::Module> w) {
+    if (!w->globals.empty()) throw std::runtime_error("ttw の生成物でない");
+    auto rec = Translator::recursive(*w);
+    Source s;
+    // 呼ばれない関数は unreachable だけなので作らない。呼ぶ側も無い
+    auto fs = std::make_shared<std::vector<uint32_t>>();
+    for (uint32_t i = w->imports; i < w->funcs.size(); i++) { size_t n = w->funcs[i].end - w->funcs[i].code; if (n > 3) { fs->push_back(i); s.weight.push_back(n); } }
+    s.fill = [w, rec, fs](Module &m, const std::vector<uint32_t> &l) {
+        Naming n;
+        n.plain = [&](uint32_t i) { return w->funcs[i].imported && is_math(w->funcs[i].name.c_str() + 2); };
+        n.symbol = [&](uint32_t i) { auto &f = w->funcs[i]; return !f.imported ? "p" + std::to_string(i) : is_math(f.name.c_str() + 2) ? "ttw_math_" + f.name.substr(2) : "ttw_f_" + f.name.substr(2); };
+        n.visible = [](uint32_t) { return true; };
+        n.address = [](const char *s) { return symbols().at(s); };
+        Translator t(m.getContext(), *w, m, n);
+        t.loops = rec;
+        t.program = true;
+        for (auto i : l) t.define((*fs)[i]);
+    };
+    for (auto [at, f] : w->elems) s.table.emplace_back(at, "p" + std::to_string(f));
+    return s;
+}
+/// Ir から直接
+Source from_ir(std::shared_ptr<Prog> p) {
+    Source s;
+    s.least = 300;
+    auto fs = std::make_shared<std::vector<uint32_t>>(p->needed);
+    for (uint32_t i = 0; i < p->preds.size(); i++) fs->push_back(p->funcs.size() + i);
+    for (auto f : *fs) { s.weight.push_back(p->plans[f].weight + 5); if (f >= p->funcs.size() || p->funcs[f].yields) s.table.emplace_back(p->table + f, p->symbol(f)); }
+    s.fill = [p, fs](Module &m, const std::vector<uint32_t> &l) { for (auto i : l) generate(*p, m, (*fs)[i], [](const char *s) { return symbols().at(s); }); add_library(m); };
+    return s;
+}
+}
+
+static void compile(Build::Work &self, const Source &src, int level, int jobs) {
     auto &cancel = self.cancel; auto &code = self.code;
     double t0 = now_ms();
-    static std::once_flag once;
-    std::call_once(once, [] { install_fatal_error_handler(on_fatal); });
-    try {
-        wasm::Module w(bytes.data(), bytes.size());
-        if (!w.globals.empty()) throw std::runtime_error("ttw の生成物でない");
-        auto rec = Translator::recursive(w);
         auto mc = host_machine(true);
         // 似た大きさの組に分け、重いものから手の空いたスレッドに渡す
-        std::vector<uint32_t> fs;
         size_t total = 0;
-        for (uint32_t i = w.imports; i < w.funcs.size(); i++) { size_t n = w.funcs[i].end - w.funcs[i].code; if (n > 3) { fs.push_back(i); total += n; } }
+        for (auto n : src.weight) total += n;
         std::vector<std::vector<uint32_t>> parts;
-        size_t each = std::max<size_t>(total / (jobs * 4), 3000), have = each;
-        for (auto i : fs) { if (have >= each) { parts.emplace_back(); have = 0; } parts.back().push_back(i); have += w.funcs[i].end - w.funcs[i].code; }
+        std::vector<size_t> heavy;
+        size_t each = std::max<size_t>(total / (jobs * 4), src.least), have = each;
+        for (uint32_t i = 0; i < src.weight.size(); i++) { if (have >= each) { parts.emplace_back(); heavy.push_back(0); have = 0; } parts.back().push_back(i); have += src.weight[i]; heavy.back() += src.weight[i]; }
         std::vector<size_t> order(parts.size());
         for (size_t i = 0; i < order.size(); i++) order[i] = i;
-        auto weight = [&](size_t p) { size_t n = 0; for (auto i : parts[p]) n += w.funcs[i].end - w.funcs[i].code; return n; };
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return weight(a) > weight(b); });
-        // 呼ばれない関数は unreachable だけなので作らない。呼ぶ側も無い
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return heavy[a] > heavy[b]; });
         std::vector<SmallVector<char, 0>> objs(parts.size());
         std::atomic<size_t> next{0};
         std::mutex lock;
@@ -136,15 +175,7 @@ static void run(Build::Work &self, std::vector<uint8_t> bytes, int level, int jo
                     Module m("p", ctx);
                     m.setTargetTriple(Triple(mc.triple));
                     m.setDataLayout(tm->createDataLayout());
-                    Naming n;
-                    n.plain = [&](uint32_t i) { return w.funcs[i].imported && is_math(w.funcs[i].name.c_str() + 2); };
-                    n.symbol = [&](uint32_t i) { auto &f = w.funcs[i]; return !f.imported ? "p" + std::to_string(i) : is_math(f.name.c_str() + 2) ? "ttw_math_" + f.name.substr(2) : "ttw_f_" + f.name.substr(2); };
-                    n.visible = [](uint32_t) { return true; };
-                    n.address = [](const char *s) { return symbols().at(s); };
-                    Translator t(ctx, w, m, n);
-                    t.loops = rec;
-                    t.program = true;
-                    for (auto i : parts[order[k]]) t.define(i);
+                    src.fill(m, parts[order[k]]);
                     if (getenv("TTW_VERIFY") && verifyModule(m, &errs())) throw std::runtime_error("IR が正しくない");
                     if (auto *d = getenv("TTW_DUMP_IR")) { std::error_code ec; raw_fd_ostream o(std::string(d) + "/" + std::to_string(k) + ".ll", ec); m.print(o, nullptr); }
                     if (getenv("TTW_FAIL")) report_fatal_error("試し");
@@ -168,7 +199,7 @@ static void run(Build::Work &self, std::vector<uint8_t> bytes, int level, int jo
         if (!err.empty()) throw std::runtime_error(err);
         if (cancel) throw std::runtime_error("取りやめ");
         // スクリプトの無い作品。RuntimeDyld は、1つも読み込まないまま使うと落ちる
-        if (objs.empty()) { code = std::make_unique<Code>(); code->ms = now_ms() - t0; self.state.store(1, std::memory_order_release); self.state.notify_all(); return; }
+        if (objs.empty()) { code = std::make_unique<Code>(); code->ms = now_ms() - t0; return; }
 
         size_t size = 1 << 16, n = 0;
         for (auto &o : objs) { size += o.size() * 2 + 8192; n += o.size(); }
@@ -192,13 +223,30 @@ static void run(Build::Work &self, std::vector<uint8_t> bytes, int level, int jo
         if (arena.full) throw std::runtime_error("機械語の領域が足りない");
         if (dl.hasError()) throw std::runtime_error(dl.getErrorString().str());
         flush(code->at, size);
-        for (auto [at, f] : w.elems) { auto a = dl.getSymbol("p" + std::to_string(f)).getAddress(); if (a) code->table.emplace_back(at, (void *)a); }
+        for (auto &[at, f] : src.table) if (auto a = dl.getSymbol(f).getAddress()) code->table.emplace_back(at, (void *)a);
         // 調査用: 番地と関数の対応を書き出す
         if (auto *d = getenv("TTW_MAP")) if (auto *f = fopen(d, "w")) {
-            for (uint32_t i = w.imports; i < w.funcs.size(); i++) if (auto a = dl.getSymbol("p" + std::to_string(i)).getAddress()) fprintf(f, "%llx p%u\n", (unsigned long long)a, i);
+            for (auto &[n, e] : dl.getSymbolTable()) fprintf(f, "%llx %s\n", (unsigned long long)e.getAddress(), n.str().c_str());
             fclose(f);
         }
         code->ms = now_ms() - t0;
+}
+/// まず Ir から直接作り、作れなければ V8 用の生成物から作る
+static void run(Build::Work &self, std::vector<uint8_t> bytes, std::vector<uint32_t> ir, int level, int jobs) {
+    static std::once_flag once;
+    std::call_once(once, [] { install_fatal_error_handler(on_fatal); });
+    const char *only = getenv("TTW_VIA"); // 比べるため: ir, wasm
+    std::string why;
+    try {
+        if (!ir.empty() && !(only && !strcmp(only, "wasm"))) {
+            try {
+                double t0 = now_ms();
+                auto p = std::make_shared<Prog>(ir);
+                compile(self, from_ir(p), level, jobs);
+                self.code->direct = true; self.code->ms = now_ms() - t0;
+            } catch (std::exception &e) { self.code.reset(); why = e.what(); if (self.cancel || (only && !strcmp(only, "ir"))) throw; }
+        }
+        if (!self.code) { compile(self, from_wasm(std::make_shared<wasm::Module>(bytes.data(), bytes.size())), level, jobs); self.code->why = why; }
         self.state.store(1, std::memory_order_release);
     } catch (std::exception &e) { self.error = e.what(); self.state.store(-1, std::memory_order_release); }
     self.state.notify_all();
@@ -217,7 +265,7 @@ void at_exit() {
     for (auto *w : active) w->cancel = true;
     quiet.wait_for(g, std::chrono::seconds(3), [] { return active.empty(); });
 }
-void start(std::shared_ptr<Build::Work> w, std::vector<uint8_t> wasm, int level, int jobs) {
+void start(std::shared_ptr<Build::Work> w, std::vector<uint8_t> wasm, std::vector<uint32_t> ir, int level, int jobs) {
     {
         std::lock_guard g(gate);
         if (quitting) { w->error = "終了中"; w->state = -1; return; }
@@ -225,20 +273,20 @@ void start(std::shared_ptr<Build::Work> w, std::vector<uint8_t> wasm, int level,
     }
     // 後から登録したものほど先に呼ばれる。LLVM が使いながら作る大域変数より後に登録し直す
     std::atexit(at_exit);
-    std::thread([w = std::move(w), wasm = std::move(wasm), level, jobs]() mutable {
+    std::thread([w = std::move(w), wasm = std::move(wasm), ir = std::move(ir), level, jobs]() mutable {
 #ifdef __APPLE__
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-        run(*w, std::move(wasm), level, jobs);
+        run(*w, std::move(wasm), std::move(ir), level, jobs);
         std::lock_guard g(gate);
         active.erase(w.get());
         quiet.notify_all();
     }).detach();
 }
 }
-Build::Build(std::vector<uint8_t> wasm, int level, int jobs) { start(w, std::move(wasm), level, jobs); }
+Build::Build(std::vector<uint8_t> wasm, std::vector<uint32_t> ir, int level, int jobs) { start(w, std::move(wasm), std::move(ir), level, jobs); }
 void warm_up() {
     // (func (export なし) (param f64 f64) (result f64) local.get 0 local.get 1 f64.add)
     static const uint8_t tiny[] = {0, 'a', 's', 'm', 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7C, 0x7C, 1, 0x7C, 3, 2, 1, 0, 10, 9, 1, 7, 0, 0x20, 0, 0x20, 1, 0xA0, 0x0B};
-    start(std::make_shared<Build::Work>(), std::vector<uint8_t>(tiny, tiny + sizeof tiny), 1, 1);
+    start(std::make_shared<Build::Work>(), std::vector<uint8_t>(tiny, tiny + sizeof tiny), {}, 1, 1);
 }

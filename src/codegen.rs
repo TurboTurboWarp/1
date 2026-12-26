@@ -214,7 +214,7 @@ fn stmt_blocks(s: S) -> [Block; 2] {
 }
 
 /// 数値にしたとき小数になり得るか (整数または±∞・NaN なら false)
-fn frac(ir: &Ir, f: usize, e: Eid) -> bool {
+pub fn frac(ir: &Ir, f: usize, e: Eid) -> bool {
     match ir.ex[e as usize] {
         E::Const(v) => to_num(v).fract() != 0.0,
         E::Var(v) | E::OfVar(v) | E::ListGet(v, _) => ir.vars[v as usize].frac,
@@ -466,13 +466,13 @@ impl std::hash::Hasher for Fx {
     fn finish(&self) -> u64 { self.0 ^ self.0 >> 32 }
 }
 impl std::hash::BuildHasher for Fx { type Hasher = Fx; fn build_hasher(&self) -> Fx { Fx(0) } }
-fn reads_all(r: u16) -> bool { is!(r, "clone" | "sensing_of") }
+pub fn reads_all(r: u16) -> bool { is!(r, "clone" | "sensing_of") }
 
 // ---- 生成 ----
 
 impl Analysis {
     /// 変数そのものを表す式の番号
-    fn canon_var(&self, ir: &Ir, v: u32) -> u32 { let e = ir.var_ex[v as usize]; if e == u32::MAX { NOCACHE } else { self.canon[e as usize] } }
+    pub fn canon_var(&self, ir: &Ir, v: u32) -> u32 { let e = ir.var_ex[v as usize]; if e == u32::MAX { NOCACHE } else { self.canon[e as usize] } }
 }
 
 impl G<'_, '_> {
@@ -2144,7 +2144,7 @@ fn bump(w: &mut Vec<(u32, f64, bool, bool)>, v: u32, k: f64, wr: bool, rs: bool)
     if let Some(x) = w.iter_mut().find(|x| x.0 == v) { x.1 += k; x.2 |= wr; x.3 |= rs } else { w.push((v, k, wr, rs)) }
 }
 /// 何も変わっていなければ、同じフレームの間は同じ値を返す式の命令
-fn steady(r: u16) -> bool {
+pub fn steady(r: u16) -> bool {
     is!(r, "eq_s" | "eq_n" | "join" | "letter" | "length" | "letter2" | "contains" | "last_key" | "backdrop_name" | "costume_name" | "answer" | "username" | "timer" | "mouse_x" | "mouse_y" | "mouse_down"
         | "counter" | "distance" | "key_down" | "touching" | "touching_color" | "color_touching" | "tempo" | "sensing_of")
 }
@@ -2187,6 +2187,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut text: Vec<u8> = Vec::with_capacity(1 << 16);
     leb(&mut code, (nf + npred) as u32);
     let mut slots = vec![0; nf];
+    #[cfg(feature = "native")] let mut states = vec![0; nf];
     let memo = crate::memo::choose(ir, &an.sy, &env.targets);
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
@@ -2257,6 +2258,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
             let h = finish(&g, &mut text, &head);
             hints.push((f as u32, h));
             slots[f] = g.nslots;
+            #[cfg(feature = "native")] { states[f] = g.seg_starts.len() as u32 + 1 }
         } else {
             let mut t = vec![0x60];
             leb(&mut t, 1 + fun.nparams);
@@ -2284,6 +2286,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
         }
         bodies[f] = at..text.len();
     }
+    #[cfg(feature = "native")] crate::native::pack(ir, an, env, &g.memo, table, &slots, &states);
     code.reserve(text.len() + preds.len() + nf * 3);
     for f in 0..nf {
         leb(&mut funcs, ftypes[f]);

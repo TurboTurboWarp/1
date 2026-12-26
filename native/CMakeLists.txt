@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 find_package(LLVM REQUIRED CONFIG)
-set(TTW_WASM ${CMAKE_CURRENT_SOURCE_DIR}/../dist/ttw.wasm CACHE FILEPATH "実行部")
+set(TTW_WASM ${CMAKE_CURRENT_SOURCE_DIR}/../target/native-wasm/wasm32-unknown-unknown/release/ttw.wasm CACHE FILEPATH "実行部 (--features native で作ったもの)")
 
 if(LLVM_NATIVE_ARCH STREQUAL "AArch64")
     set(cpu aarch64codegen)
@@ -26,7 +26,7 @@ add_custom_command(OUTPUT rt.o COMMAND aot ${TTW_WASM} rt.o DEPENDS aot ${TTW_WA
 
 add_library(math OBJECT src/vmath.cpp)
 target_include_directories(math PRIVATE third_party/llvm-libc)
-add_library(ttw MODULE src/host.cpp src/jit.cpp $<TARGET_OBJECTS:common> $<TARGET_OBJECTS:math> ${CMAKE_CURRENT_BINARY_DIR}/rt.o)
+add_library(ttw MODULE src/host.cpp src/jit.cpp src/prog.cpp src/gen.cpp src/library.cpp $<TARGET_OBJECTS:common> $<TARGET_OBJECTS:math> ${CMAKE_CURRENT_BINARY_DIR}/rt.o)
 target_include_directories(ttw SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_link_libraries(ttw PRIVATE ${LIBS})
 set_target_properties(ttw PROPERTIES PREFIX "" SUFFIX ".node")

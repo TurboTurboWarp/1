@@ -200,6 +200,6 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse, record
     if (shot) { p.renderer.invalidate(); p.draw(); res.shot = canvas.toDataURL(); }
     res.tlog = tlog.slice(0, 3000000);
     if (shot) res.plog = plog.join();
-    return {...res, hits: rt.memo_hits(), memo: p.core.text(rt.memo_report()), rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, native: native && (p.core.native || p.core.nativeError), error: p.error && String(p.error.stack || p.error).slice(0, 500)};
+    return {...res, hits: rt.memo_hits(), memo: p.core.text(rt.memo_report()), rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, native: native && (p.core.native || p.core.nativeError), direct: p.core.nativeStats?.direct, why: p.core.nativeStats?.why, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
 };
 window.ready = true;

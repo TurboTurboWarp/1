@@ -29,6 +29,8 @@ extern "C" {
 extern const Export ttw_exports[];
 extern const uint32_t ttw_export_count, ttw_elem_count;
 extern void *const ttw_elems[];
+extern const struct { const char *name; void *fn; } ttw_inner[];
+extern const uint32_t ttw_inner_count;
 // 今動いている実行環境のもの。入口で差し替える
 uint32_t ttw_sp;
 void **ttw_table;
@@ -47,6 +49,8 @@ struct Core {
     napi_ref host = nullptr, memory = nullptr;
     /// JS に頼んで確保したが、まだ渡していないページ
     uint32_t spare = 0, spareAt = 0;
+    /// 最後にコンパイルした作品の表
+    std::vector<uint32_t> ir;
     std::unique_ptr<Build> build;
     std::unique_ptr<Code> code;
     /// 数えるだけの時計 (検証用) / 今のステップの始まり / 最後に聞いた作品の時計と、それを聞いた時刻
@@ -151,6 +155,7 @@ const std::unordered_map<std::string, void *> &symbols() {
     static const auto *m = [] {
         auto *m = new std::unordered_map<std::string, void *>;
         for (uint32_t i = 0; i < ttw_export_count; i++) (*m)[std::string("ttw_f_") + ttw_exports[i].name] = ttw_exports[i].fn;
+        for (uint32_t i = 0; i < ttw_inner_count; i++) (*m)[ttw_inner[i].name] = ttw_inner[i].fn;
         auto &t = *m;
         t["ttw_math_asin"] = (void *)ttw_math_asin; t["ttw_math_acos"] = (void *)ttw_math_acos; t["ttw_math_atan"] = (void *)ttw_math_atan;
         t["ttw_math_log"] = (void *)ttw_math_log; t["ttw_math_exp"] = (void *)ttw_math_exp; t["ttw_math_pow"] = (void *)ttw_math_pow;
@@ -265,6 +270,18 @@ static napi_value destroy(napi_env e, napi_callback_info info) {
     if (auto *c = core(e, a.v[0])) { if (c == cur) return fail(e, "動いている間は壊せない"); napi_delete_reference(e, c->host); napi_delete_reference(e, c->memory); cores[size_t(num(e, a.v[0]))].reset(); }
     return nullptr;
 }
+static uint32_t exported(const char *n) { for (uint32_t i = 0; i < ttw_export_count; i++) if (!strcmp(ttw_exports[i].name, n)) return i; return UINT32_MAX; }
+/// 直接作るための表を、共有メモリの外へ写す
+static void take_ir(Core &c) {
+    static const uint32_t at = exported("native_ir"), len = exported("native_ir_len"), drop = exported("native_ir_free");
+    c.ir.clear();
+    if (at == UINT32_MAX) return;
+    double p[10] = {}, n[10] = {};
+    ttw_exports[at].thunk(c.base, p); ttw_exports[len].thunk(c.base, n);
+    uint64_t from = uint32_t(int64_t(p[0])), size = uint32_t(int64_t(n[0]));
+    if (from + size * 4 <= uint64_t(1) << 32) c.ir.assign((uint32_t *)(c.base + from), (uint32_t *)(c.base + from) + size);
+    ttw_exports[drop].thunk(c.base, p);
+}
 /// call(番号, 関数の番号, ...引数)
 static napi_value call(napi_env e, napi_callback_info info) {
     Args a(e, info);
@@ -276,19 +293,24 @@ static napi_value call(napi_env e, napi_callback_info info) {
     c->env = e; c->heard = -1;
     jmp_buf b;
     Enter in(*c, b);
-    if (!setjmp(b)) { ttw_exports[k].thunk(c->base, x); return js(e, x[0]); }
+    if (!setjmp(b)) {
+        ttw_exports[k].thunk(c->base, x);
+        static const uint32_t made = exported("compile");
+        if (k == made && x[0] != 0) take_ir(*c);
+        return js(e, x[0]);
+    }
     // 理由が無ければ、JS 側で出た例外を持ち帰っている途中
     if (why) { auto *w = why; why = nullptr; return fail(e, w); }
     return nullptr;
 }
-/// build(番号, wasm (検査済みの写し), 段, スレッドの数)
+/// build(番号, wasm (検査済みの写し), 段, スレッドの数)。直前にコンパイルした作品の表があれば、そちらから作る
 static napi_value build(napi_env e, napi_callback_info info) {
     Args a(e, info);
     auto *c = core(e, a.v[0]);
     if (!c) return fail(e, "無い番号");
     void *p = nullptr; size_t len = 0; napi_typedarray_type ty;
     if (napi_get_typedarray_info(e, a.v[1], &ty, &len, &p, nullptr, nullptr) != napi_ok || ty != napi_uint8_array) return fail(e, "Uint8Array でない");
-    c->build = std::make_unique<Build>(std::vector<uint8_t>((uint8_t *)p, (uint8_t *)p + len), int(num(e, a.v[2])), std::max(1, int(num(e, a.v[3]))));
+    c->build = std::make_unique<Build>(std::vector<uint8_t>((uint8_t *)p, (uint8_t *)p + len), std::move(c->ir), int(num(e, a.v[2])), std::max(1, int(num(e, a.v[3]))));
     return nullptr;
 }
 /// state(番号, 待つか) → 0: まだ, 1: 出来た。失敗なら例外
@@ -308,7 +330,7 @@ static napi_value stats(napi_env e, napi_callback_info info) {
     Args a(e, info);
     auto *c = core(e, a.v[0]);
     napi_value o; napi_create_object(e, &o);
-    if (c && c->code) { napi_set_named_property(e, o, "ms", js(e, c->code->ms)); napi_set_named_property(e, o, "bytes", js(e, double(c->code->bytes))); napi_set_named_property(e, o, "at", js(e, double(uintptr_t(c->code->at)))); }
+    if (c && c->code) { napi_set_named_property(e, o, "ms", js(e, c->code->ms)); napi_set_named_property(e, o, "bytes", js(e, double(c->code->bytes))); napi_set_named_property(e, o, "at", js(e, double(uintptr_t(c->code->at)))); napi_set_named_property(e, o, "direct", js(e, c->code->direct)); napi_value w; napi_create_string_utf8(e, c->code->why.c_str(), NAPI_AUTO_LENGTH, &w); napi_set_named_property(e, o, "why", w); }
     return o;
 }
 /// option(番号, 0: 数えるだけの時計 / 1: 検証用の記録も渡す, 値)

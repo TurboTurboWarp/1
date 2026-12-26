@@ -12,6 +12,8 @@ mod json;
 mod list;
 mod math;
 mod memo;
+#[cfg(feature = "native")]
+mod native;
 mod pen;
 mod rt;
 mod value;
