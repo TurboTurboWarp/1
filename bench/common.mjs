@@ -11,7 +11,7 @@ export const arg = (n, d) => { const i = args.indexOf(`--${n}`); return i < 0 ? 
 export const titles = Object.fromEntries(JSON.parse(fs.readFileSync('bench/projects.json')).map(p => [p.id, p.title]));
 /** 引数の番号。無ければ手元にある全件 */
 export const ids = () => {
-    const l = args.filter((a, i) => /^\d+$/.test(a) && !/^--(?!verify|shot|warm)/.test(args[i - 1] || ''));
+    const l = args.filter((a, i) => /^\d+$/.test(a) && !/^--(?!verify|shot|warm|keep)/.test(args[i - 1] || ''));
     return l.length ? l : Object.keys(titles).filter(id => fs.existsSync(`projects/${id}.sb3`));
 };
 

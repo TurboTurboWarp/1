@@ -1,6 +1,6 @@
-// bench/out/time.json の要約: node bench/report.mjs [件数]
+// 計測結果の要約: node bench/report.mjs [件数] [bench/out/time.json]
 import fs from 'node:fs';
-const all = JSON.parse(fs.readFileSync('bench/out/time.json'));
+const all = JSON.parse(fs.readFileSync(process.argv[3] || 'bench/out/time.json'));
 const r = all.filter(x => x.ttw && x.tw && !x.error && !x.refError);
 const g = f => Math.exp(r.reduce((a, x) => a + Math.log(f(x)), 0) / r.length);
 const S = k => r.reduce((a, x) => a + x[k], 0);

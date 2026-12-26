@@ -2,11 +2,14 @@
 // --warm: 再生画面と同じく、先にコンパイラを暖める。
 // --rehearse ms: 緑の旗の前に、裏の Worker で試走する時間 (再生画面は 1500)。
 // --verify: 毎回状態を比較 (時間は参考値)。省略時: 時間だけ測る。
+// --base ファイル: TurboWarp の時間は前の計測結果から取り、ttw だけを測る。--out 名前: 結果の保存先 (bench/out/名前.json)。--every n: n 件おきに選ぶ。
+// --keep: 検証で TurboWarp 側の結果を bench/out/ref/ に残し、次からはそれと比べる。
 import fs from 'node:fs';
 import {arg, ids as projectIds, launch, serve, titles} from './common.mjs';
 
-const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1), warm = arg('warm', false), rehearse = arg('rehearse', 0);
-const ids = projectIds();
+const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1), warm = arg('warm', false), rehearse = arg('rehearse', 0), base0 = arg('base', ''), every = arg('every', 1), keep = arg('keep', false), name = arg('out', verify ? 'verify' : 'time');
+const ids = projectIds().filter((_, i) => i % every === 0);
+const known = base0 ? new Map(JSON.parse(fs.readFileSync(base0)).map(x => [x.id, x])) : null;
 const {base, close} = await serve();
 
 let browser = await launch();
@@ -41,6 +44,15 @@ const run = async (fn, id, opt) => {
     } finally { page.close().catch(() => {}); }
 };
 
+const reference = async id => {
+    const opt = {frames: Math.min(frames, LIMIT[id] || frames), budget, verify, shot}, f = `bench/out/ref/${id}-${opt.frames}-${budget}.json`;
+    if (!keep || !verify || shot) return run('runReference', id, opt);
+    if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f));
+    const a = await run('runReference', id, opt);
+    if (!a.error) { fs.mkdirSync('bench/out/ref', {recursive: true}); fs.writeFileSync(f, JSON.stringify(a)); }
+    return a;
+};
+
 /** 最初に食い違った場所 */
 const compare = (a, b, names) => {
     const sk = a.skins.map((s, i) => [s, b.skins[i]]).filter(([s, t]) => s.slice(1).some((v, i) => v !== t[i]));
@@ -67,9 +79,10 @@ fs.mkdirSync('bench/out', {recursive: true});
 await Promise.all(Array.from({length: jobs}, async () => {
     while (queue.length) {
         const id = queue.shift();
-        const a = await run('runReference', id, {frames: Math.min(frames, LIMIT[id] || frames), budget, verify, shot});
+        const k = known?.get(id);
+        const a = k ? {frames: k.frames, total: k.tw, compile: k.twCompile, parse: k.twParse, error: k.refError} : await reference(id);
         const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot, warm, rehearse});
-        const r = {id, title: titles[id], frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, rehearsed: b.rehearsed, hits: b.hits, error: b.error, refError: a.error, logs: b.logs};
+        const r = {id, title: titles[id], ttwTimes: b.times, frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, rehearsed: b.rehearsed, hits: b.hits, error: b.error, refError: a.error, logs: b.logs};
         if (!a.error && !b.error && verify) r.diff = compare(a, b, a.names);
         if (shot) for (const [n, x] of [['tw', a], ['ttw', b]]) if (x.shot) fs.writeFileSync(`bench/out/${id}-${n}.png`, Buffer.from(x.shot.split(',')[1], 'base64'));
         if (a.pen && b.pen) {
@@ -80,6 +93,7 @@ await Promise.all(Array.from({length: jobs}, async () => {
             r.pen = {n, max, first: JSON.stringify(first)};
         }
         if (a.times && b.times) { const tail = t => { const s = t.slice(t.length >> 1).sort((p, q) => p - q); return s[s.length >> 1]; }; r.twFrame = tail(a.times); r.ttwFrame = tail(b.times); }
+        if (k) { r.twFrame = k.twFrame; if (b.times) { const s = b.times.slice(b.times.length >> 1).sort((p, q) => p - q); r.ttwFrame = s[s.length >> 1]; } }
         if (process.env.MEMO) console.log(b.memo);
         results.push(r);
         const st = r.refError ? `REF-ERR ${r.refError}` : r.error ? `ERR ${r.error.slice(0, 200)}` : verify ? (r.diff ? `差異 ${r.diff}` : '一致') : '';
@@ -90,7 +104,7 @@ await Promise.all(Array.from({length: jobs}, async () => {
         console.log(`${id} ${String(r.title).slice(0, 28).padEnd(28)} ${String(r.frames).padStart(4)}f TW ${r.tw?.toFixed(0)}ms ttw ${r.ttw?.toFixed(0)}ms ×${(r.tw / r.ttw).toFixed(1)} ${st}`.slice(0, 460));
     }
 }));
-fs.writeFileSync(`bench/out/${verify ? 'verify' : 'time'}.json`, JSON.stringify(results, null, 1));
+fs.writeFileSync(`bench/out/${name}.json`, JSON.stringify(results, null, 1));
 if (verify) console.log(`一致 ${results.filter(r => !r.error && !r.refError && !r.diff).length} / 差異 ${results.filter(r => r.diff).length} / エラー ${results.filter(r => r.error).length} / 比較不能 ${results.filter(r => r.refError).length}`);
 await browser.close();
 close();
