@@ -1,5 +1,5 @@
-//! native 版 (デスクトップ) の生成器 native/src/gen.cpp に渡す表。Ir と Analysis と、値の再利用の計画を、u32 の列に並べる。
-//! 並びを変えたら gen.cpp の In も直すこと
+//! native 版 (デスクトップ) の生成器 (native/src/gen.cpp) に渡す表。Ir と Analysis と、値の再利用の計画を、u32 の列に並べる。
+//! 並びを変えたら prog.cpp も直すこと
 use crate::codegen::{self, reads_all, Analysis, Env, RT};
 use crate::ir::*;
 use crate::value::*;
