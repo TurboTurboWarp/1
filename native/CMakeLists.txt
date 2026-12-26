@@ -1,0 +1,43 @@
+# native 版の本体 (ttw.node)。ふつうは build-native.sh から使う
+cmake_minimum_required(VERSION 3.20)
+set(CMAKE_OSX_DEPLOYMENT_TARGET 12.0 CACHE STRING "")
+project(ttw-native CXX C)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+find_package(LLVM REQUIRED CONFIG)
+set(TTW_WASM ${CMAKE_CURRENT_SOURCE_DIR}/../dist/ttw.wasm CACHE FILEPATH "実行部")
+
+if(LLVM_NATIVE_ARCH STREQUAL "AArch64")
+    set(cpu aarch64codegen)
+else()
+    set(cpu x86codegen)
+endif()
+llvm_map_components_to_libnames(LIBS passes ${cpu} runtimedyld targetparser)
+
+add_library(common OBJECT src/translate.cpp src/llvm.cpp)
+target_include_directories(common SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+add_executable(aot src/aot.cpp $<TARGET_OBJECTS:common>)
+target_include_directories(aot SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(aot PRIVATE ${LIBS})
+
+# 実行部を、組み立てのときに機械語にしておく
+add_custom_command(OUTPUT rt.o COMMAND aot ${TTW_WASM} rt.o DEPENDS aot ${TTW_WASM} COMMENT "ttw.wasm → 機械語")
+
+add_library(math OBJECT src/vmath.cpp)
+target_include_directories(math PRIVATE third_party/llvm-libc)
+add_library(ttw MODULE src/host.cpp src/jit.cpp $<TARGET_OBJECTS:common> $<TARGET_OBJECTS:math> ${CMAKE_CURRENT_BINARY_DIR}/rt.o)
+target_include_directories(ttw SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(ttw PRIVATE ${LIBS})
+set_target_properties(ttw PROPERTIES PREFIX "" SUFFIX ".node")
+# LLVM は RTTI 無しで作られている
+foreach(t common aot ttw)
+    if(NOT MSVC)
+        target_compile_options(${t} PRIVATE -fno-rtti)
+    endif()
+endforeach()
+if(APPLE)
+    target_link_options(ttw PRIVATE -undefined dynamic_lookup -Wl,-dead_strip -Wl,-exported_symbol,_napi_register_module_v1 -Wl,-exported_symbol,_node_api_module_get_api_version_v1)
+elseif(NOT MSVC)
+    target_link_options(ttw PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+endif()

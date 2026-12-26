@@ -11,7 +11,7 @@ export const arg = (n, d) => { const i = args.indexOf(`--${n}`); return i < 0 ? 
 export const titles = Object.fromEntries(JSON.parse(fs.readFileSync('bench/projects.json')).map(p => [p.id, p.title]));
 /** 引数の番号。無ければ手元にある全件 */
 export const ids = () => {
-    const l = args.filter((a, i) => /^\d+$/.test(a) && !/^--(?!verify|shot|warm|keep)/.test(args[i - 1] || ''));
+    const l = args.filter((a, i) => /^\d+$/.test(a) && !/^--(?!verify|shot|warm|keep|native|electron)/.test(args[i - 1] || ''));
     return l.length ? l : Object.keys(titles).filter(id => fs.existsSync(`projects/${id}.sb3`));
 };
 
@@ -39,3 +39,16 @@ export const launch = ({window = false} = {}) => puppeteer.launch({
     executablePath: find(), headless: !window, protocolTimeout: 180000, ...(window && {defaultViewport: null}),
     args: ['--enable-gpu', '--use-angle=metal', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required', '--mute-audio', ...(window ? ['--window-size=1280,1000', '--disable-backgrounding-occluded-windows'] : []), ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)]
 });
+
+/** Electron の場所。ELECTRON で変えられる */
+export const electron = () => process.env.ELECTRON || path.resolve('../scratch-gui/desktop/node_modules/electron/dist', {darwin: 'Electron.app/Contents/MacOS/Electron', win32: 'electron.exe'}[process.platform] || 'electron');
+/** native 版の入った Electron の画面を1つ開く。newPage() は、その画面を使い回す */
+export const launchNative = async ({show = false} = {}) => {
+    const browser = await puppeteer.launch({
+        executablePath: electron(), headless: false, protocolTimeout: 180000, defaultViewport: null, ignoreDefaultArgs: true, dumpio: !!process.env.DUMPIO,
+        args: ['bench/native-main.cjs', '--remote-debugging-port=0', '--mute-audio', `--user-data-dir=${fs.mkdtempSync(path.join(os.tmpdir(), 'ttw-native-'))}`, ...(process.env.CHROME_ARGS || '').split(' ').filter(Boolean)],
+        env: {...process.env, ...(show && {TTW_SHOW: '1'})}
+    });
+    browser.newPage = async () => { for (let i = 0; i < 200; i++) { const [p] = await browser.pages(); if (p) return Object.assign(p, {close: async () => {}}); await new Promise(f => setTimeout(f, 25)); } throw new Error('Electron の画面が開かない'); };
+    return browser;
+};

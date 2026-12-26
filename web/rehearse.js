@@ -11,6 +11,8 @@ const KEYS = ['space', 'right arrow', 'up arrow', 'left arrow', 'down arrow', 'w
  * 作品が変わって要らなくなったら、Promise の stop() で止める。効果は 500ms でほぼ頭打ちになる
  */
 export const rehearse = (core, json, skins, ms) => {
+    // 機械語で動くもの (web/native.js) には、V8 の最適化は要らない
+    if (core.bridge) return Object.assign(Promise.resolve(false), {stop () {}});
     let stop = () => {};
     const p = new Promise(done => {
         let w;

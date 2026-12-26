@@ -6,7 +6,9 @@
   "type": "module",
   "files": [
     "web",
-    "dist/ttw.wasm"
+    "dist/ttw.wasm",
+    "dist/native",
+    "native/preload.cjs"
   ],
   "devDependencies": {
     "@turbowarp/scratch-render-fonts": "^1.0.0",

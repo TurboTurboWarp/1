@@ -1,0 +1,244 @@
+#include "jit.h"
+#include "llvm.h"
+#include "translate.h"
+#include "symbols.h"
+#include <llvm/ExecutionEngine/RTDyldMemoryManager.h>
+#include <llvm/ExecutionEngine/RuntimeDyld.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Object/ObjectFile.h>
+#include <llvm/Support/ErrorHandling.h>
+#include <llvm/Support/raw_ostream.h>
+#include <chrono>
+#include <csetjmp>
+#include <cstdio>
+#include <condition_variable>
+#include <mutex>
+#include <set>
+#include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+#endif
+using namespace llvm;
+
+static double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// ---- 機械語を置く領域 ----
+static uint8_t *code_alloc(size_t n) {
+#ifdef _WIN32
+    return (uint8_t *)VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+#else
+    int fl = MAP_PRIVATE | MAP_ANON;
+#ifdef __APPLE__
+    fl |= MAP_JIT;
+#endif
+    void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE | PROT_EXEC, fl, -1, 0);
+    return p == MAP_FAILED ? nullptr : (uint8_t *)p;
+#endif
+}
+static void code_free(uint8_t *p, size_t n) {
+#ifdef _WIN32
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    munmap(p, n);
+#endif
+}
+static void writable(bool on) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(!on);
+#else
+    (void)on;
+#endif
+}
+static void flush(uint8_t *p, size_t n) {
+#ifdef __APPLE__
+    sys_icache_invalidate(p, n);
+#elif defined(_WIN32)
+    FlushInstructionCache(GetCurrentProcess(), p, n);
+#else
+    __builtin___clear_cache((char *)p, (char *)p + n);
+#endif
+}
+Code::~Code() { if (at) code_free(at, size); }
+
+namespace {
+/// 1つの続いた領域から切り出す
+class Arena : public RTDyldMemoryManager {
+public:
+    uint8_t *p, *end;
+    bool full = false;
+    std::vector<std::unique_ptr<uint8_t[]>> spill;
+    const std::unordered_map<std::string, void *> &syms;
+    Arena(uint8_t *p, size_t n, const std::unordered_map<std::string, void *> &s) : p(p), end(p + n), syms(s) {}
+    uint8_t *take(uintptr_t n, unsigned align) {
+        align = std::max(align, 16u);
+        auto *a = (uint8_t *)((uintptr_t(p) + align - 1) & ~uintptr_t(align - 1));
+        // 足りなければ仮の場所を渡しておき、後で失敗にする
+        if (a + n > end) { full = true; spill.push_back(std::make_unique<uint8_t[]>(n + align)); return (uint8_t *)((uintptr_t(spill.back().get()) + align - 1) & ~uintptr_t(align - 1)); }
+        p = a + n;
+        return a;
+    }
+    uint8_t *allocateCodeSection(uintptr_t n, unsigned a, unsigned, StringRef) override { return take(n, a); }
+    uint8_t *allocateDataSection(uintptr_t n, unsigned a, unsigned, StringRef, bool) override { return take(n, a); }
+    void registerEHFrames(uint8_t *, uint64_t, size_t) override {}
+    void deregisterEHFrames() override {}
+    bool finalizeMemory(std::string *) override { return false; }
+    uint64_t getSymbolAddress(const std::string &n) override { auto i = syms.find(n); return i == syms.end() ? 0 : uint64_t(i->second); }
+};
+}
+
+static thread_local jmp_buf *rescue = nullptr;
+static thread_local std::string fatal;
+static void on_fatal(void *, const char *why, bool) { if (rescue) { fatal = why; longjmp(*rescue, 1); } }
+
+static void run(Build::Work &self, std::vector<uint8_t> bytes, int level, int jobs) {
+    auto &cancel = self.cancel; auto &code = self.code;
+    double t0 = now_ms();
+    static std::once_flag once;
+    std::call_once(once, [] { install_fatal_error_handler(on_fatal); });
+    try {
+        wasm::Module w(bytes.data(), bytes.size());
+        if (!w.globals.empty()) throw std::runtime_error("ttw の生成物でない");
+        auto rec = Translator::recursive(w);
+        auto mc = host_machine(true);
+        // 似た大きさの組に分け、重いものから手の空いたスレッドに渡す
+        std::vector<uint32_t> fs;
+        size_t total = 0;
+        for (uint32_t i = w.imports; i < w.funcs.size(); i++) { size_t n = w.funcs[i].end - w.funcs[i].code; if (n > 3) { fs.push_back(i); total += n; } }
+        std::vector<std::vector<uint32_t>> parts;
+        size_t each = std::max<size_t>(total / (jobs * 4), 3000), have = each;
+        for (auto i : fs) { if (have >= each) { parts.emplace_back(); have = 0; } parts.back().push_back(i); have += w.funcs[i].end - w.funcs[i].code; }
+        std::vector<size_t> order(parts.size());
+        for (size_t i = 0; i < order.size(); i++) order[i] = i;
+        auto weight = [&](size_t p) { size_t n = 0; for (auto i : parts[p]) n += w.funcs[i].end - w.funcs[i].code; return n; };
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return weight(a) > weight(b); });
+        // 呼ばれない関数は unreachable だけなので作らない。呼ぶ側も無い
+        std::vector<SmallVector<char, 0>> objs(parts.size());
+        std::atomic<size_t> next{0};
+        std::mutex lock;
+        std::string err;
+        auto work = [&] {
+            // LLVM は続けられないと分かると、プロセスごと終わらせようとする。ここへ戻って、失敗にする (使っていた分は漏れる)
+            jmp_buf back;
+            rescue = &back;
+            if (setjmp(back)) { rescue = nullptr; std::lock_guard g(lock); err = "LLVM: " + fatal; next = order.size(); return; }
+            try {
+                auto tm = make_target(mc, level);
+                for (size_t k; (k = next++) < order.size();) {
+                    if (cancel) return;
+                    LLVMContext ctx;
+                    Module m("p", ctx);
+                    m.setTargetTriple(Triple(mc.triple));
+                    m.setDataLayout(tm->createDataLayout());
+                    Naming n;
+                    n.plain = [&](uint32_t i) { return w.funcs[i].imported && is_math(w.funcs[i].name.c_str() + 2); };
+                    n.symbol = [&](uint32_t i) { auto &f = w.funcs[i]; return !f.imported ? "p" + std::to_string(i) : is_math(f.name.c_str() + 2) ? "ttw_math_" + f.name.substr(2) : "ttw_f_" + f.name.substr(2); };
+                    n.visible = [](uint32_t) { return true; };
+                    n.address = [](const char *s) { return symbols().at(s); };
+                    Translator t(ctx, w, m, n);
+                    t.loops = rec;
+                    t.program = true;
+                    for (auto i : parts[order[k]]) t.define(i);
+                    if (getenv("TTW_VERIFY") && verifyModule(m, &errs())) throw std::runtime_error("IR が正しくない");
+                    if (auto *d = getenv("TTW_DUMP_IR")) { std::error_code ec; raw_fd_ostream o(std::string(d) + "/" + std::to_string(k) + ".ll", ec); m.print(o, nullptr); }
+                    if (getenv("TTW_FAIL")) report_fatal_error("試し");
+                    optimize(m, *tm, level);
+                    if (cancel) return;
+                    emit(m, *tm, objs[order[k]]);
+                    if (auto *d = getenv("TTW_DUMP_OBJ")) { std::error_code ec; raw_fd_ostream o(std::string(d) + "/" + std::to_string(k) + ".o", ec); o.write(objs[order[k]].data(), objs[order[k]].size()); }
+                }
+            } catch (std::exception &e) { std::lock_guard g(lock); err = e.what(); next = order.size(); }
+            rescue = nullptr;
+        };
+        std::vector<std::thread> ts;
+        for (int i = 1; i < std::min<int>(jobs, parts.size()); i++) ts.emplace_back([&] {
+#ifdef __APPLE__
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+            work();
+        });
+        work();
+        for (auto &t : ts) t.join();
+        if (!err.empty()) throw std::runtime_error(err);
+        if (cancel) throw std::runtime_error("取りやめ");
+        // スクリプトの無い作品。RuntimeDyld は、1つも読み込まないまま使うと落ちる
+        if (objs.empty()) { code = std::make_unique<Code>(); code->ms = now_ms() - t0; self.state.store(1, std::memory_order_release); self.state.notify_all(); return; }
+
+        size_t size = 1 << 16, n = 0;
+        for (auto &o : objs) { size += o.size() * 2 + 8192; n += o.size(); }
+        size = (size + 65535) & ~size_t(65535);
+        code = std::make_unique<Code>();
+        code->at = code_alloc(size);
+        if (!code->at) throw std::runtime_error("実行できるメモリを確保できない");
+        code->size = size; code->bytes = n;
+        writable(true);
+        Arena arena(code->at, size, symbols());
+        RuntimeDyld dl(arena, arena);
+        std::vector<std::unique_ptr<object::ObjectFile>> files;
+        for (auto &o : objs) {
+            auto f = object::ObjectFile::createObjectFile(MemoryBufferRef(StringRef(o.data(), o.size()), "p"));
+            if (!f) { writable(false); throw std::runtime_error(toString(f.takeError())); }
+            files.push_back(std::move(*f));
+            dl.loadObject(*files.back());
+        }
+        if (!arena.full) dl.resolveRelocations();
+        writable(false);
+        if (arena.full) throw std::runtime_error("機械語の領域が足りない");
+        if (dl.hasError()) throw std::runtime_error(dl.getErrorString().str());
+        flush(code->at, size);
+        for (auto [at, f] : w.elems) { auto a = dl.getSymbol("p" + std::to_string(f)).getAddress(); if (a) code->table.emplace_back(at, (void *)a); }
+        // 調査用: 番地と関数の対応を書き出す
+        if (auto *d = getenv("TTW_MAP")) if (auto *f = fopen(d, "w")) {
+            for (uint32_t i = w.imports; i < w.funcs.size(); i++) if (auto a = dl.getSymbol("p" + std::to_string(i)).getAddress()) fprintf(f, "%llx p%u\n", (unsigned long long)a, i);
+            fclose(f);
+        }
+        code->ms = now_ms() - t0;
+        self.state.store(1, std::memory_order_release);
+    } catch (std::exception &e) { self.error = e.what(); self.state.store(-1, std::memory_order_release); }
+    self.state.notify_all();
+}
+
+// ---- 裏のスレッドの管理 ----
+// プロセスが終わるときは、LLVM の大域変数が先に壊される。動いているスレッドが残っていると落ちるので、止まるのを待つ
+namespace {
+std::mutex gate;
+std::condition_variable quiet;
+std::set<Build::Work *> active;
+bool quitting = false;
+void at_exit() {
+    std::unique_lock g(gate);
+    quitting = true;
+    for (auto *w : active) w->cancel = true;
+    quiet.wait_for(g, std::chrono::seconds(3), [] { return active.empty(); });
+}
+void start(std::shared_ptr<Build::Work> w, std::vector<uint8_t> wasm, int level, int jobs) {
+    {
+        std::lock_guard g(gate);
+        if (quitting) { w->error = "終了中"; w->state = -1; return; }
+        active.insert(w.get());
+    }
+    // 後から登録したものほど先に呼ばれる。LLVM が使いながら作る大域変数より後に登録し直す
+    std::atexit(at_exit);
+    std::thread([w = std::move(w), wasm = std::move(wasm), level, jobs]() mutable {
+#ifdef __APPLE__
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+        run(*w, std::move(wasm), level, jobs);
+        std::lock_guard g(gate);
+        active.erase(w.get());
+        quiet.notify_all();
+    }).detach();
+}
+}
+Build::Build(std::vector<uint8_t> wasm, int level, int jobs) { start(w, std::move(wasm), level, jobs); }
+void warm_up() {
+    // (func (export なし) (param f64 f64) (result f64) local.get 0 local.get 1 f64.add)
+    static const uint8_t tiny[] = {0, 'a', 's', 'm', 1, 0, 0, 0, 1, 7, 1, 0x60, 2, 0x7C, 0x7C, 1, 0x7C, 3, 2, 1, 0, 10, 9, 1, 7, 0, 0x20, 0, 0x20, 1, 0xA0, 0x0B};
+    start(std::make_shared<Build::Work>(), std::vector<uint8_t>(tiny, tiny + sizeof tiny), 1, 1);
+}

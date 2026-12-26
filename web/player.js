@@ -12,7 +12,7 @@ export class Player {
      * @param {WebAssembly.Module} module ttw.wasm
      * @param {Map<string, Uint8Array>} files sb3 の中身
      * @param {HTMLCanvasElement} canvas
-     * @param {{host?: object, audio?: boolean, ask?: function, rehearse?: number}} opt rehearse: 裏で試走する時間 (ms)
+     * @param {{host?: object, audio?: boolean, ask?: function, rehearse?: number, Core?: typeof Core}} opt rehearse: 裏で試走する時間 (ms) / Core: デスクトップでは NativeCore (web/native.js)
      */
     static async load (module, files, canvas, opt = {}) {
         const p = new Player();
@@ -20,7 +20,7 @@ export class Player {
         p.audio = opt.audio === false ? null : new AudioContext();
         p.playing = new Set();
         p.ask = opt.ask || (() => {});
-        const c = p.core = await Core.load(module, files.get('project.json'), {...p.host(), ...opt.host});
+        const c = p.core = await (opt.Core || Core).load(module, files.get('project.json'), {...p.host(), ...opt.host});
         c.rt.pen_lazy(1);
         const {costumes, sounds, width, height} = c.info;
         p.width = width; p.height = height; p.pointer = [0, 0];
