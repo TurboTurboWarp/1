@@ -150,7 +150,8 @@ impl Out {
         r.flags = Flags::ALL;
         if r.trace {
             for v in [from, to] { rt::hash_f(f64x2_extract_lane::<0>(v)); rt::hash_f(f64x2_extract_lane::<1>(v)) }
-            for v in [pen.size, pen.c4[0], pen.c4[1], pen.c4[2], pen.c4[3]] { rt::hash_f(v) }
+            rt::hash_f(pen.size);
+            for v in pen.rgba() { rt::hash_f(v) }
         }
         let mut l = [0.0; LINE];
         let (a, d) = unsafe { place(pen, from, to) };

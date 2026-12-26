@@ -216,7 +216,7 @@ impl G<'_, '_> {
     /// 整数版のループを出す。直前に開いた $done, $slow のブロックの中で呼ぶ。
     /// head: 周回を続けるか (0なら終わり) を積む。tail: 周回の終わりの処理。どちらも Some のものだけ呼ぶ
     /// each: for each の (変数, 数え終えた回数のローカル f64, 回数の式)
-    pub(super) fn int_loop(&mut self, (m, bits): (IntMode, u32), b: Block, c: Option<Eid>, count: Option<u32>, each: Option<(u32, u32, Eid)>) {
+    pub(super) fn int_loop(&mut self, (m, bits): (IntMode, u32), b: Block, c: Option<Eid>, count: Option<u32>, each: Option<(u32, u32, Eid)>, base: &[Av]) {
         let own = each.map(|x| x.0);
         for v in &m.vars {
             if Some(v.var) == own { continue }
@@ -227,11 +227,96 @@ impl G<'_, '_> {
             if !v.wr { self.get(v.local); self.lc(v.lo); self.op(l::SUB); self.lc((1 << bits) - 1); self.op(l::GT_U); self.u(o::BR_IF, 0) }
         }
         let k = each.map(|x| { let k = self.ll(); self.get(x.1); self.op(0xFC); self.op(6); self.set(k); k });
+        // 回数の決まったループで、一定の幅で進む変数の添字が最後まで範囲内なら、検査の無い版を回す
+        if let Some(n) = count {
+            self.im = m.clone();
+            let (steps, sure) = self.sure_ranges(b);
+            let size = self.block_size(b);
+            if !sure.is_empty() && size <= self.idup {
+                self.idup -= size;
+                self.open(o::BLOCK, VOID);
+                self.get(n); self.lc(32); self.op(0x88); self.op(l::EQZ); self.op(o::I_EQZ); self.u(o::BR_IF, 0);
+                let mut lasts = Vec::new();
+                for v in m.vars.iter().filter(|v| sure.iter().any(|s| s.1 == v.var) || steps.iter().any(|s| s.0 == v.var)) {
+                    // 始めの値と、最後の周の値
+                    let step = steps.iter().find(|s| s.0 == v.var).map_or(0, |s| s.1);
+                    let last = self.ll();
+                    self.get(v.local); self.lc(32); self.op(0x88); self.op(l::EQZ); self.op(o::I_EQZ); self.u(o::BR_IF, 0);
+                    self.get(v.local); self.get(n); self.lc(-1); self.op(l::ADD); self.lc(step); self.op(l::MUL); self.op(l::ADD); self.tee(last);
+                    self.lc(v.lo + (1 << bits)); self.op(l::LT); self.op(o::I_EQZ); self.u(o::BR_IF, 0);
+                    self.get(v.local); self.lc(v.lo); self.op(l::LT); self.u(o::BR_IF, 0);
+                    lasts.push((v.var, v.local, last));
+                }
+                let mut list = Vec::new();
+                for &(l, v, key, lo, hi) in &sure {
+                    let &(_, first, last) = lasts.iter().find(|x| x.0 == v).unwrap();
+                    self.get(first); self.lc(1 - lo); self.op(l::LT); self.u(o::BR_IF, 0);
+                    self.list_len(l); self.op(0xAD); self.get(last); self.lc(hi); self.op(l::ADD); self.op(l::LT); self.u(o::BR_IF, 0);
+                    // 1番目の要素の手前
+                    let at = match list.iter().find(|x: &&(u32, u32, u32)| x.0 == l) { Some(x) => x.2, None => { let at = self.li(); self.list_ptr(l); self.ic(-8); self.op(o::I_ADD); self.set(at); at } };
+                    list.push((l, key, at));
+                }
+                self.sure = list;
+                self.int_body(&m, bits, b, c, count, each, k, &steps, 1);
+                for x in lasts { self.free_l.push(x.2) }
+                let mut free: Vec<u32> = std::mem::take(&mut self.sure).iter().map(|x| x.2).collect();
+                free.sort_unstable(); free.dedup();
+                for x in free { self.deferred.push((x, true)) }
+                self.end();
+                self.again(base);
+            }
+        }
+        self.int_body(&m, bits, b, c, count, each, k, &[], 0);
+        if let Some(k) = k { self.free_l.push(k) }
+        for v in &m.vars { self.free_l.push(v.local) }
+    }
+    /// 必ず範囲内になると入口で確かめられる添字を集める: ([(毎周一定の幅だけ進む変数, 幅)], [(リスト, 変数, 変数の番号, 足す数の最小, 最大)])
+    fn sure_ranges(&self, b: Block) -> (Vec<(u32, i64)>, Vec<(u32, u32, u32, i64, i64)>) {
+        // 一番外の並びで1度だけ、定数を足す変数
+        let mut steps: Vec<(u32, i64, u32)> = Vec::new();
+        for i in b.a..b.a + b.n {
+            let S::Set(v, e) = self.ir.st[i as usize] else { continue };
+            let E::Bin(Bin::Add, x, y) = self.ex(e) else { continue };
+            let k = match (self.ex(x), self.ex(y)) { (E::Var(a), E::Const(c)) | (E::Const(c), E::Var(a)) if a == v => const_int(c), _ => None };
+            if let Some(k) = k { if k >= 1 && k < 1 << 20 && self.int_of(v).is_some() && self.writes(b, v) == 1 { steps.push((v, k, i)) } }
+        }
+        let mut out: Vec<(u32, u32, u32, i64, i64)> = Vec::new();
+        for i in b.a..b.a + b.n {
+            let mut hits = Vec::new();
+            self.indexes(Block { a: i, n: 1 }, &mut hits);
+            for (l, e) in hits {
+                let Some((key, x, k)) = self.index_key(e) else { continue };
+                let E::Var(v) = self.ex(x) else { continue };
+                if self.prom_of(l).is_none() || self.int_of(v).is_none() { continue }
+                let k = match steps.iter().find(|s| s.0 == v) { Some(s) => k as i64 + if i > s.2 { s.1 } else { 0 }, None if self.writes(b, v) == 0 => k as i64, None => continue };
+                match out.iter_mut().find(|r| r.0 == l && r.1 == v) { Some(r) => { r.3 = r.3.min(k); r.4 = r.4.max(k) } None => out.push((l, v, key, k, k)) }
+            }
+        }
+        if !out.iter().any(|r| steps.iter().any(|s| s.0 == r.1)) { out.clear() }
+        (steps.into_iter().map(|s| (s.0, s.1)).collect(), out)
+    }
+    fn writes(&self, b: Block, v: u32) -> u32 {
+        (b.a..b.a + b.n).map(|i| { let s = self.ir.st[i as usize]; matches!(s, S::Set(x, _) if x == v) as u32 + stmt_blocks(s).iter().map(|&c| if c.n > 0 { self.writes(c, v) } else { 0 }).sum::<u32>() }).sum()
+    }
+    /// 読み書きするリストと添字
+    fn indexes(&self, b: Block, out: &mut Vec<(u32, Eid)>) {
+        for i in b.a..b.a + b.n {
+            let s = self.ir.st[i as usize];
+            let mut st = Vec::new();
+            stmt_exprs(self.ir, s, &mut |e| st.push(e));
+            while let Some(e) = st.pop() { if let E::ListGet(l, i) = self.ex(e) { out.push((l, i)) } each_child(self.ir, e, &mut |c| st.push(c)) }
+            if let S::Rep(l, i, _) = s { out.push((l, i)) }
+            for c in stmt_blocks(s) { if c.n > 0 { self.indexes(c, out) } }
+        }
+    }
+    /// 整数版のループ1つ。extra: $slow までの間に余分に開いているブロックの数。steps: 範囲を入口で確かめた変数
+    fn int_body(&mut self, m: &IntMode, bits: u32, b: Block, c: Option<Eid>, count: Option<u32>, each: Option<(u32, u32, Eid)>, k: Option<u32>, steps: &[(u32, i64)], extra: u32) {
+        let own = each.map(|x| x.0);
         self.im = m.clone();
         self.open(o::BLOCK, VOID); // $exit
         self.open(o::BLOCK, VOID); // $spill
         self.open(o::LOOP, VOID);
-        let w: Vec<(u32, i64)> = m.vars.iter().filter(|v| v.wr && Some(v.var) != own).map(|v| (v.local, v.lo)).chain(k.map(|k| (k, 0))).collect();
+        let w: Vec<(u32, i64)> = m.vars.iter().filter(|v| v.wr && Some(v.var) != own && !steps.iter().any(|s| s.0 == v.var)).map(|v| (v.local, v.lo)).chain(k.map(|k| (k, 0))).collect();
         for (i, &(v, lo)) in w.iter().enumerate() { self.get(v); if lo != 0 { self.lc(-lo); self.op(l::ADD) } if i > 0 { self.op(l::OR) } }
         if !w.is_empty() { self.lc(bits as i64); self.op(0x88); self.op(l::EQZ); self.op(o::I_EQZ); self.u(o::BR_IF, 1) }
         if let Some(c) = c { if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.op(o::I_EQZ); self.u(o::BR_IF, 2) } }
@@ -253,11 +338,9 @@ impl G<'_, '_> {
         // for each の変数は、1周もしなければ元の値のまま
         let back = |g: &mut Self| { if let (Some(x), Some(k)) = (each, k) { g.get(k); g.to_f(); g.set(x.1) } for v in m.vars.iter().filter(|v| v.wr) { let p = g.prom_of(v.var).unwrap(); let (f, t) = (g.prom[p].local, g.prom[p].through); let one = Some(v.var) == own; g.get(v.local); g.to_f(); if one { g.get(f); g.get(k.unwrap()); g.lc(0); g.op(l::NE); g.op(o::SELECT) } g.set(f); if t { let a = g.addr(v.var); g.get(f); g.fstore(a) } } };
         back(self);
-        self.u(o::BR, 1);
+        self.u(o::BR, 1 + extra);
         self.end();
         back(self);
-        self.u(o::BR, 1);
-        if let Some(k) = k { self.free_l.push(k) }
-        for v in &m.vars { self.free_l.push(v.local) }
+        self.u(o::BR, 1 + extra);
     }
 }

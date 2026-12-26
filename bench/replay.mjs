@@ -57,9 +57,21 @@ const play = async (engine, {id, recording, budget}) => {
         const r = await Promise.race([stuck, page.evaluate((rec, id, budgetMs) => window.Replay.run(rec, {id, budgetMs}), recording, id, budget)]);
         clearTimeout(timer);
         if (cdp) {
-            const {profile} = await cdp.send('Profiler.stop'), t = new Map(), at = new Map(profile.nodes.map(x => [x.id, x.callFrame.functionName || '(anon)']));
-            profile.samples.forEach((n, i) => t.set(at.get(n), (t.get(at.get(n)) || 0) + profile.timeDeltas[i] / 1000));
-            for (const [k, v] of [...t].filter(x => x[0] !== '(idle)').sort((a, b) => b[1] - a[1]).slice(0, +process.env.PROF)) console.log(`  ${v.toFixed(1).padStart(8)}ms ${k.replace(/^_RN.*?3ttw/, '').slice(0, 90)}`);
+            // step の中で過ごした時間だけを、関数ごとに足す。ペンの描画命令は1つにまとめる
+            const {profile} = await cdp.send('Profiler.stop'), t = new Map(), at = new Map();
+            const walk = (x, inside, pen) => {
+                const {functionName: f, url} = x.callFrame;
+                inside ||= f === 'step' && url.endsWith('/player.js');
+                pen ||= /^pen(Lines|Stamps|Clear|Again)$/.test(f);
+                at.set(x.id, inside ? (pen ? '(ペンの描画)' : f || '(anon)') : null);
+                for (const c of x.children || []) walk(nodes.get(c), inside, pen);
+            };
+            const nodes = new Map(profile.nodes.map(x => [x.id, x]));
+            walk(profile.nodes[0], false, false);
+            profile.samples.forEach((n, i) => { const k = at.get(n); if (k) t.set(k, (t.get(k) || 0) + profile.timeDeltas[i] / 1000); });
+            const l = [...t].sort((a, b) => b[1] - a[1]);
+            if (process.env.PROF_OUT) fs.writeFileSync(`${process.env.PROF_OUT}/${id}.json`, JSON.stringify(l));
+            for (const [k, v] of l.slice(0, +process.env.PROF)) console.log(`  ${v.toFixed(1).padStart(8)}ms ${k.replace(/^_RN.*?3ttw/, '').slice(0, 90)}`);
         }
         const pen = engine === 'ttw' && !r.cut ? await page.evaluate(() => window.ref.marks) : undefined;
         const memo = engine === 'ttw' && process.env.MEMO && !r.cut ? await page.evaluate(() => window.ref.player.core.text(window.ref.player.rt.memo_report())) : undefined;

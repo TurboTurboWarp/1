@@ -110,6 +110,8 @@ struct G<'a, 'b> {
     called: Vec<bool>, todo: Vec<u32>,
     /// 範囲内と確認済みの添字: (リスト, 添字の変数の番号, 最小, 最大)
     checked: Vec<(u32, u32, i32, i32)>, dup: u32,
+    /// ループの間ずっと範囲内と確かめてある添字: (リスト, 添字の変数の番号, 先頭の要素の1つ手前の番地)
+    sure: Vec<(u32, u32, u32)>,
     avail: Vec<Av>, nocache: u32, scope: u32, deferred: Vec<(u32, bool)>,
     /// 結果を再利用する手続きの番号 / 呼び出しを見張る関数か / 非中断のループの深さ
     memo: crate::memo::Plan, loops: u32,
@@ -1113,8 +1115,12 @@ impl G<'_, '_> {
     }
     /// 範囲内と分かっている要素の番地を積み、オフセットを返す
     fn checked_addr(&mut self, l: u32, i: Eid) -> Option<u32> {
-        if self.checked.is_empty() { return None }
+        if self.checked.is_empty() && self.sure.is_empty() { return None }
         let (key, x, k) = self.index_key(i)?;
+        if let Some(&(_, _, at)) = self.sure.iter().find(|s| s.0 == l && s.1 == key) {
+            self.get(at); self.index_off(x, if k < 0 { k } else { 0 }); self.ic(3); self.op(o::I_SHL); self.op(o::I_ADD);
+            return Some(k.max(0) as u32 * 8);
+        }
         if !self.checked.iter().any(|c| c.0 == l && c.1 == key && c.2 <= k && k <= c.3) { return None }
         self.list_ptr(l); self.index_off(x, 0); self.ic(3); self.op(o::I_SHL); self.op(o::I_ADD);
         if k >= 1 { return Some((k as u32 - 1) * 8) }
@@ -1147,7 +1153,7 @@ impl G<'_, '_> {
             let hit = |l: u32, i: Eid, w: bool, hits: &mut Vec<(u32, u32, Eid, i32, bool)>| {
                 let Some((key, x, k)) = self.index_key(i) else { return };
                 let E::Var(v) = self.ex(x) else { return };
-                if self.prom_of(l).is_some() && !gone.contains(&v) && !hits.iter().any(|h| (h.0, h.1, h.3, h.4) == (l, key, k, w)) { hits.push((l, key, x, k, w)) }
+                if self.prom_of(l).is_some() && !self.sure.iter().any(|s| s.0 == l && s.1 == key) && !gone.contains(&v) && !hits.iter().any(|h| (h.0, h.1, h.3, h.4) == (l, key, k, w)) { hits.push((l, key, x, k, w)) }
             };
             while let Some(e) = stack.pop() {
                 *size += 1;
@@ -1735,7 +1741,7 @@ impl G<'_, '_> {
                 self.open(o::BLOCK, VOID);
                 self.get(n); self.lc(1); self.op(0x53); self.u(o::BR_IF, 0);
                 let ip = self.int_plan(b, None, None);
-                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, Some(n), None); self.end(); self.again(&base) }
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, Some(n), None, &base); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 self.body(b);
                 self.backedge(b, None);
@@ -1755,7 +1761,7 @@ impl G<'_, '_> {
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
                 let ip = self.int_plan(b, Some(c), None);
-                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, Some(c), None, None); self.end(); self.again(&base) }
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, Some(c), None, None, &base); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 if !matches!(self.ex(c), E::Const(v) if to_bool(v)) { self.bool(c); self.op(o::I_EQZ); self.u(o::BR_IF, 1) }
                 self.body(b);
@@ -1776,7 +1782,7 @@ impl G<'_, '_> {
                 let base = self.enter();
                 self.open(o::BLOCK, VOID);
                 let ip = self.int_plan(b, Some(c), Some(v));
-                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, None, Some((v, n, c))); self.end(); self.again(&base) }
+                if let Some(p) = ip { self.open(o::BLOCK, VOID); self.int_loop(p, b, None, None, Some((v, n, c)), &base); self.end(); self.again(&base) }
                 self.open(o::LOOP, VOID);
                 self.get(n); self.num(c); self.op(o::F_LT); self.op(o::I_EQZ); self.u(o::BR_IF, 1);
                 self.inc_foreach(v, n);
@@ -2144,7 +2150,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
         inl: Vec::new(), inl_f: Vec::new(), budget: 0, memo, loops: 0, im: Default::default(), free_l: Vec::new(), idup: 0, stirred: false, stirs: vec![0; nf],
-        avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0,
+        avail: Vec::new(), nocache: 0, scope: 0, deferred: Vec::new(), called: vec![false; nf], todo: Vec::new(), checked: Vec::new(), dup: 0, sure: Vec::new(),
     };
     for h in ir.hats.iter().rev() { g.need(h.func) }
     let finish = |g: &G, code: &mut Vec<u8>, head: &[u8]| {
@@ -2158,7 +2164,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     };
     let reset = |g: &mut G, f: usize, base: u32, coro: bool| {
         g.f = f; g.c.clear(); g.locals.clear(); g.base = base; g.free_f.clear(); g.free_i.clear(); g.saved.clear(); g.prom.clear(); g.depth = 0; g.coro = coro; g.ss = u32::MAX;
-        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.dup = 1200; g.loops = 0; g.free_l.clear(); g.im = Default::default(); g.idup = 1500; g.stirred = false;
+        g.seg_starts.clear(); g.labels.clear(); g.fix_br.clear(); g.fix_const.clear(); g.cont.clear(); g.avail.clear(); g.nocache = 0; g.scope = 0; g.deferred.clear(); g.inl.clear(); g.inl_f.clear(); g.budget = 1500; g.checked.clear(); g.sure.clear(); g.dup = 1200; g.loops = 0; g.free_l.clear(); g.im = Default::default(); g.idup = 1500; g.stirred = false;
     };
     let pt = type_of(vec![0x60, 1, I32, 1, I32]);
     let mut preds = Vec::new();

@@ -468,8 +468,8 @@ export class Renderer {
     /** 当たり判定用のRGBA画素 */
     pixels (skin, scale) {
         if (!skin.img) return null;
-        const early = skin.early;
-        if (early?.scale === scale) { skin.early = null; return early.data; }
+        const early = skin.early?.[scale];
+        if (early) { delete skin.early[scale]; return early; }
         const src = skin.svg ? this.raster(skin, scale) : skin.img;
         if (!src) return null;
         const c = skin.svg ? this.reader : this.copier;
@@ -486,9 +486,9 @@ export class Renderer {
         const end = performance.now() + ms;
         for (const [id, scale] of list) {
             const s = this._skins[id], n = s?.img ? s.w * s.h * (s.svg ? scale * scale : 4) : 0;
-            if (!n || s.early || n > room) continue;
+            if (!n || s.early?.[scale] || n > room) continue;
             const data = this.pixels(s, scale);
-            if (data) { s.early = {scale, data}; room -= n; }
+            if (data) { (s.early ||= {})[scale] = data; room -= n; }
             if (performance.now() > end) break;
         }
     }

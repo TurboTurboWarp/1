@@ -242,7 +242,7 @@ pub fn choose(ir: &Ir, sy: &[bool], targets: &[u32]) -> Plan {
             stamps: marks.iter().map(|m| Stamp { of: word(m.0), on: word(m.1) }).collect(),
             target: targets[target as usize], nparams, key, out, attr: d.attr, input: d.input,
             others: d.others.iter().map(|&t| targets[t as usize]).collect(),
-            recs: Vec::new(), old: None, on: false, hits: 0, frame: 0, nth: 0, last: 0, again: false, room: 0, credit: 0.0, name, why: [0; 10], us: 0.0, cost: 0.0,
+            recs: Vec::new(), old: None, on: false, hits: 0, frame: 0, nth: 0, last: 0, again: false, miss: 0, room: 0, credit: 0.0, name, why: [0; 10], us: 0.0, cost: 0.0,
         });
         ms.len() as u32 - 1
     };
@@ -371,6 +371,8 @@ pub struct Memo {
     frame: u32, nth: u32, last: u32, room: usize,
     /// 前の呼び出しは、順番の違う控えに当たった
     again: bool,
+    /// 借りがあるまま、続けて外れた回数
+    miss: u32,
     /// 控えるのに使ってよい時間の残り (µs)。本体が動くたびに、その 2% ずつ増える
     credit: f64,
     /// 調査用: 手続きの番号と、当たらなかった理由の回数 (入力, 引数, 自分の状態, 他の状態, 変数, 割に合わない, 使えない)
@@ -530,7 +532,11 @@ impl Attrs {
         self.n == [t.x, t.y, t.dir, t.size, t.volume].map(f64::to_bits) && self.costume == t.costume && self.visible == t.visible && self.style == t.style && self.effects == t.effects.map(f64::to_bits) && self.same_pen(&t.pen)
     }
     fn same_pen(&self, o: &Pen) -> bool {
-        let p = |p: &Pen| ([p.hue, p.sat, p.bri, p.tra, p.shade, p.size, p.c4[0], p.c4[1], p.c4[2], p.c4[3]].map(f64::to_bits), p.down, p.ink.map(f32::to_bits));
+        if (self.pen.col, self.pen.down, self.pen.ink.map(f32::to_bits)) != (o.col, o.down, o.ink.map(f32::to_bits)) {
+            // 同じ色でも、色相などをもう求めたかどうかだけが違うことがある
+            return (self.pen.col == 0) != (o.col == 0) && { let (a, b) = (self.pen.settled(), o.settled()); Attrs { pen: a, ..self.clone() }.same_pen(&b) }
+        }
+        let p = |p: &Pen| if p.col != 0 { [0.0, 0.0, 0.0, 0.0, p.tra, p.size] } else { [p.hue, p.sat, p.bri, p.shade, p.tra, p.size] }.map(f64::to_bits);
         p(&self.pen) == p(o)
     }
     fn same(&self, o: &Attrs) -> bool {
@@ -595,7 +601,7 @@ fn begin(m: &mut Memo, id: u32) -> i32 {
         let Some(k) = r.differs(m, args, t, input) else {
             m.last = i as u32;
             m.again = i != slot;
-            m.hits += 1;
+            m.hits += 1; m.miss = 0;
             if unsafe { !CHECK } { replay(m, i, t); return 1 }
             for (c, x) in m.key.iter().zip(r.key.spans(&m.key)) {
                 if let Err((id, _, Some(w))) = x { unsafe { if !same_words(&r.key.words[w], list(*c).items()) {
@@ -617,10 +623,13 @@ fn begin(m: &mut Memo, id: u32) -> i32 {
         m.why[7] = bad;
     }
     let room = if m.us == 0.0 { 1 << 17 } else { (m.us * 1000.0) as usize + 512 };
-    m.credit += m.us.max(0.05) * 0.02;
+    // 比べて外れるだけでも手間はかかる
+    m.credit = (m.credit + m.us.max(0.05) * 0.02 - 0.03).min(m.cost.max(1.0) * 50.0);
     // 検査で当たったときは、必ず控え直して比べる
     if m.old.is_none() && (m.credit < 0.0 || m.nth >= SLOTS || m.room > ROOM && slot >= m.recs.len()) {
-        if m.nth < SLOTS { if let Some(r) = m.recs.get_mut(slot) { m.room -= r.take().map_or(0, |r| r.size()); } }
+        m.miss += 1;
+        if m.credit < 0.0 && m.miss > 16 { m.recs.clear(); m.room = 0 }
+        else if m.nth < SLOTS { if let Some(r) = m.recs.get_mut(slot) { m.room -= r.take().map_or(0, |r| r.size()); } }
         return 0
     }
     let Some(marks) = m.stamps.iter().map(|s| s.marks().map(|x| (unsafe { list(s.on) }.len, x, Vec::new()))).collect::<Option<Vec<_>>>() else { m.why[8] += 1; m.credit = -m.us.max(0.5) * 0.5; return 0 };

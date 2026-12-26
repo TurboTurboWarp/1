@@ -1,5 +1,6 @@
 //! 値 (NaN-boxing)、文字列ヒープ、GC、Scratch の型変換。
 use std::alloc::{alloc, dealloc, Layout};
+use std::arch::wasm32::*;
 
 pub type V = u64;
 
@@ -319,7 +320,18 @@ pub fn latin(s: &[u8]) -> V {
     unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), data(o), s.len()) }
     from_ptr(o)
 }
+/// 1文字だけの文字列 (Latin-1 以外)。同じ文字を何度も取り出すので、一度作ったら使い回す
+static mut SINGLE: [Option<Box<[V; 256]>>; 256] = [const { None }; 256];
+fn single(c: u16) -> V {
+    let e = unsafe { &mut (*(&raw mut SINGLE))[c as usize >> 8].get_or_insert_with(|| Box::new([0; 256]))[c as usize & 255] };
+    if *e == 0 { *e = immortal(wide_new(&[c])) }
+    *e
+}
 pub fn wide(s: &[u16]) -> V {
+    if let &[c] = s { if c >= 256 { return single(c) } }
+    wide_new(s)
+}
+fn wide_new(s: &[u16]) -> V {
     if s.iter().all(|&c| c < 256) {
         let v: Vec<u8> = s.iter().map(|&c| c as u8).collect();
         return latin(&v);
@@ -334,8 +346,10 @@ pub fn string(s: &str) -> V {
     wide(&s.encode_utf16().collect::<Vec<_>>())
 }
 pub fn to_string(v: V) -> String { view(v, &mut Tmp::new()).to_string() }
-pub fn to_str(v: V) -> V {
-    if is_str(v) { return v }
+#[inline(always)]
+pub fn to_str(v: V) -> V { if is_str(v) { v } else { to_str_slow(v) } }
+#[inline(never)]
+fn to_str_slow(v: V) -> V {
     match view(v, &mut Tmp::new()) { L(s) => latin(s), W(s) => wide(s) }
 }
 
@@ -353,6 +367,21 @@ pub fn join(a: V, b: V) -> V {
         let (x, y) = (inl_len(a), inl_len(b));
         if x + y <= 6 { return a | ((b & 0xFFFF_FFFF_FFFF) << (x * 8)) }
     }
+    if tag(a) == T_HEAP && tag(b) == T_INL { unsafe {
+        // 文字列の後ろに少しずつ足していく使い方
+        let (o, m) = (ptr_of(a), inl_len(b));
+        let n = (*o).len as usize;
+        if (*o).kind == LATIN && n + m < 128 {
+            if m == 0 { return a }
+            let r = alloc_obj(LATIN, (n + m) as u32, n + 8);
+            let (p, q) = (data(o), data(r));
+            // 場所は16の倍数に切り上げてあるので、余分に写してよい
+            let mut i = 0;
+            while i < n { v128_store(q.add(i) as *mut v128, v128_load(p.add(i) as *const v128)); i += 16 }
+            (q.add(n) as *mut u64).write_unaligned(b & 0xFFFF_FFFF_FFFF);
+            return from_ptr(r);
+        }
+    } }
     let (a, b) = (to_str(a), to_str(b));
     if a == EMPTY { return b }
     if b == EMPTY { return a }
@@ -488,8 +517,33 @@ pub fn same(a: V, b: V) -> bool {
     if tag(a) != T_HEAP || tag(b) != T_HEAP { return false }
     str_eq(view(a, &mut Tmp::new()), view(b, &mut Tmp::new()))
 }
+/// b が1文字のときの contains。文字を1つずつ取り出して、区切りかどうかを調べる使い方が多い。None なら普通に調べる
+#[inline(always)]
+fn has_char(a: V, b: V) -> Option<bool> {
+    let c = if tag(b) == T_INL { if (b >> 8) as u8 != 0 { return None } lo8(b as u8) as u16 }
+        else if tag(b) == T_HEAP { unsafe { let o = ptr_of(b); if (*o).len != 1 || (*o).kind != WIDE { return None } let c = *(data(o) as *const u16); if lo16(c) != Some(c) { return None } c } }
+        else { return None };
+    if tag(a) == T_INL {
+        let mut x = a & 0xFFFF_FFFF_FFFF;
+        while x != 0 { if lo8(x as u8) as u16 == c { return Some(true) } x >>= 8 }
+        return Some(false);
+    }
+    if tag(a) != T_HEAP { return None }
+    unsafe {
+        let o = ptr_of(a);
+        let n = (*o).len as usize;
+        if n > 64 { return None }
+        match (*o).kind {
+            LATIN => Some(std::slice::from_raw_parts(data(o), n).iter().any(|&x| lo8(x) as u16 == c)),
+            // 小文字にすると Latin-1 になる文字があり得るので、ASCII とそれ以外の、区別の無い文字だけ
+            WIDE if c < 128 && !ODD_WIDE || c >= 256 => Some(std::slice::from_raw_parts(data(o) as *const u16, n).iter().any(|&x| x == c || x < 256 && lo8(x as u8) as u16 == c)),
+            _ => None,
+        }
+    }
+}
 pub fn contains(a: V, b: V) -> bool {
     if b == EMPTY { return true }
+    if let Some(r) = has_char(a, b) { return r }
     let (mut t, mut u) = (Tmp::new(), Tmp::new());
     let (a, b) = (view(a, &mut t), view(b, &mut u));
     if let (L(x), L(y)) = (a, b) {
@@ -500,7 +554,6 @@ pub fn contains(a: V, b: V) -> bool {
         let hit = |i: usize| x[i + 1..i + y.len()].iter().zip(&y[1..]).all(|(&p, &q)| lo8(p) == lo8(q));
         let mut i = 0;
         // 先頭の文字を16バイトずつ探す
-        use std::arch::wasm32::*;
         while i + 16 <= last + 1 {
             let v = unsafe { v128_load(x.as_ptr().add(i) as *const v128) };
             let mut m = u8x16_bitmask(v128_or(u8x16_eq(v, u8x16_splat(c)), u8x16_eq(v, u8x16_splat(up))));

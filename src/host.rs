@@ -26,9 +26,9 @@ extern "C" fn state(all: u32) -> u32 {
         o.extend([p as u32 as f64, t.sprite as f64, t.original as u32 as f64, t.x, t.y, t.dir, t.size, t.volume, t.costume as f64, t.visible as f64, t.style as f64, t.draggable as u32 as f64]);
         o.push(layer.get(&(p as usize)).map_or(-1.0, |&i| i as f64));
         o.extend(t.effects);
-        let k = &t.pen;
+        let k = &t.pen.settled();
         o.extend([k.down as u32 as f64, k.hue, k.sat, k.bri, k.tra, k.shade, k.size]);
-        o.extend(k.c4);
+        o.extend(k.rgba());
         o.push(t.bubble.think as u32 as f64);
         debug_assert!(o.len() - n == ROW);
     }

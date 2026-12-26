@@ -46,11 +46,29 @@ pub struct Sprite {
     pub names: Vec<i32>,
 }
 #[derive(Clone)]
-pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, /// 線に付ける [太さ, -, 色 (8ビットずつの RGB), 不透明度]
-    pub ink: [f32; 4], pub size: f64, pub c4: [f64; 4], pub edge: f64 }
+pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, /// 線に付ける [太さ, -, 色 (8ビットずつの RGB), 不透明度]。まとめて読むので、書くときもまとめて書く
+    pub ink: [f32; 4], pub size: f64, pub edge: f64,
+    /// 0 でなければ、hue, sat, bri, shade はまだこの色 (1<<31 | RGB) から求めていない
+    pub col: u32 }
 impl Pen {
     /// 太さ1と3の線は、画素の真ん中を通す (edge: ずらす量)
-    fn resize(&mut self, n: f64) { self.size = pen_clamp(n); self.ink[0] = self.size as f32; self.edge = if self.size == 1.0 || self.size == 3.0 { 0.5 } else { 0.0 } }
+    fn resize(&mut self, n: f64) {
+        self.size = pen_clamp(n);
+        unsafe { let p = self.ink.as_mut_ptr() as *mut v128; v128_store(p, f32x4_replace_lane::<0>(v128_load(p), self.size as f32)) }
+        self.edge = if self.size == 1.0 || self.size == 3.0 { 0.5 } else { 0.0 }
+    }
+    /// hue, sat, bri, shade を求める
+    #[inline]
+    pub fn settle(&mut self) { if self.col != 0 { self.settle_slow() } }
+    #[inline(never)]
+    fn settle_slow(&mut self) {
+        let h = to_hsv([self.col >> 16 & 255, self.col >> 8 & 255, self.col & 255].map(|x| x as f64));
+        self.hue = h[0] / 360.0 * 100.0; self.sat = h[1] * 100.0; self.bri = h[2] * 100.0; self.shade = self.bri / 2.0;
+        self.col = 0;
+    }
+    pub fn settled(&self) -> Pen { let mut p = self.clone(); p.settle(); p }
+    /// 0〜1 の色と不透明度
+    pub fn rgba(&self) -> [f64; 4] { let c = self.ink[2].to_bits(); [(c & 255) as f64 / 255.0, (c >> 8 & 255) as f64 / 255.0, (c >> 16 & 255) as f64 / 255.0, 1.0 - self.tra / 100.0] }
 }
 pub struct Bubble { pub text: V, pub think: bool, pub right: bool, pub w: f64, pub h: f64, pub x: f64, pub y: f64, pub usage: u32 }
 
@@ -167,7 +185,7 @@ pub fn new_target(sprite: u32) -> *mut Target {
         let p = std::alloc::alloc_zeroed(Layout::from_size_align_unchecked(s.bytes as usize, 16)) as *mut Target;
         std::ptr::write(p, Target {
             x: 0.0, y: 0.0, dir: 90.0, size: 100.0, volume: 100.0, costume: 0, visible: 1, sprite, stage: sprite == 0, dragging: false, talking: false, _odd: false, style: 0, original: true, draggable: false,
-            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, ink: [1.0, 0.0, f32::from_bits(255 << 16), 1.0], size: 1.0, c4: [0.0, 0.0, 1.0, 1.0], edge: 0.5 },
+            effects: [0.0; 7], pen: Pen { down: false, hue: 66.66, sat: 100.0, bri: 100.0, tra: 0.0, shade: 50.0, ink: [1.0, 0.0, f32::from_bits(255 << 16), 1.0], size: 1.0, edge: 0.5, col: 0 },
             draw: Draw::new(), bubble: Bubble { text: EMPTY, think: false, right: true, w: 0.0, h: 0.0, x: 0.0, y: 0.0, usage: 0 },
             edge: vec![0; s.nedge as usize], threads: Vec::new(), pitch: 0.0, pan: 0.0, inst: 0.0, id: r.next_id, from: None,
         });
@@ -400,7 +418,8 @@ fn state_hash() -> u64 {
     for &t in &r.targets {
         let t = unsafe { &*t };
         p(t as *const Target as u64);
-        for x in [t.x, t.y, t.dir, t.size, t.volume, t.pitch, t.pan, t.pen.hue, t.pen.sat, t.pen.bri, t.pen.tra, t.pen.size, t.pen.shade].iter().chain(&t.effects) { p(x.to_bits()) }
+        let pen = t.pen.settled();
+        for x in [t.x, t.y, t.dir, t.size, t.volume, t.pitch, t.pan, pen.hue, pen.sat, pen.bri, pen.tra, pen.size, pen.shade].iter().chain(&t.effects) { p(x.to_bits()) }
         for x in [t.costume as u64, t.visible as u64, t.pen.down as u64, t.style as u64, t.bubble.text, t.bubble.usage as u64] { p(x) }
         for &(off, list, _) in &r.sprites[t.sprite as usize].vars {
             let at = t as *const Target as u32 + off;
@@ -1091,6 +1110,15 @@ extern "C" fn on_wheel(dy: f64) {
     start_hats(false, None, |s| matches!(&s.kind, HatKind::Key(x) if x == k));
 }
 /// 1フレームの周回の数を決める。時間では打ち切らなくなる
+/// 検査用: 全ての色で convert が to_hsv と to_rgb を続けたものと同じかを確かめ、違った数を返す
+#[no_mangle]
+extern "C" fn check_colors() -> u32 {
+    (0..1u32 << 24).filter(|&k| {
+        let h = to_hsv([k >> 16 & 255, k >> 8 & 255, k & 255].map(|x| x as f64));
+        let (hue, sat, bri) = (h[0] / 360.0 * 100.0, h[1] * 100.0, h[2] * 100.0);
+        convert(k) != pack(to_rgb(hue * 360.0 / 100.0, sat / 100.0, bri / 100.0))
+    }).count() as u32
+}
 #[no_mangle]
 extern "C" fn set_passes(n: u32) { rt().passes = Some(n) }
 #[no_mangle]
@@ -1100,16 +1128,19 @@ extern "C" fn passes() -> u32 { rt().done }
 extern "C" fn looks() -> u32 {
     let r = rt();
     let mut l: Vec<(u32, f64)> = Vec::new();
+    let mut done = std::collections::HashSet::new();
     if r.looks || r.clicks {
-        for all in [false, true] {
+        // SVG は大きさを変えると読み直しになるので、今の大きさが済んだら、小さい絵は拡大したものも用意する
+        for (all, zoom) in [(false, 1.0), (true, 1.0), (false, 2.0), (false, 4.0), (true, 2.0), (true, 4.0), (true, 8.0), (true, 16.0)] {
             for &t in &r.targets {
                 let t = unsafe { &*t };
                 if t.stage || !all && t.visible == 0 { continue }
                 for (i, c) in r.sprites[t.sprite as usize].costumes.iter().enumerate() {
                     if !all && i as i32 != t.costume { continue }
                     let s = &r.skins[c.skin as usize];
-                    let x = (c.skin, if s.svg { s.mip([t.size as f32; 2]) } else { 1.0 });
-                    if s.w > 0.0 && !l.contains(&x) { l.push(x) }
+                    let k = if s.svg { s.mip([t.size as f32; 2]) as f64 * zoom } else { 1.0 };
+                    if s.w <= 0.0 || zoom > 1.0 && (!s.svg || s.w as f64 * s.h as f64 * k * k > 65536.0) { continue }
+                    if done.insert((c.skin, k.to_bits())) { l.push((c.skin, k)) }
                 }
             }
         }
@@ -1383,18 +1414,10 @@ ex! {
             c = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
             tra = 100.0 * (1.0 - (if a > 0 { a } else { 255 }) as f64 / 255.0);
         }
-        // RGB→HSV→RGB の計算結果を覚えておく
+        // 色は RGB→HSV→RGB と変換してから使う。HSV は要るときまで求めない
         let key = 1 << 31 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
-        let e = unsafe { &mut (*(&raw mut COLORS))[(key.wrapping_mul(0x9E37_79B1) >> 23) as usize] };
-        if e.0 != key {
-            let h = to_hsv(c.map(|x| x as f64));
-            let (hue, sat, bri) = (h[0] / 360.0 * 100.0, h[1] * 100.0, h[2] * 100.0);
-            *e = (key, [hue, sat, bri], to_rgb(hue * 360.0 / 100.0, sat / 100.0, bri / 100.0));
-        }
-        p.hue = e.1[0]; p.sat = e.1[1]; p.bri = e.1[2];
-        p.tra = tra;
-        p.shade = p.bri / 2.0;
-        pen_apply(p, e.2);
+        p.col = key; p.tra = tra;
+        pen_apply(p, turned(key));
     }
     pen_param(t: T, k: V, v: f64, add: i32) {
         let k = unsafe { (*(&raw mut PARAM_MEMO)).get(k, || match &*to_string(k) { "color" => 0, "saturation" => 1, "brightness" => 2, "transparency" => 3, _ => 4 }) };
@@ -1402,6 +1425,7 @@ ex! {
     }
     pen_legacy(t: T, k: f64, v: f64) {
         let p = &mut tg(t).pen;
+        p.settle();
         match k as i32 {
             0 => { param(p, 0, v / 2.0, false); param(p, 3, 0.0, false) }
             1 => param(p, 0, v / 2.0, true),
@@ -1428,6 +1452,7 @@ extern "C" fn xmove(t: T, n: f64) {
 extern "C" fn xgoto(t: T, x: f64, y: f64) { set_xy(tg(t), x, y) }
 
 fn param(p: &mut Pen, k: u32, v: f64, add: bool) {
+    p.settle();
     let clamp = |v: f64| js_min(js_max(v, 0.0), 100.0);
     match k {
         0 => p.hue = wrap(v + if add { p.hue } else { 0.0 }, 0.0, 100.0),
@@ -1438,14 +1463,63 @@ fn param(p: &mut Pen, k: u32, v: f64, add: bool) {
     }
     pen_update(p);
 }
-static mut COLORS: [(u32, [f64; 3], [f64; 3]); 512] = [(0, [0.0; 3], [0.0; 3]); 512];
-fn pen_update(p: &mut Pen) { let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0, p.bri / 100.0); pen_apply(p, c) }
+/// 色 (上から RGB) を RGB→HSV→RGB と変換した結果 (下から RGB)。to_hsv と to_rgb を続けて呼ぶのと全く同じ値になる。
+/// 色はばらばらに来るので、分岐を作らない
+fn convert(key: u32) -> u32 {
+    let c = [key >> 16 & 255, key >> 8 & 255, key & 255];
+    let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    if lo == hi { let v = (hi as f64 / 255.0 * 100.0 / 100.0 * 255.0).floor() as u32; return v | v << 8 | v << 16 }
+    let n = c.map(|x| x as f64 / 255.0);
+    let (x, v0) = (lo as f64 / 255.0, hi as f64 / 255.0);
+    // 最も小さい色の番号
+    let k = ((c[0] != lo) as usize) * (1 + (c[1] != lo) as usize);
+    const NEXT: [(u8, u8, f64); 3] = [(1, 2, 3.0), (2, 0, 5.0), (0, 1, 1.0)];
+    let (a, b, i) = NEXT[k];
+    let d = v0 - x;
+    let h = (i - (n[a as usize] - n[b as usize]) / d) * 60.0;
+    let h = if h == 360.0 { 0.0 } else { h };
+    let h = h / 360.0 * 100.0 * 360.0 / 100.0;
+    let h = if h >= 360.0 { h - 360.0 } else { h };
+    let s = d / v0 * 100.0 / 100.0;
+    let v = v0 * 100.0 / 100.0;
+    let (s, v) = (if s > 1.0 { 1.0 } else { s }, if v > 1.0 { 1.0 } else { v });
+    let h = h / 60.0;
+    let i = h as u32;
+    let f = h - i as f64;
+    let g = [1.0 - f, f][i as usize & 1];
+    let q = |x: f64| (x * 255.0) as u32;
+    // 番号ごとの、最大・最小・間の色を置く場所
+    const AT: [[u8; 3]; 8] = [[0, 16, 8], [8, 16, 0], [8, 0, 16], [16, 0, 8], [16, 8, 0], [0, 8, 16], [0, 16, 8], [0, 16, 8]];
+    let at = AT[i as usize & 7];
+    q(v) << at[0] | q(v * (1.0 - s)) << at[1] | q(v * (1.0 - s * g)) << at[2]
+}
+/// convert の答え。使う色が少ない作品のために覚えておき、外れ続ける間は表を見ない
+#[inline(always)]
+fn turned(key: u32) -> u32 {
+    unsafe {
+        if AWAY > 0 { AWAY -= 1; return convert(key) }
+        let e = &mut (*(&raw mut COLORS))[(key.wrapping_mul(0x9E37_79B1) >> 22) as usize];
+        if (*e >> 32) as u32 == key { MISSED = 0; return *e as u32 }
+        MISSED += 1;
+        if MISSED > 64 { AWAY = 4096 }
+        let c = convert(key);
+        *e = (key as u64) << 32 | c as u64;
+        c
+    }
+}
+static mut MISSED: u32 = 0;
+static mut AWAY: u32 = 0;
+/// 色 (1<<31 | RGB) と、変換した後の色 (下から RGB) の組
+static mut COLORS: [u64; 1024] = [0; 1024];
+fn pack(c: [f64; 3]) -> u32 { c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16 }
+fn pen_update(p: &mut Pen) { let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0, p.bri / 100.0); pen_apply(p, pack(c)) }
+/// c: 下から8ビットずつ RGB
 #[inline]
-fn pen_apply(p: &mut Pen, c: [f64; 3]) {
+fn pen_apply(p: &mut Pen, c: u32) {
     let a = 1.0 - p.tra / 100.0;
-    p.c4 = [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, a];
-    p.ink[2] = f32::from_bits(c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16 | if a == 1.0 { 0 } else { ink_fix(c, a) << 24 });
-    p.ink[3] = a as f32;
+    let c = c | if a == 1.0 { 0 } else { ink_fix([c & 255, c >> 8 & 255, c >> 16].map(|x| x as f64), a) << 24 };
+    let ink = u32x4((p.size as f32).to_bits(), 0, c, (a as f32).to_bits());
+    unsafe { v128_store(p.ink.as_mut_ptr() as *mut v128, ink) }
 }
 /// 不透明度を掛けた色を、頂点シェーダーが f32 で求めたときの最下位ビットのずれ (1色 -3〜2 を6進で3桁)。
 /// 半透明の色はちょうど x.5 階調になりやすく、1ビットのずれで画素が変わる
