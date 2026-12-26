@@ -160,6 +160,8 @@ export class NativeCore extends Core {
     }
     /** 機械語が出来るか、作れないと分かるまで待つ */
     async settled () { while (this.id !== null && !this.check()) await new Promise(f => setTimeout(f, 4)); return this.native; }
+    /** 調査用: 機械語から JS に頼んだ回数 */
+    asked () { return this.bridge.stats(this.id).asked.map((n, i) => (n ? `${CALLS[i] || 'grow'} ${n}` : '')).filter(Boolean).join(', '); }
     /** 向こうの結果を受け取る。数でなければ例外 */
     enter (r) {
         if (typeof r === 'number') return r;

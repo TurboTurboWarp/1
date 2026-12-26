@@ -39,7 +39,7 @@ uint64_t ttw_stack_limit;
 uint32_t ttw_sp_low;
 }
 
-enum { H_NOW, H_ELAPSED, H_SKIN, H_PEN_READ, H_PEN_LINES, H_PEN_CLEAR, H_PEN_STAMPS, H_PEN_AGAIN, H_PEN_SETTLE, H_PLAY, H_SOUND, H_NOTE, H_BUBBLE, H_ASK, H_DATE, H_LOUDNESS, H_CLOUD, H_DEBUG, H_TRACE, H_MARK, H_GROW };
+enum { H_NOW, H_ELAPSED, H_SKIN, H_PEN_READ, H_PEN_LINES, H_PEN_CLEAR, H_PEN_STAMPS, H_PEN_AGAIN, H_PEN_SETTLE, H_PLAY, H_SOUND, H_NOTE, H_BUBBLE, H_ASK, H_DATE, H_LOUDNESS, H_CLOUD, H_DEBUG, H_TRACE, H_MARK, H_GROW, H_COUNT };
 
 struct Core {
     uint8_t *base = nullptr;
@@ -51,6 +51,11 @@ struct Core {
     uint32_t spare = 0, spareAt = 0;
     /// 最後にコンパイルした作品の表
     std::vector<uint32_t> ir;
+    /// JS に頼んだ回数 (調査用)
+    uint32_t asked[H_COUNT] = {};
+    /// 音の番号 → 鳴らせない (長さ 0) と答えられた入口の回。1回の step() の間に答えは変わらないので、聞き直さない。
+    /// 「終わるまで鳴らす」を待つ代わりに使い、1ステップに何千回も頼む作品がある (音が鳴らせないと、すぐに戻るため)
+    std::vector<uint32_t> mute; uint32_t turn = 1;
     std::unique_ptr<Build> build;
     std::unique_ptr<Code> code;
     /// 数えるだけの時計 (検証用) / 今のステップの始まり / 最後に聞いた作品の時計と、それを聞いた時刻
@@ -75,6 +80,7 @@ static double perf() {
 
 /// JS 側の関数を呼ぶ。例外が出たら、実行部を途中で抜けて JS まで持ち帰る
 static double ask(int code, std::initializer_list<double> args) {
+    cur->asked[code]++;
     napi_env env = cur->env;
     napi_handle_scope sc;
     napi_open_handle_scope(env, &sc);
@@ -135,7 +141,13 @@ void ttw_env_js_pen_clear() { ask(H_PEN_CLEAR, {}); }
 void ttw_env_js_pen_stamps(uint32_t p, uint32_t n) { ask(H_PEN_STAMPS, {double(p), double(n)}); }
 uint32_t ttw_env_js_pen_again(uint32_t k) { return uint32_t(ask(H_PEN_AGAIN, {double(k)})); }
 void ttw_env_js_pen_settle() { ask(H_PEN_SETTLE, {}); }
-double ttw_env_js_play(uint32_t s, uint32_t t, double v, double p, double a) { return ask(H_PLAY, {double(s), double(t), v, p, a}); }
+double ttw_env_js_play(uint32_t s, uint32_t t, double v, double p, double a) {
+    auto &m = cur->mute;
+    if (s < m.size() && m[s] == cur->turn) return 0;
+    double d = ask(H_PLAY, {double(s), double(t), v, p, a});
+    if (d == 0 && s < 1 << 20) { if (s >= m.size()) m.resize(s + 1); m[s] = cur->turn; }
+    return d;
+}
 void ttw_env_js_sound(uint32_t c, uint32_t t, double v, double p, double a) { ask(H_SOUND, {double(c), double(t), v, p, a}); }
 void ttw_env_js_note(uint32_t k, double a, double b, double v, double i) { ask(H_NOTE, {double(k), a, b, v, i}); }
 void ttw_env_js_bubble(uint32_t t, uint32_t k, uint32_t p, uint32_t n, uint32_t r, uint32_t s) { ask(H_BUBBLE, {double(t), double(k), double(p), double(n), double(r), double(s)}); }
@@ -290,7 +302,7 @@ static napi_value call(napi_env e, napi_callback_info info) {
     if (!c || k >= ttw_export_count || !ttw_exports[k].thunk) return fail(e, "無い関数");
     double x[10] = {};
     for (size_t i = 2; i < a.n && i < 12; i++) x[i - 2] = num(e, a.v[i]);
-    c->env = e; c->heard = -1;
+    c->env = e; c->heard = -1; c->turn++;
     jmp_buf b;
     Enter in(*c, b);
     if (!setjmp(b)) {
@@ -331,6 +343,7 @@ static napi_value stats(napi_env e, napi_callback_info info) {
     auto *c = core(e, a.v[0]);
     napi_value o; napi_create_object(e, &o);
     if (c && c->code) { napi_set_named_property(e, o, "ms", js(e, c->code->ms)); napi_set_named_property(e, o, "bytes", js(e, double(c->code->bytes))); napi_set_named_property(e, o, "at", js(e, double(uintptr_t(c->code->at)))); napi_set_named_property(e, o, "direct", js(e, c->code->direct)); napi_value w; napi_create_string_utf8(e, c->code->why.c_str(), NAPI_AUTO_LENGTH, &w); napi_set_named_property(e, o, "why", w); }
+    if (c) { napi_value l; napi_create_array(e, &l); for (int i = 0; i < H_COUNT; i++) napi_set_element(e, l, i, js(e, c->asked[i])); napi_set_named_property(e, o, "asked", l); }
     return o;
 }
 /// option(番号, 0: 数えるだけの時計 / 1: 検証用の記録も渡す, 値)

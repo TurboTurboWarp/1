@@ -90,6 +90,19 @@ window.cases = {
         for (const kind of [Core, NativeCore]) { const c = await start(kind, json, {js_play: () => { throw mine; }}), e = steps(c, 4); out.push([e.length, e[0] === mine, dump(c)].join()); }
         return out[0] === out[1] && out[0].includes(',true,') ? '' : `違い ${out.map(x => x.slice(0, 80)).join(' / ')}`;
     },
+    async '終わるまで鳴らすを何度も' () {
+        // 鳴らせない音はすぐ終わるので、1ステップに何度も頼む。native は同じステップの中では聞き直さないが、結果は同じ。鳴る音は毎回頼む
+        const sound = op => B(op, {SOUND_MENU: [1, B('sound_sounds_menu', {}, {SOUND_MENU: ['s', null]}, {shadow: true})]});
+        const json = project(() => { flag([repeat(3000, [sound('sound_playuntildone'), add('g', lit(1))]), sound('sound_play'), log(v('g'))]); flag([forever([add('live', lit(1))])]); }), out = [];
+        for (const secs of [0, 0.05]) for (const kind of [Core, NativeCore]) {
+            let asked = 0, now = 1.7e12;
+            const c = await start(kind, json, {js_play: () => { asked++; return secs; }, js_now: () => now});
+            for (let i = 0; i < 40; i++) { now += 33; steps(c, 1); }
+            out.push([dump(c), asked]);
+        }
+        const [a, b, d, e] = out;
+        return a[0] === b[0] && d[0] === e[0] && d[1] === e[1] && b[1] <= 40 ? '' : `違い 回数 ${out.map(x => x[1])}`;
+    },
     async '組み立ての途中で捨てる' () {
         const json = project(() => { for (let i = 0; i < 40; i++) busy(); });
         let late = 0;

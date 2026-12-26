@@ -4,6 +4,7 @@
 // engines: tw (TurboWarp の固定版), ttw, bw (FastWarp のエンジン。engine/dist に rt.wasm と bwc.wasm が要る), native (デスクトップ用の ttw。Electron で動かす)
 // electron: 他のものも Electron で動かす (native と同じ V8 で比べるとき)。level: native の最適化の段 0〜3
 // PROF=n: 関数ごとの時間を重い順に n 件 / MEMO=1: 再利用の状況 / MEMO_CHECK=1: 再利用や周の省略ができると判断しても実行し、結果が同じか調べる (MEMO=1 で表示)。どれも ttw
+// ASKED=1: native が、壁を越えて JS に頼んだ回数
 // base: 今回動かさない相手の結果を使い回す。--every n: n件おき。--states: 食い違いの中身を出す
 import fs from 'node:fs';
 import http from 'node:http';
@@ -76,6 +77,7 @@ const play = async (engine, {id, recording, budget}) => {
         }
         const pen = ours(engine) && !r.cut ? await page.evaluate(() => window.ref.marks) : undefined;
         const memo = ours(engine) && process.env.MEMO && !r.cut ? await page.evaluate(() => window.ref.player.core.text(window.ref.player.rt.memo_report())) : undefined;
+        if (process.env.ASKED && engine === 'native' && !r.cut) console.log(await page.evaluate(() => window.ref.player.core.asked()));
         const died = ours(engine) && !r.cut ? await page.evaluate(() => window.ref.player.error && String(window.ref.player.error.stack || window.ref.player.error).slice(0, 400)) : null;
         return {...r, engine, errors, pen, memo, died: died || undefined, trace: undefined, steps: undefined, line: undefined, busy: undefined, results: undefined};
     } catch (e) {
