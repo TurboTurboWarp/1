@@ -90,6 +90,8 @@ pub fn tan(a: f64) -> f64 {
 pub fn fmod(a: f64, b: f64) -> f64 {
     let (x, y) = (a.abs(), b.abs());
     if x < y { return a }
+    // 変換が要る値を含む式は、まず NaN のまま計算してみる
+    if x != x || y != y { return f64::NAN }
     // 2^64 未満の整数どうし
     if x < 18446744073709551616.0 && y >= 1.0 {
         let (m, n) = (x as u64, y as u64);

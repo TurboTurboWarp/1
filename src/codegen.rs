@@ -90,7 +90,7 @@ pub struct Env {
 #[derive(Clone, Copy)]
 pub struct AttrOff { pub x: u32, pub y: u32, pub dir: u32, pub size: u32, pub volume: u32, pub costume: u32 }
 
-/// 計算済みの値。mode 0: 値そのもの, 1: 添字(i32), 2: 数値リストの要素(範囲外は0)
+/// 計算済みの値。mode 0: 値そのもの, 1: 添字(i32), 2: 数値リストの要素(範囲外は0), 3: ループの前で数値に直した値
 #[derive(Clone, Copy, PartialEq)]
 struct Av { key: u32, mode: u8, local: u32 }
 
@@ -524,7 +524,8 @@ impl G<'_, '_> {
         if k == NOCACHE || self.nocache > 0 { return None }
         let l = if mode == 1 { self.li() } else { self.lf() };
         self.tee(l);
-        if self.avail.len() >= 40 { let a = self.avail.remove(0); self.drop_av(a) }
+        // 数値に直した値は、あると分かったうえで検査を省いた式が後で使うので、追い出さない
+        if self.avail.len() >= 40 { if let Some(i) = self.avail.iter().position(|a| a.mode != 3) { let a = self.avail.remove(i); self.drop_av(a) } }
         self.avail.push(Av { key: k, mode, local: l });
         Some(l)
     }
@@ -576,32 +577,39 @@ impl G<'_, '_> {
     /// ループ内で変わらない部分式をループの前で計算しておく
     fn hoist(&mut self, b: Block, cond: Option<Eid>, mask: u64) {
         let mut v = Vec::new();
-        if let Some(c) = cond { self.hoistable(c, mask, &mut v) }
+        if let Some(c) = cond { self.hoistable(c, mask, false, &mut v) }
         self.hoist_block(b, mask, true, &mut v);
         let mut seen = Vec::new();
-        for e in v {
+        for (e, num) in v {
             let k = self.key(e);
-            if seen.contains(&k) || seen.len() >= 16 { continue }
-            seen.push(k);
+            if seen.contains(&(k, num)) || seen.len() >= 16 { continue }
+            seen.push((k, num));
+            if num && self.as_num(e).is_some() { continue }
             self.val(e);
+            if num { self.cast(self.ty(e)); self.keep(k, 3); }
             self.op(o::DROP);
         }
     }
-    fn hoist_block(&self, b: Block, mask: u64, top: bool, out: &mut Vec<Eid>) {
+    fn hoist_block(&self, b: Block, mask: u64, top: bool, out: &mut Vec<(Eid, bool)>) {
         for i in b.a..b.a + b.n {
             let s = self.ir.st[i as usize];
-            stmt_exprs(self.ir, s, &mut |e| self.hoistable(e, mask, out));
+            stmt_exprs(self.ir, s, &mut |e| self.hoistable(e, mask, false, out));
             let kids = stmt_blocks(s);
             if matches!(s, S::If(..)) { if top { for c in kids { self.hoist_block(c, mask, false, out) } } } else { for c in kids { self.hoist_block(c, mask, top, out) } }
         }
     }
-    fn hoistable(&self, e: Eid, mask: u64, out: &mut Vec<Eid>) {
+    /// num: 数値として使われるか。数値でないかもしれない値なら、数値に直したものも先に作っておく
+    fn hoistable(&self, e: Eid, mask: u64, num: bool, out: &mut Vec<(Eid, bool)>) {
         let k = self.key(e);
-        if k != NOCACHE && self.an.deps[k as usize] & mask == 0 && (matches!(self.ex(e), E::ListGet(..)) || (self.is_arith(e) && self.ty(e) & (BOOL | STR) == 0)) {
-            if !self.is_arith(e) || self.has_dep(e) { out.push(e) }
+        let still = k != NOCACHE && self.an.deps[k as usize] & mask == 0;
+        let t = self.ty(e);
+        if num && still && t != NUM && t != BOOL && matches!(self.ex(e), E::Var(_) | E::OfVar(_) | E::Param(_)) { out.push((e, true)); return }
+        if still && (matches!(self.ex(e), E::ListGet(..)) || (self.is_arith(e) && t & (BOOL | STR) == 0)) {
+            if !self.is_arith(e) || self.has_dep(e) { out.push((e, false)) }
             return;
         }
-        each_child(self.ir, e, &mut |c| self.hoistable(c, mask, out));
+        let num = self.is_arith(e);
+        each_child(self.ir, e, &mut |c| self.hoistable(c, mask, num, out));
     }
     fn has_dep(&self, e: Eid) -> bool { let mut r = matches!(self.ex(e), E::Var(_) | E::Param(_) | E::ListGet(..) | E::ListLen(_) | E::Attr(_)); each_child(self.ir, e, &mut |c| r = r || self.has_dep(c)); r }
 
@@ -628,9 +636,11 @@ impl G<'_, '_> {
             E::Const(_) => false,
             E::Bin(_, x, y) if self.is_arith(e) => self.ir.nan[e as usize] || self.risky(x) || self.risky(y),
             E::Un(_, x) if self.is_arith(e) => self.ty(e) & NANT != 0 || self.risky(x),
-            _ => { let t = self.ty(e); !(t == NUM || t == BOOL || t == STR || self.num_item(e)) }
+            _ => { let t = self.ty(e); !(t == NUM || t == BOOL || t == STR || self.num_item(e) || !self.ir.has_return && self.as_num(e).is_some()) }
         }
     }
+    /// 数値に直したものを既に持っていれば、そのローカル
+    fn as_num(&self, e: Eid) -> Option<u32> { if self.is_arith(e) { return None } let k = self.key(e); self.find(k, 2).or_else(|| self.find(k, 3)) }
     /// 演算子のオペランドのどれかが risky か (自分の結果の NaN は正当)
     fn kids_risky(&self, e: Eid) -> bool {
         match self.ex(e) { E::Bin(_, x, y) => self.risky(x) || self.risky(y), E::Un(_, x) => self.risky(x), _ => false }
@@ -818,10 +828,10 @@ impl G<'_, '_> {
             self.keep(k, 0);
             return;
         }
+        if let Some(l) = self.as_num(e) { return self.get(l) }
         if self.is_arith(e) || self.ty(e) & NUM != 0 && self.ty(e) != BOOL {
             let k = self.key(e);
-            if self.num_item(e) { if let Some(l) = self.find(k, 2) { return self.get(l) } }
-            else if let Some(l) = self.find(k, 0) { return self.get(l) }
+            if self.num_item(e) {} else if let Some(l) = self.find(k, 0) { return self.get(l) }
         }
         match self.ex(e) {
             E::Const(v) => { let n = to_num(v); self.fc(n.to_bits()) }
@@ -861,7 +871,7 @@ impl G<'_, '_> {
             }
             _ => {
                 let t = self.ty(e);
-                if self.num_item(e) { let k = self.key(e); if let Some(l) = self.find(k, 2) { return self.get(l) } }
+                if let Some(l) = self.as_num(e) { return self.get(l) }
                 if let Some(&(_, l)) = self.saved.iter().rev().find(|s| s.0 == e) {
                     self.get(l);
                     if t == BOOL || t == STR || self.num_item(e) { return }
@@ -912,6 +922,7 @@ impl G<'_, '_> {
     /// 正しい数値 (NaN にならない)
     fn num(&mut self, e: Eid) {
         if self.is_arith(e) { return self.root(e, true) }
+        if let Some(l) = self.as_num(e) { return self.get(l) }
         match self.ex(e) {
             E::Const(_) => self.raw(e),
             E::ListGet(l, i) if self.num_item(e) => {

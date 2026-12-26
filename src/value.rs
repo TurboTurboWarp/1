@@ -641,6 +641,14 @@ fn never_num(c: u8) -> bool { c > b'9' && c != b'I' && c != 160 || c > b' ' && c
 fn inl_num(v: V) -> f64 {
     let mut x = v & 0xFFFF_FFFF_FFFF;
     if x == 0 { return 0.0 }
+    // 数字だけなら、桁を上に寄せて8桁の数としてまとめて読む。空いた上の桁は 0 になる
+    let pad = x.leading_zeros() & !7;
+    let d = (x << pad).wrapping_sub(0x3030_3030_3030_3030 << pad);
+    if (d.wrapping_add(0x7676_7676_7676_7676) | d) & 0x8080_8080_8080_8080 == 0 {
+        let d = d.wrapping_mul(10).wrapping_add(d >> 8);
+        let (a, b) = (d & 0x0000_00FF_0000_00FF, d >> 16 & 0x0000_00FF_0000_00FF);
+        return (a.wrapping_mul(0x000F_4240_0000_0064).wrapping_add(b.wrapping_mul(0x0000_2710_0000_0001)) >> 32) as u32 as f64;
+    }
     let neg = x as u8 == b'-';
     if neg { x >>= 8 }
     let (mut m, mut n, mut dot) = (0u32, 0u32, u32::MAX);
@@ -772,17 +780,22 @@ pub fn needle(v: V) -> Needle {
 /// 小文字にすると Latin-1 になる広い文字 (K, Å, İ) を含む文字列が作られたか
 pub static mut ODD_WIDE: bool = false;
 
+/// 英字で始まる文字列か (すぐ分かるときだけ)
+fn starts_alpha(v: V) -> bool {
+    if tag(v) == T_INL { return (v as u8).is_ascii_alphabetic() }
+    tag(v) == T_HEAP && unsafe { let o = ptr_of(v); (*o).kind == LATIN && (*o).len > 0 && (*data(o)).is_ascii_alphabetic() }
+}
 pub fn lt(a: V, b: V) -> bool {
     let (x, y) = (cmp_num(a), cmp_num(b));
     if x == x && y == y { return x < y }
     // 有限の数の文字列表現は '-' か数字で始まる。空文字列や英字で始まる文字列との大小はそれだけで決まる
     if is_num(a) && x.is_finite() && is_str(b) {
         if b == EMPTY { return false }
-        if tag(b) == T_INL && (b as u8).is_ascii_alphabetic() { return true }
+        if starts_alpha(b) { return true }
     }
     if is_num(b) && y.is_finite() && is_str(a) {
         if a == EMPTY { return true }
-        if tag(a) == T_INL && (a as u8).is_ascii_alphabetic() { return false }
+        if starts_alpha(a) { return false }
     }
     cmp_ci(view(a, &mut Tmp::new()), view(b, &mut Tmp::new())).is_lt()
 }
