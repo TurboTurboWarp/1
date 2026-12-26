@@ -173,6 +173,12 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse, record
         native, js_now: () => now, js_elapsed: elapsed, js_debug: (at, n) => { if (at) { if (!shot) return; const [x, y, , k, r, g, b, v] = p.core.text(at, n).split(',').slice(-8).map(Number); tlog.push(k * 1e13 + (x + 300 | 0) * 1e10 + (y + 300 | 0) * 1e7 + r * 65536 * 2 / 10 + g * 256 + b + (v ? .5 : 0)); } else if (plog.length < 2e6) plog.push(n); }, js_trace: n => { if (plog.length < 2e6) plog.push(n); },
         js_date: k => { const d = new VDate(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
     }});
+    if (native?.swap) {
+        // 検証用: swap フレームごとに V8 と機械語を入れ替える。どちらからどちらへも、ステップの境目ならいつでも移れる
+        const c = p.core;
+        let k = 0;
+        c.step = () => (Math.floor(k++ / native.swap) % 2 ? NativeCore.prototype.step.call(c) : c.fallback.step());
+    }
     recorder?.start(p);
     const r0 = realNow();
     await p.rehearsal;

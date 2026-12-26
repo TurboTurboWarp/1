@@ -2,10 +2,11 @@
 //   node bench/native.mjs [--frames 200] [--budget 4000] [--reps 2] [--rehearse 500] [--level 1] [--every n] [--part i/n] [--out native] [--check] [番号...]
 // どれも、コンパイルと native の組み立てが済んでから測り始める。--rehearse 0: 試走ありの web 版を省く
 // --check: 時間は測らず、全ての確認点で状態とペン列が web 版と同じかを見る (こちらは --part で並べてよい)
+// --check --swap n: n フレームごとに V8 と機械語を入れ替えながら確かめる
 import fs from 'node:fs';
 import {arg, ids as projectIds, launchNative, serve, titles} from './common.mjs';
 
-const frames = arg('frames', 200), budget = arg('budget', 4000), reps = arg('reps', 2), rehearse = arg('rehearse', 500), level = arg('level', 1), every = arg('every', 1), out = arg('out', 'native'), check = arg('check', false);
+const frames = arg('frames', 200), budget = arg('budget', 4000), reps = arg('reps', 2), rehearse = arg('rehearse', 500), level = arg('level', 1), every = arg('every', 1), out = arg('out', 'native'), check = arg('check', false), swap = arg('swap', 0);
 const [part, parts] = arg('part', '0/1').split('/').map(Number), ids = projectIds().filter((_, i) => i % every === 0).filter((_, i) => i % parts === part);
 // この作品は60フレーム台で1フレームに数分かかる (run.mjs と同じ)
 const LIMIT = {1236379243: 60};
@@ -22,7 +23,7 @@ const run = async (id, opt) => {
         return {error: String(e.message).split('\n')[0]};
     }
 };
-const kinds = {web: {}, ...(rehearse && !check && {試走: {rehearse}}), native: {native: {ticks: true, wait: true, level}}};
+const kinds = {web: {}, ...(rehearse && !check && {試走: {rehearse}}), native: {native: {ticks: true, wait: true, level, swap}}};
 const sum = a => a.reduce((x, y) => x + y, 0), gm = l => Math.exp(sum(l.map(Math.log)) / l.length), sorted = l => [...l].sort((a, b) => a - b), med = l => sorted(l)[l.length >> 1];
 const results = [];
 for (const id of ids) {
