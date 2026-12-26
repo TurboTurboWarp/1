@@ -54,7 +54,7 @@ impl Stream {
     }
 }
 /// 画面の外にあるか、透明な線
-fn hidden(l: &[f32]) -> bool {
+pub fn hidden(l: &[f32]) -> bool {
     let c = &rt::rt().cfg;
     let m = l[4] * 0.5 + 2.0;
     let out = |a: f32, d: f32, half: f64| { let (b, h) = (a + d, half as f32 + m); a < -h && b < -h || a > h && b > h };

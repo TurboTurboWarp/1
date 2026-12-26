@@ -230,7 +230,7 @@ pub fn choose(ir: &Ir, sy: &[bool], targets: &[u32]) -> Plan {
     let mut lists_written = an.empty();
     for s in &ir.st { if let S::Add(l, _) | S::Del(l, _) | S::Clear(l) | S::Ins(l, ..) | S::Rep(l, ..) = *s { lists_written.put(l) } }
     let mut add = |d: &Does, target: u32, nparams: usize, name: u32| {
-        let word = |v: u32| { let x = &ir.vars[v as usize]; Cell { at: targets[x.target as usize] + x.off, list: x.list, text: x.ty & crate::ir::STR != 0, id: 0 } };
+        let word = |v: u32| { let x = &ir.vars[v as usize]; Cell { at: targets[x.target as usize] + x.off, list: x.list, text: x.ty & crate::ir::STR != 0, id: 0, fixed: x.list && !d.write.has(v) } };
         let marks = stamps(ir, d);
         let vars = || (0..ir.vars.len() as u32).filter(|v| !marks.iter().any(|m| m.0 == *v || m.1 == *v));
         // 必ず書くとは限らないものは、書かれなかったときの値も結果の一部になる
@@ -242,7 +242,7 @@ pub fn choose(ir: &Ir, sy: &[bool], targets: &[u32]) -> Plan {
             stamps: marks.iter().map(|m| Stamp { of: word(m.0), on: word(m.1) }).collect(),
             target: targets[target as usize], nparams, key, out, attr: d.attr, input: d.input,
             others: d.others.iter().map(|&t| targets[t as usize]).collect(),
-            rec: None, old: None, skip: 0, back: 1, on: false, hits: 0, name, why: [0; 10], us: 0.0,
+            recs: Vec::new(), old: None, on: false, hits: 0, frame: 0, nth: 0, last: 0, again: false, room: 0, credit: 0.0, name, why: [0; 10], us: 0.0, cost: 0.0,
         });
         ms.len() as u32 - 1
     };
@@ -293,10 +293,11 @@ pub static mut BLIND: u32 = 0;
 
 #[derive(Clone, Copy)]
 struct Cell { at: u32, list: bool, text: bool, /// 内容番号の置き場所
-    id: u32 }
-/// 変数やリストの控え。words に全てつなげて置く。リストは (内容番号, 長さ, 中身を控えたか)
+    id: u32, /// 読むだけで、まだ書き換えられたことのないリスト。中身は控えず、番号だけで比べる
+    fixed: bool }
+/// 変数やリストの控え。words に全てつなげて置く。リストは (内容番号, 長さ, 中身を控えたか, words の中の位置)
 #[derive(Default)]
-struct Shot { words: Vec<V>, lists: Vec<(u64, u32, bool)> }
+struct Shot { words: Vec<V>, lists: Vec<(u64, u32, bool, usize)> }
 /// 印の組: 番号の変数と、印を書くリスト
 #[derive(Clone, Copy)]
 struct Stamp { of: Cell, on: Cell }
@@ -329,29 +330,69 @@ impl Stamp {
 }
 #[derive(Clone)]
 struct Attrs { n: [u64; 5], costume: i32, visible: u32, style: u8, effects: [u64; 7], pen: Pen }
-/// ペンへの出力。線・スタンプの数値列か、全消し
-pub enum Out { Lines(Vec<f32>), Stamps(Vec<f32>), Clear }
+/// ペンへの出力。1本の列につなげ、種類の変わり目を持つ
+#[derive(Default)]
+struct Ink { data: Vec<f32>, runs: Vec<(Out, usize)> }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Out { Lines, Stamps, Clear }
+impl Ink {
+    fn clear(&mut self) { self.data.clear(); self.runs.clear() }
+    fn put(&mut self, k: Out, v: &[f32]) { if v.is_empty() && k != Out::Clear { return } self.runs.push((k, self.data.len())); self.data.extend_from_slice(v) }
+    fn end(&self, i: usize) -> usize { self.runs.get(i + 1).map_or(self.data.len(), |r| r.1) }
+    /// from 番目の区間からを写す。見えない線は捨てる
+    fn keep(&mut self, o: &Ink, from: usize) {
+        self.clear();
+        for i in from..o.runs.len() {
+            let (k, a) = o.runs[i];
+            let v = &o.data[a..o.end(i)];
+            if k != Out::Lines { self.put(k, v); continue }
+            let n = self.data.len();
+            let mut seen = 0;
+            for (j, l) in v.chunks_exact(crate::pen::LINE).enumerate() {
+                if crate::pen::hidden(l) { self.data.extend_from_slice(&v[seen..j * crate::pen::LINE]); seen = (j + 1) * crate::pen::LINE }
+            }
+            self.data.extend_from_slice(&v[seen..]);
+            if self.data.len() > n && self.runs.last().map_or(true, |r| r.0 != Out::Lines) { self.runs.push((k, n)) }
+        }
+    }
+}
+#[derive(Default)]
 struct Rec {
     args: Vec<V>, key: Shot, attrs: Option<Attrs>, others: Vec<[u64; 6]>, input: u32,
-    out: Shot, end: Option<Attrs>, pen: Vec<Out>, trace: Vec<f64>, redraw: bool, used: bool,
+    out: Shot, end: Option<Attrs>, pen: Ink, trace: Vec<f64>, redraw: bool, used: bool,
     /// 印ごとの (リストの長さ, 始めに印のあった場所, 終わりに印のあった場所)
     marks: Vec<(u32, Vec<u32>, Vec<u32>)>,
 }
 pub struct Memo {
     target: u32, nparams: usize, key: Vec<Cell>, out: Vec<Cell>, stamps: Vec<Stamp>, attr: bool, input: bool, others: Vec<u32>,
-    rec: Option<Box<Rec>>, old: Option<Box<Rec>>, skip: u32, back: u32, on: bool, hits: u32,
+    /// 控え。1フレームの中で何回目に来たかごとに持つ
+    recs: Vec<Option<Box<Rec>>>, old: Option<Box<Rec>>, on: bool, hits: u32,
+    /// 今のフレームの番号と、その中で何回目か / 最後に当たった控え / 控えの語数の合計
+    frame: u32, nth: u32, last: u32, room: usize,
+    /// 前の呼び出しは、順番の違う控えに当たった
+    again: bool,
+    /// 控えるのに使ってよい時間の残り (µs)。本体が動くたびに、その 2% ずつ増える
+    credit: f64,
     /// 調査用: 手続きの番号と、当たらなかった理由の回数 (入力, 引数, 自分の状態, 他の状態, 変数, 割に合わない, 使えない)
     name: u32, why: [u32; 10],
     /// 本体にかかった時間 (µs)
     us: f64,
+    /// 控えて比べるのにかかる時間の見積もり (µs)
+    cost: f64,
 }
 /// 記録中の手続き
-struct Open { id: u32, rec: Box<Rec>, log: usize, trace: usize, t0: f64, redraw: bool, used: bool, taint: u32 }
+struct Open { id: u32, slot: usize, rec: Box<Rec>, log: usize, trace: usize, t0: f64, redraw: bool, used: bool, taint: u32 }
 
 static mut MEMOS: Vec<Memo> = Vec::new();
+static mut FRAME: u32 = 0;
+/// 1か所に置く控えの数と、語数の合計の上限
+const SLOTS: u32 = 64;
+const ROOM: usize = 1 << 21;
 static mut OPEN: Vec<Open> = Vec::new();
 /// 記録中に流れたペン出力。入れ子の記録は同じ列の途中から始まる
-static mut LOG: Vec<Out> = Vec::new();
+static mut LOG: Ink = Ink { data: Vec::new(), runs: Vec::new() };
+/// LOG がこれより長くなったら、控えるのを諦める
+const LOG_MAX: usize = 1 << 23;
 static mut TRACE: Vec<f64> = Vec::new();
 /// 記録済みの線・スタンプの、未描画の列の中での位置
 static mut SEEN: usize = 0;
@@ -370,6 +411,7 @@ extern "C" fn memo_check(on: u32) { unsafe { CHECK = on != 0 } }
 #[no_mangle]
 extern "C" fn memo_hits() -> u32 { unsafe { (*(&raw const MEMOS)).iter().map(|m| m.hits).sum() } }
 
+pub fn new_frame() { unsafe { FRAME += 1 } }
 /// スレッドを動かす前に呼ぶ。前のスレッドが途中で落ちた・抜けたときの後始末
 pub fn reset() {
     unsafe {
@@ -384,11 +426,11 @@ pub fn log_trace(n: f64) { unsafe { (*(&raw mut TRACE)).push(n) } }
 pub fn log_pen(pen: &mut crate::pen::Out, emptied: bool) {
     unsafe {
         let log = &mut *(&raw mut LOG);
-        pen.since(SEEN, |stamp, v| log.push(if stamp { Out::Stamps(v.to_vec()) } else { Out::Lines(v.to_vec()) }));
+        pen.since(SEEN, |stamp, v| if log.data.len() + v.len() < LOG_MAX { log.put(if stamp { Out::Stamps } else { Out::Lines }, v) } else { log.clear(); TAINT = 1 });
         SEEN = if emptied { 0 } else { pen.len() };
     }
 }
-pub fn log_clear() { unsafe { log_pen(&mut rt::rt().pen, true); (*(&raw mut LOG)).push(Out::Clear) } }
+pub fn log_clear() { unsafe { log_pen(&mut rt::rt().pen, true); (*(&raw mut LOG)).put(Out::Clear, &[]) } }
 
 fn same_words(a: &[V], b: &[V]) -> bool {
     use std::arch::wasm32::*;
@@ -408,15 +450,30 @@ unsafe fn list(c: Cell) -> &'static mut List { &mut *(c.at as *mut List) }
 unsafe fn id_of(c: Cell) -> &'static mut u64 { &mut *(c.id as *mut u64) }
 
 impl Shot {
-    /// room: 中身を控えてよい語数
+    /// 今の値を控える。前の控えの上に書き、番号も置き場所も同じリストは写さない。room: 中身を控えてよい語数
     fn take(&mut self, cells: &[Cell], mut room: usize) {
+        let (mut w, mut n) = (0, 0);
         for &c in cells { unsafe {
-            if !c.list { self.words.push(*(c.at as *const V)); continue }
-            let l = list(c).items();
-            let copy = l.len() <= room;
-            if copy { room -= l.len(); self.words.extend_from_slice(l) }
-            self.lists.push((*id_of(c), l.len() as u32, copy));
+            let (p, len) = if c.list { let l = list(c); (l.ptr as *const V, l.len as usize) } else { (c.at as *const V, 1) };
+            let mut copy = true;
+            if c.list {
+                copy = !c.fixed && len <= room;
+                let new = (*id_of(c), len as u32, copy, w);
+                let old = self.lists.get(n).copied();
+                if n < self.lists.len() { self.lists[n] = new } else { self.lists.push(new) }
+                n += 1;
+                if !copy { continue }
+                room -= len;
+                if old == Some(new) && w + len <= self.words.len() { w += len; continue }
+            }
+            if w + len > self.words.len() {
+                self.words.truncate(w);
+                self.words.extend_from_slice(std::slice::from_raw_parts(p, len));
+            } else if len == 1 { self.words[w] = *p } else { std::ptr::copy_nonoverlapping(p, self.words.as_mut_ptr().add(w), len) }
+            w += len;
         } }
+        self.words.truncate(w);
+        self.lists.truncate(n);
     }
     /// 控えと同じか。中身を比べて同じだったリストは番号も控えのものに揃え、次からは番号だけで済ませる
     fn matches(&self, cells: &[Cell]) -> bool {
@@ -452,7 +509,7 @@ impl Shot {
         let (mut w, mut n) = (0, 0);
         cells.iter().map(move |c| {
             if !c.list { w += 1; return Ok(w - 1) }
-            let (id, len, copy) = self.lists[n];
+            let (id, len, copy, _) = self.lists[n];
             n += 1;
             if copy { w += len as usize }
             Err((id, len, if copy { Some(w - len as usize..w) } else { None }))
@@ -463,9 +520,15 @@ impl Attrs {
     fn of(t: &Target) -> Attrs {
         Attrs { n: [t.x, t.y, t.dir, t.size, t.volume].map(f64::to_bits), costume: t.costume, visible: t.visible, style: t.style, effects: t.effects.map(f64::to_bits), pen: t.pen.clone() }
     }
-    fn same(&self, o: &Attrs) -> bool {
+    fn is(&self, t: &Target) -> bool {
+        self.n == [t.x, t.y, t.dir, t.size, t.volume].map(f64::to_bits) && self.costume == t.costume && self.visible == t.visible && self.style == t.style && self.effects == t.effects.map(f64::to_bits) && self.same_pen(&t.pen)
+    }
+    fn same_pen(&self, o: &Pen) -> bool {
         let p = |p: &Pen| ([p.hue, p.sat, p.bri, p.tra, p.shade, p.size, p.c4[0], p.c4[1], p.c4[2], p.c4[3]].map(f64::to_bits), p.down, p.ink.map(f32::to_bits));
-        self.n == o.n && self.costume == o.costume && self.visible == o.visible && self.style == o.style && self.effects == o.effects && p(&self.pen) == p(&o.pen)
+        p(&self.pen) == p(o)
+    }
+    fn same(&self, o: &Attrs) -> bool {
+        self.n == o.n && self.costume == o.costume && self.visible == o.visible && self.style == o.style && self.effects == o.effects && self.same_pen(&o.pen)
     }
     fn put_back(&self, t: &mut Target) {
         let [x, y, d, s, _] = self.n.map(f64::from_bits);
@@ -480,56 +543,90 @@ fn other(t: u32) -> [u64; 6] { let t = unsafe { &*(t as *const Target) }; [t.x.t
 #[no_mangle]
 extern "C" fn memo_begin(id: u32) -> i32 {
     let m = unsafe { &mut (&mut *(&raw mut MEMOS))[id as usize] };
-    if m.skip > 0 { m.skip -= 1; return 0 }
-    if unsafe { BLIND } != 0 { return 0 }
+    unsafe {
+        if m.frame == FRAME { m.nth += 1 } else { m.frame = FRAME; m.nth = 0 }
+        if BLIND != 0 { return 0 }
+    }
+    // 控えが無く、新しく控える余裕も無い
+    if m.credit < 0.0 && m.room == 0 { m.credit += m.us.max(0.05) * 0.02; return 0 }
     begin(m, id)
+}
+impl Rec {
+    fn size(&self) -> usize { self.key.words.capacity() + self.out.words.capacity() + self.pen.data.capacity() / 2 + 64 }
+    /// 控えたときと同じ状況か。違えばその理由の番号
+    fn differs(&self, m: &Memo, args: &[V], t: &Target, input: u32) -> Option<usize> {
+        if self.args != args { return Some(1) }
+        if self.input != input { return Some(0) }
+        if m.attr && !self.attrs.as_ref().unwrap().is(t) { return Some(2) }
+        if !m.others.iter().zip(&self.others).all(|(&t, o)| other(t) == *o) { return Some(3) }
+        if !self.key.matches(&m.key) { return Some(4) }
+        if !self.out.ready(&m.out) { return Some(6) }
+        if !m.stamps.iter().zip(&self.marks).all(|(s, k)| unsafe { list(s.on) }.len == k.0 && s.marks().map_or(false, |x| x == k.1)) { return Some(8) }
+        None
+    }
 }
 fn begin(m: &mut Memo, id: u32) -> i32 {
     let t = unsafe { &mut *(m.target as *mut Target) };
     if m.on || unsafe { id < RANGE.0 || id >= RANGE.1 } || t.dragging || t.bubble.text != EMPTY || t.talking { return 0 }
     let args = unsafe { &(&*(&raw const ARGS))[..m.nparams] };
-    let attrs = if m.attr { Some(Attrs::of(t)) } else { None };
     let input = if m.input { unsafe { INPUT } } else { 0 };
-    if let Some(r) = &m.rec {
-        if r.input == input && r.args == args && (!m.attr || r.attrs.as_ref().unwrap().same(attrs.as_ref().unwrap())) && m.others.iter().zip(&r.others).all(|(&t, o)| other(t) == *o) && r.key.matches(&m.key) && r.out.ready(&m.out) && m.stamps.iter().zip(&r.marks).all(|(s, k)| unsafe { list(s.on) }.len == k.0 && s.marks().map_or(false, |x| x == k.1)) {
-            if unsafe { !CHECK } { replay(m, t); return 1 }
+    // 同じ順番の控えと、最後に当たった控えを試す
+    let slot = m.nth.min(SLOTS - 1) as usize;
+    let mut order = [slot, m.last as usize];
+    if m.again { order.swap(0, 1) }
+    m.again = false;
+    m.old = None;
+    for (n, i) in order.into_iter().enumerate() {
+        if n == 1 && i == order[0] { break }
+        let Some(Some(r)) = m.recs.get(i) else { continue };
+        let Some(k) = r.differs(m, args, t, input) else {
+            m.last = i as u32;
+            m.again = i != slot;
+            m.hits += 1;
+            if unsafe { !CHECK } { replay(m, i, t); return 1 }
             for (c, x) in m.key.iter().zip(r.key.spans(&m.key)) {
                 if let Err((id, _, Some(w))) = x { unsafe { if !same_words(&r.key.words[w], list(*c).items()) {
                     let v = rt::rt().vars.iter().find(|v| rt::rt().targets[v.target as usize] as u32 + v.off == c.at).map_or("?", |v| &v.name);
                     (*(&raw mut WRONG)).push_str(&format!("#{} 番号 {} のまま中身が変わった: {}\n", m.name, id, v))
                 } } }
             }
-            m.old = m.rec.take();
-            m.hits += 1;
-        }
-    }
-    let miss = m.rec.is_some();
-    // 当たらないものは間隔を空けて試す
-    if miss {
-        let r = m.rec.as_ref().unwrap();
-        let k = if r.input != input { 0 } else if r.args != args { 1 } else if m.attr && !r.attrs.as_ref().unwrap().same(attrs.as_ref().unwrap()) { 2 } else if !r.key.matches(&m.key) { 4 } else if !r.out.ready(&m.out) { 6 } else if m.others.iter().zip(&r.others).all(|(&t, o)| other(t) == *o) { 8 } else { 3 };
+            m.old = m.recs[i].take();
+            if let Some(r) = &m.old { m.room -= r.size() }
+            break
+        };
+        if n == 1 { break }
         m.why[k] += 1;
-if k == 4 { m.why[7] = r.key.spans(&m.key).zip(&m.key).find(|(x, c)| unsafe { match x { Ok(w) => r.key.words[*w] != *(c.at as *const V), Err((id, _, _)) => *id_of(**c) != *id } }).map_or(0, |x| x.1.at) }
-        m.back = if m.back < 16 { m.back * 2 } else { m.back.max(32) };
-        m.skip = m.back;
-        m.rec = None;
-        return 0;
+        if k != 4 { continue }
+        let bad = r.key.spans(&m.key).zip(&m.key).find(|(x, c)| unsafe { match x { Ok(w) => r.key.words[*w] != *(c.at as *const V), Err((id, _, _)) => *id_of(**c) != *id } }).map_or(0, |x| x.1.at);
+        // 番号だけで比べていたリストが書き換えられていたら、次からは中身も控える
+        let gone: Vec<bool> = m.key.iter().zip(r.key.spans(&m.key)).map(|(c, x)| matches!(x, Err((id, _, None)) if c.fixed && unsafe { *id_of(*c) } != id)).collect();
+        for (c, g) in m.key.iter_mut().zip(gone) { if g { c.fixed = false } }
+        m.why[7] = bad;
     }
-    let Some(marks) = m.stamps.iter().map(|s| s.marks().map(|x| (unsafe { list(s.on) }.len, x, Vec::new()))).collect::<Option<Vec<_>>>() else { m.why[8] += 1; m.skip = 32; return 0 };
-    let mut key = Shot::default();
-    let room = if m.us == 0.0 { 1 << 17 } else { (m.us * 300.0) as usize };
-    key.take(&m.key, room);
+    let room = if m.us == 0.0 { 1 << 17 } else { (m.us * 1000.0) as usize + 512 };
+    m.credit += m.us.max(0.05) * 0.02;
+    // 検査で当たったときは、必ず控え直して比べる
+    if m.old.is_none() && (m.credit < 0.0 || m.nth >= SLOTS || m.room > ROOM && slot >= m.recs.len()) {
+        if m.nth < SLOTS { if let Some(r) = m.recs.get_mut(slot) { m.room -= r.take().map_or(0, |r| r.size()); } }
+        return 0
+    }
+    let Some(marks) = m.stamps.iter().map(|s| s.marks().map(|x| (unsafe { list(s.on) }.len, x, Vec::new()))).collect::<Option<Vec<_>>>() else { m.why[8] += 1; m.credit = -m.us.max(0.5) * 0.5; return 0 };
+    while m.recs.len() <= slot { m.recs.push(None) }
+    let mut rec = m.recs[slot].take().inspect(|r| m.room -= r.size()).unwrap_or_default();
+    rec.key.take(&m.key, room);
+    rec.args.clear(); rec.args.extend_from_slice(args);
+    rec.attrs = if m.attr { Some(Attrs::of(t)) } else { None }; rec.input = input; rec.marks = marks;
+    rec.others = m.others.iter().map(|&t| other(t)).collect();
     m.on = true;
     let (redraw, used) = rt::take_flags();
     unsafe {
         if !recording() { (*(&raw mut LOG)).clear(); (*(&raw mut TRACE)).clear(); SEEN = rt::rt().pen.len() } else { log_pen(&mut rt::rt().pen, false) }
-        let rec = Box::new(Rec { args: args.to_vec(), key, attrs, others: m.others.iter().map(|&t| other(t)).collect(), input, out: Shot::default(), end: None, pen: Vec::new(), trace: Vec::new(), redraw: false, used: false, marks });
-        (*(&raw mut OPEN)).push(Open { id, rec, log: (*(&raw const LOG)).len(), trace: (*(&raw const TRACE)).len(), t0: rt::js_perf(), redraw, used, taint: std::mem::replace(&mut *(&raw mut TAINT), 0) });
+        (*(&raw mut OPEN)).push(Open { id, slot, rec, log: (*(&raw const LOG)).runs.len(), trace: (*(&raw const TRACE)).len(), t0: rt::js_perf(), redraw, used, taint: std::mem::replace(&mut *(&raw mut TAINT), 0) });
     }
     2
 }
-fn replay(m: &mut Memo, t: &mut Target) {
-    let r = m.rec.as_ref().unwrap();
+fn replay(m: &mut Memo, i: usize, t: &mut Target) {
+    let r = m.recs[i].as_ref().unwrap();
     r.out.put_back(&m.out);
     for (s, k) in m.stamps.iter().zip(&r.marks) { if !k.2.is_empty() { unsafe {
         let (v, l) = (*(s.of.at as *const V), list(s.on).items_mut());
@@ -537,11 +634,10 @@ fn replay(m: &mut Memo, t: &mut Target) {
         if s.on.id != 0 { *id_of(s.on) = NEXT; NEXT += 1 }
     } } }
     if let (Some(a), Some(b)) = (&r.attrs, &r.end) { if !a.same(b) { b.put_back(t) } }
-    for o in &r.pen { rt::emit_again(o) }
+    for (i, &(k, a)) in r.pen.runs.iter().enumerate() { rt::emit_again(k, &r.pen.data[a..r.pen.end(i)]) }
     for &n in &r.trace { rt::hash_f(n) }
     rt::add_flags(r.redraw, r.used);
-    m.hits += 1;
-    m.back = 1;
+    m.credit = (m.credit + m.us * 0.3).min(m.cost * 50.0);
 }
 #[no_mangle]
 extern "C" fn memo_end(id: u32) {
@@ -550,10 +646,12 @@ extern "C" fn memo_end(id: u32) {
     log_pen(&mut rt::rt().pen, false);
     let mut o = unsafe { (*(&raw mut OPEN)).pop().unwrap() };
     let us = unsafe { rt::js_perf() - o.t0 } * 1000.0;
-    m.us = us;
+    m.us = if m.us == 0.0 { us } else { m.us * 0.6 + us * 0.4 };
     if unsafe { TAINT } != 0 {
         m.why[9] += 1; m.old = None;
-        m.back = (m.back * 4).min(1024); m.skip = m.back;
+        // 控え始めてから諦めるまでにも手間はかかっている
+        let least = 0.3 + (m.key.len() + m.out.len()) as f64 * 0.002;
+        m.credit -= (m.cost.max(least) + m.us * 0.01) * 2.0;
         let (redraw, used) = rt::take_flags();
         rt::add_flags(redraw || o.redraw, used || o.used);
         return
@@ -564,16 +662,15 @@ extern "C" fn memo_end(id: u32) {
     for (c, x) in m.key.iter().zip(r.key.spans(&m.key)) {
         if let Err((id, _, Some(w))) = x { unsafe { if *id_of(*c) != id && same_words(&r.key.words[w], list(*c).items()) { *id_of(*c) = id } } }
     }
-    r.out.take(&m.out, (us * 300.0) as usize + 512);
+    r.out.take(&m.out, (us * 1000.0) as usize + 512);
     let t = unsafe { &*(m.target as *const Target) };
     if m.attr { r.end = Some(Attrs::of(t)) }
     for (s, k) in m.stamps.iter().zip(&mut r.marks) { k.2 = s.marks().unwrap() }
     unsafe {
-        let copy = |x: &Out| match x { Out::Lines(v) => Out::Lines(v.clone()), Out::Stamps(v) => Out::Stamps(v.clone()), Out::Clear => Out::Clear };
         let log = &*(&raw const LOG);
         // 全消しより前の出力は見えない
-        let from = log[o.log..].iter().rposition(|x| matches!(x, Out::Clear)).map_or(o.log, |i| o.log + i);
-        r.pen = log[from..].iter().map(copy).collect();
+        let from = log.runs[o.log..].iter().rposition(|x| x.0 == Out::Clear).map_or(o.log, |i| o.log + i);
+        r.pen.keep(log, from);
         r.trace = (&*(&raw const TRACE))[o.trace..].to_vec();
     }
     let (redraw, used) = rt::take_flags();
@@ -581,8 +678,14 @@ extern "C" fn memo_end(id: u32) {
     if let Some(p) = m.old.take() { compare(m, &p, r) }
     rt::add_flags(redraw || o.redraw, used || o.used);
     // 比べて書き戻すだけの時間が本体より長いなら割に合わない
-    let words = (m.key.len() + m.out.len()) as f64 + r.pen.iter().map(|x| match x { Out::Lines(v) | Out::Stamps(v) => v.len() as f64 / 4.0, _ => 0.0 }).sum::<f64>() + r.marks.iter().map(|k| k.0 as f64 / 4.0 + k.2.len() as f64).sum::<f64>();
-    if words * 0.002 + 0.1 > us + 0.5 { m.why[5] += 1; m.back = (m.back * 4).min(1024); m.skip = m.back; m.rec = None } else { m.rec = Some(o.rec) }
+    let words = (m.key.len() + m.out.len()) as f64 + r.pen.data.len() as f64 / 4.0 + r.marks.iter().map(|k| k.0 as f64 / 4.0 + k.2.len() as f64).sum::<f64>();
+    let words = words + r.key.words.len() as f64 + r.out.words.len() as f64;
+    m.cost = words * 0.001 + 0.3;
+    if m.cost > m.us.max(us) + 0.5 { m.why[5] += 1; m.credit -= m.cost.min(m.us * 5.0 + 0.5); return }
+    m.credit -= m.cost;
+    m.room += o.rec.size();
+    m.recs[o.slot] = Some(o.rec);
+    m.last = o.slot as u32;
 }
 fn compare(m: &Memo, a: &Rec, b: &Rec) {
     let mut say = |s: String| unsafe { let w = &mut *(&raw mut WRONG); if w.len() < 3000 { w.push_str(&format!("#{} {}回目: {}\n", m.name, m.hits, s)) } };
@@ -613,7 +716,7 @@ pub fn mark_all() {
             }
         };
         let ms = &*(&raw const MEMOS);
-        for m in ms { for r in m.rec.iter().chain(&m.old) { one(m, r) } }
+        for m in ms { for r in m.recs.iter().flatten().chain(&m.old) { one(m, r) } }
         for o in &*(&raw const OPEN) { one(&ms[o.id as usize], &o.rec) }
         for v in &*(&raw const ARGS) { mark(*v) }
     }
@@ -625,7 +728,7 @@ extern "C" fn memo_report() -> u32 {
     let mut o = unsafe { format!("{}対象外の理由 {:?}\n", &*(&raw const WRONG), &*(&raw const BAD)) };
     for m in unsafe { &*(&raw const MEMOS) } {
         let v = rt::rt().vars.iter().find(|v| rt::rt().targets[v.target as usize] as u32 + v.off == m.why[7]).map_or("", |v| &v.name);
-        o.push_str(&format!("#{} hits={} 入力{} 引数{} 状態{} 他{} 変数{} 割高{} 消えた{} 印{} 不定{} {:.0}us key={} out={} stamps={} 直近の違い={}\n", m.name, m.hits, m.why[0], m.why[1], m.why[2], m.why[3], m.why[4], m.why[5], m.why[6], m.why[8], m.why[9], m.us, m.key.len(), m.out.len(), m.stamps.len(), v));
+        o.push_str(&format!("#{} hits={} 入力{} 引数{} 状態{} 他{} 変数{} 割高{} 消えた{} 印{} 不定{} {:.1}us 費用{:.1} key={} out={} stamps={} 直近の違い={}\n", m.name, m.hits, m.why[0], m.why[1], m.why[2], m.why[3], m.why[4], m.why[5], m.why[6], m.why[8], m.why[9], m.us, m.cost, m.key.len(), m.out.len(), m.stamps.len(), v));
         if unsafe { CHECK } { for (n, l) in [("key", &m.key), ("out", &m.out)] { o.push_str(&format!("    {}:", n)); for c in l { let v = rt::rt().vars.iter().find(|v| rt::rt().targets[v.target as usize] as u32 + v.off == c.at).map_or("?", |v| &v.name); o.push_str(&format!(" {}{}", v, if c.list { format!("[{}]", unsafe { *id_of(*c) }) } else { String::new() })) } o.push('\n') } }
     }
     crate::out(o.into_bytes())

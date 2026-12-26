@@ -344,6 +344,7 @@ pub extern "C" fn push(_table: u32, func: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn step() {
     disturb_all();
+    memo::new_frame();
     let r = rt();
     unsafe { SHADOW_PTR = &raw const SHADOW as u32 }
     let now = unsafe { js_now() };
@@ -1005,12 +1006,12 @@ fn set_xy_odd(t: &mut Target, x: f64, y: f64) {
     if t.visible != 0 { place_bubble(t) }
 }
 /// 記録しておいたペン出力をもう一度出す
-pub fn emit_again(o: &memo::Out) {
+pub fn emit_again(o: memo::Out, v: &[f32]) {
     let r = rt();
     match o {
         memo::Out::Clear => { if memo::recording() { memo::log_clear() } r.pen.clear() }
-        memo::Out::Lines(v) => r.pen.extend(false, v),
-        memo::Out::Stamps(v) => r.pen.extend(true, v),
+        memo::Out::Lines => r.pen.extend(false, v),
+        memo::Out::Stamps => r.pen.extend(true, v),
     }
 }
 pub fn take_flags() -> (bool, bool) { let r = rt(); let f = (r.flags.redraw, r.flags.pen_dirty && r.flags.pen_touched); r.flags.redraw = false; r.flags.pen_touched = false; r.pen.rest(); f }
