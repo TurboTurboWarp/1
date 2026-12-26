@@ -6,23 +6,34 @@ import {Core} from './core.js';
 
 const KEYS = ['space', 'right arrow', 'up arrow', 'left arrow', 'down arrow', 'w', 'd', 'a', 's'];
 
-/** 裏で最大 ms ミリ秒動かす。終わると解決する Promise。Worker が使えなければ何もしない */
-export const rehearse = (core, json, skins, ms) => new Promise(done => {
-    let w;
-    try { w = new Worker(new URL('./rehearse.js', import.meta.url), {type: 'module'}); } catch { return done(false); }
-    // 1フレームが終わらない作品もあるので、外から止める
-    const end = ok => { clearTimeout(timer); w.terminate(); done(ok); };
-    const timer = setTimeout(() => end(false), ms + 300);
-    w.onmessage = e => end(e.data);
-    w.onerror = () => end(false);
-    w.postMessage({rt: core.rtModule, program: core.module, code: core.code.length, json, guard: core.guard, skins: skins.map(s => [s.w, s.h, s.cx, s.cy, s.svg ? 1 : 0, s.max]), ms});
-});
+/**
+ * 裏で最大 ms ミリ秒動かす。終わると解決する Promise。Worker が使えなければ何もしない。
+ * 作品が変わって要らなくなったら、Promise の stop() で止める。効果は 500ms でほぼ頭打ちになる
+ */
+export const rehearse = (core, json, skins, ms) => {
+    let stop = () => {};
+    const p = new Promise(done => {
+        let w;
+        try { w = new Worker(new URL('./rehearse.js', import.meta.url), {type: 'module'}); } catch { return done(false); }
+        // 1フレームが終わらない作品もあるので、外から止める
+        const end = ok => { clearTimeout(timer); w.terminate(); done(ok); };
+        const timer = setTimeout(() => end(false), ms + 300);
+        stop = () => end(false);
+        w.onmessage = e => end(e.data);
+        w.onerror = () => end(false);
+        w.postMessage({rt: core.rtModule, program: core.module, code: core.code.length, json, guard: core.guard, skins: skins.map(s => [s.w, s.h, s.cx, s.cy, s.svg ? 1 : 0, s.max]), ms});
+    });
+    return Object.assign(p, {stop: () => stop()});
+};
 
 const run = async ({rt: module, program, code, json, guard, skins, ms}) => {
     const end = performance.now() + ms;
     let now = Date.now(), ticks = 0, begun = 0;
     const c = await Core.load(module, json, {guard, js_now: () => now, js_elapsed: s => (s ? (ticks = 0, begun = performance.now(), 0) : Math.max(ticks++, performance.now() - begun))}, program);
     if (c.code.length !== code) return false; // 番地が違う恐れがある
+    // 終わらないループの見張りは、本番と同じコードにするために付けただけ。ここの時計は呼んだ回数でも進むので、
+    // 効かせたままだと、ループの多い作品を止まったと間違えてすぐやめてしまう。本当に止まれば外から止められる
+    if (guard) c.rt.guard_loops(Infinity);
     skins.forEach((s, i) => c.rt.set_skin(i, ...s));
     c.rt.ready();
     c.rt.seed(...crypto.getRandomValues(new Uint32Array(4)));
@@ -40,7 +51,7 @@ const run = async ({rt: module, program, code, json, guard, skins, ms}) => {
                 }
                 c.rt.step();
             }
-        } catch { break; }
+        } catch { /* 本番でもエラーの後は続く。次の回をやり直す */ }
     }
     return true;
 };

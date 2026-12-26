@@ -427,10 +427,12 @@ export class Renderer {
     }
     /**
      * 絵が揃ったら呼ぶ。初めて描くときに止まらないよう、ビットマップの転送とシェーダーの用意を済ませておく。
-     * SVG は使う大きさが決まってから描く
+     * SVG は使う大きさが決まってから描く。シェーダーの用意 (約30ms) は初めの1回だけなので、絵を替えるたびに呼んでよい
      */
     prepare () {
         this._skins.forEach((s, i) => { if (s.img && !s.svg && this.held < this.room / 2) this.skinTexture(i, 0); });
+        if (this.warmed) return;
+        this.warmed = true;
         // 絵の無いものを1度ずつ描く
         const gl = this.gl, none = new Float32Array(STAMP); none[0] = -1;
         gl.activeTexture(gl.TEXTURE0 + SPARE); gl.bindTexture(gl.TEXTURE_2D, this.spare = null);
@@ -481,16 +483,20 @@ export class Renderer {
 
     /**
      * 触れたか・押されたかを調べる絵を先に読んでおく。GPU から読み戻すので、初めて触れたフレームが止まってしまう
-     * @param {[number, number][]} list 絵の番号と大きさ
+     * @param {[number, number][]} list 絵の番号と大きさ (rt.looks())
      */
-    readAhead (list, ms = 200, room = 16e6) {
+    readAhead (list, ms = 200) {
         const end = performance.now() + ms;
+        for (const _ of this.outlines(list)) if (performance.now() > end) break;
+    }
+    /** readAhead を1枚ずつ行う。組み込む側が、手の空いた隙に少しずつ進めるときに使う */
+    *outlines (list, skins = this._skins, room = 16e6) {
         for (const [id, scale] of list) {
-            const s = this._skins[id], n = s?.img ? s.w * s.h * (s.svg ? scale * scale : 4) : 0;
+            const s = skins[id], n = s?.img ? s.w * s.h * (s.svg ? scale * scale : 4) : 0;
             if (!n || s.early?.[scale] || n > room) continue;
             const data = this.pixels(s, scale);
             if (data) { (s.early ||= {})[scale] = data; room -= n; }
-            if (performance.now() > end) break;
+            yield;
         }
     }
 
