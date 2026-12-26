@@ -90,7 +90,7 @@ pub struct Env {
 #[derive(Clone, Copy)]
 pub struct AttrOff { pub x: u32, pub y: u32, pub dir: u32, pub size: u32, pub volume: u32, pub costume: u32 }
 
-/// 計算済みの値。mode 0: 値そのもの, 1: 添字(i32), 2: 数値リストの要素(範囲外は0), 3: ループの前で数値に直した値
+/// 計算済みの値。mode 0: 値そのもの, 1: 添字(i32), 2: 数値リストの要素(範囲外は0), 3: ループの前で数値に直した値, 4: 数値としてだけ使えるリストの要素 (範囲外は0、範囲内はそのまま)
 #[derive(Clone, Copy, PartialEq)]
 struct Av { key: u32, mode: u8, local: u32 }
 
@@ -846,6 +846,12 @@ impl G<'_, '_> {
                     self.item(l, i, true);
                     let k = self.key(e);
                     if self.keep(k, 2).is_some() { return }
+                } else if let E::ListGet(l, i) = self.ex(e) {
+                    // 範囲外は 0 として読む。空文字のまま混ぜると、式全体を計算し直すことになる
+                    let k = self.key(e);
+                    if let Some(l) = self.find(k, 4) { return self.get(l) }
+                    self.item(l, i, true);
+                    if self.keep(k, 4).is_some() { return }
                 } else {
                     self.val(e);
                     let k = self.key(e);
@@ -875,7 +881,8 @@ impl G<'_, '_> {
                 if let Some(&(_, l)) = self.saved.iter().rev().find(|s| s.0 == e) {
                     self.get(l);
                     if t == BOOL || t == STR || self.num_item(e) { return }
-                } else if t == BOOL { self.bool(e); self.op(o::F_FROM_U); return } else { self.val(e) }
+                } else if t == BOOL { self.bool(e); self.op(o::F_FROM_U); return }
+                else if let Some(l) = self.find(self.key(e), 4) { self.get(l) } else { self.val(e) }
                 if t != NUM {
                     if t & (BOOL | STR) == 0 { self.nan0() } else { self.op(o::I64_BITS); self.call(rid!("tonum")) }
                 }
@@ -1323,6 +1330,7 @@ impl G<'_, '_> {
                             if mask != 0 { self.op(0x42); sleb(&mut self.c, mask as i64); self.op(0x84) }
                             self.op(0x42); sleb(&mut self.c, (v | mask) as i64); return self.op(0x51);
                         }
+                        if tag(v) == T_HEAP && l.is_ascii() { return self.eq_long(z, v, l.len()) }
                         if tz & NUM == 0 { self.boxed(z); self.boxed(c); return self.call(rid!("eq_s")) }
                         // 数値なら必ず偽
                         let t = self.lf();
@@ -1381,6 +1389,23 @@ impl G<'_, '_> {
         }
         self.ff(a); self.ff(c);
         self.restore(n);
+    }
+    /// 数でも真偽値でもない7文字以上の ASCII 文字列 v (n 文字) と等しいか。ほとんどは、長い文字列でないか長さが違うことで決まる
+    fn eq_long(&mut self, z: Eid, v: V, n: usize) {
+        let t = self.lf();
+        self.val(z); self.set(t);
+        self.open(o::BLOCK, I32);
+        self.ic(0);
+        self.is_heap(t); self.op(o::I_EQZ); self.u(o::BR_IF, 0); self.op(o::DROP);
+        self.ic(1);
+        self.get(t); self.op(o::I64_BITS); self.op(0x42); sleb(&mut self.c, v as i64); self.op(0x51); self.u(o::BR_IF, 0); self.op(o::DROP);
+        // 種類 (LATIN = 0) と長さ
+        self.ic(0);
+        self.str_ptr(t); self.mem(0x2D, 0, 4); self.op(o::I_EQZ);
+        self.str_ptr(t); self.iload(0); self.ic(n as i32); self.op(o::I_NE); self.op(o::I_AND); self.u(o::BR_IF, 0); self.op(o::DROP);
+        self.get(t); self.op(o::I64_BITS); self.op(0x42); sleb(&mut self.c, v as i64); self.call(rid!("eq_s"));
+        self.end();
+        self.ff(t);
     }
     /// 副作用のない葉をもう一度読む
     fn val_again(&mut self, e: Eid) { self.val(e) }

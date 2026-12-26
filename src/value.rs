@@ -501,9 +501,33 @@ pub fn cmp_ci(a: Chars, b: Chars) -> std::cmp::Ordering {
     }
     lower(a).cmp(&lower(b))
 }
+/// 同じ長さの Latin-1 の列が、大文字小文字を無視して等しいか。8文字以上は16バイトずつ (端は重ねて) 比べる
+fn eq_latin(x: &[u8], y: &[u8]) -> bool {
+    let n = x.len();
+    if n < 8 { return x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q)) }
+    // Some(等しいか)。ASCII でない文字の食い違いは None
+    let same = |a: v128, b: v128| {
+        if !v128_any_true(v128_xor(a, b)) { return Some(true) }
+        let low = |v| v128_or(v, v128_and(u8x16_lt(u8x16_sub(v, u8x16_splat(b'A')), u8x16_splat(26)), u8x16_splat(32)));
+        if !v128_any_true(v128_xor(low(a), low(b))) { return Some(true) }
+        if u8x16_bitmask(v128_or(a, b)) != 0 { None } else { Some(false) }
+    };
+    let (p, q) = (x.as_ptr(), y.as_ptr());
+    let mut i = 0;
+    loop {
+        let r = unsafe {
+            if n < 16 { same(v128_load64_zero(p.add(i) as *const u64), v128_load64_zero(q.add(i) as *const u64)) }
+            else { same(v128_load(p.add(i) as *const v128), v128_load(q.add(i) as *const v128)) }
+        };
+        match r { Some(true) => {} Some(false) => return false, None => return x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q)) }
+        let w = if n < 16 { 8 } else { 16 };
+        if i + w >= n { return true }
+        i = (i + w).min(n - w);
+    }
+}
 pub fn eq_ci(a: Chars, b: Chars) -> bool {
     match (a, b) {
-        (L(x), L(y)) => x.len() == y.len() && (x == y || x.iter().zip(y).all(|(&p, &q)| p == q || lo8(p) == lo8(q))),
+        (L(x), L(y)) => x.len() == y.len() && eq_latin(x, y),
         (W(x), W(y)) if x == y => true,
         _ if simple(a) && simple(b) => a.len() == b.len() && (0..a.len()).all(|i| low_at(a, i) == low_at(b, i)),
         _ => lower(a) == lower(b),
