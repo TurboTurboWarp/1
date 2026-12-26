@@ -21,14 +21,19 @@ for (const name of await page.evaluate(() => Object.keys(cases))) {
     if (died) { died = false; await open(); }
 }
 if (!wanted.length || wanted.includes('fallback')) {
-    // LLVM が途中で諦めたとき: プロセスは落ちず、wasm のまま動く
-    process.env.TTW_FAIL = '1';
-    const b = await launchNative(), p = await b.newPage();
-    await p.goto(`${base}native-edge.html`); await p.waitForFunction('window.cases');
-    const r = await p.evaluate(() => fallback()).catch(e => `違い: ${e.message}`);
-    if (r.startsWith('違い')) bad++;
-    console.log(`${r.startsWith('違い') ? '×' : '○'} 機械語を作れない ${r}`);
-    await b.close();
+    // LLVM が途中で諦めたとき: プロセスは落ちず、直接 → V8 用の生成物から → V8 のまま、の順に落ちる
+    const only = process.env.TTW_VIA;
+    delete process.env.TTW_VIA;
+    for (const [way, name] of [['ir', '直接は作れない'], ['1', '機械語を作れない']]) {
+        process.env.TTW_FAIL = way;
+        const b = await launchNative(), p = await b.newPage();
+        await p.goto(`${base}native-edge.html`); await p.waitForFunction('window.cases');
+        const r = await p.evaluate(w => fallback(w === 'ir'), way).catch(e => `違い: ${e.message}`);
+        if (r.startsWith('違い')) bad++;
+        console.log(`${r.startsWith('違い') ? '×' : '○'} ${name} ${r}`);
+        await b.close();
+    }
+    delete process.env.TTW_FAIL; if (only) process.env.TTW_VIA = only;
 }
 console.log(bad ? `失敗 ${bad}件` : '全て通った');
 await browser.close(); close(); process.exit(bad ? 1 : 0);

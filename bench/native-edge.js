@@ -159,9 +159,9 @@ window.cases = {
         return steps(c, 2).length ? '違い: 例外' : value(c, 'g');
     }
 };
-/** 機械語を作れなかったとき (環境変数 TTW_FAIL を付けて起動する) */
-window.fallback = async () => {
-    const json = project(busy), c = await start(NativeCore, json);
-    if (c.native || !c.nativeError) return '違い: 作れてしまった';
-    return await same(json, 10, {wait: true, ticks: true}) || c.nativeError;
+/** 機械語を作れなかったとき (環境変数 TTW_FAIL を付けて起動する)。half: 直接作るのだけができないとき */
+window.fallback = async half => {
+    const json = project(busy), c = await start(NativeCore, json), s = c.nativeStats;
+    if (half ? !c.native || s.direct || !s.why : c.native || !c.nativeError) return `違い: ${c.native} ${c.nativeError} ${JSON.stringify(s)}`;
+    return await same(json, 10, {wait: true, ticks: true}) || (half ? s.why : c.nativeError);
 };

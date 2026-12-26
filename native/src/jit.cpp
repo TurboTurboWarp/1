@@ -108,7 +108,7 @@ struct Source {
     std::function<void(Module &, const std::vector<uint32_t> &)> fill;
     /// 関数テーブルに入れるもの: 番号 → 記号
     std::vector<std::pair<uint32_t, std::string>> table;
-    size_t least = 3000;
+    size_t least = 3000; bool direct = false;
 };
 /// 作品の wasm から
 Source from_wasm(std::shared_ptr<wasm::Module> w) {
@@ -135,7 +135,7 @@ Source from_wasm(std::shared_ptr<wasm::Module> w) {
 /// Ir から直接
 Source from_ir(std::shared_ptr<Prog> p) {
     Source s;
-    s.least = 300;
+    s.least = 300; s.direct = true;
     auto fs = std::make_shared<std::vector<uint32_t>>(p->needed);
     for (uint32_t i = 0; i < p->preds.size(); i++) fs->push_back(p->funcs.size() + i);
     for (auto f : *fs) { s.weight.push_back(p->plans[f].weight + 5); if (f >= p->funcs.size() || p->funcs[f].yields) s.table.emplace_back(p->table + f, p->symbol(f)); }
@@ -178,7 +178,7 @@ static void compile(Build::Work &self, const Source &src, int level, int jobs) {
                     src.fill(m, parts[order[k]]);
                     if (getenv("TTW_VERIFY") && verifyModule(m, &errs())) throw std::runtime_error("IR が正しくない");
                     if (auto *d = getenv("TTW_DUMP_IR")) { std::error_code ec; raw_fd_ostream o(std::string(d) + "/" + std::to_string(k) + ".ll", ec); m.print(o, nullptr); }
-                    if (getenv("TTW_FAIL")) report_fatal_error("試し");
+                    if (auto *f = getenv("TTW_FAIL"); f && (src.direct || strcmp(f, "ir"))) report_fatal_error("試し");
                     optimize(m, *tm, level);
                     if (cancel) return;
                     emit(m, *tm, objs[order[k]]);
