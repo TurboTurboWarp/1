@@ -2,6 +2,7 @@
 import {unzip} from '../web/sb3.js';
 import {Player} from '../web/player.js';
 import {warmUp} from '../web/warmup.js';
+import {NativeCore} from '../web/native.js';
 
 const RealDate = Date, realNow = () => performance.now();
 let FRAME = 1000 / 30;
@@ -161,15 +162,15 @@ window.runReference = async (id, {frames, budget, verify, shot, recorder}) => {
     return {...res, compile, parse, names, skins};
 };
 
-window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse, recorder}) => {
+window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse, recorder, native}) => {
     const files = await load(id);
     const canvas = document.getElementById('c');
     const module = await WebAssembly.compileStreaming(fetch(new URL('../dist/ttw.wasm', import.meta.url)));
     if (warm) await warmUp(module);
     now = EPOCH;
     const tlog = [], plog = [];
-    const p = await Player.load(module, files, canvas, {audio: false, rehearse, host: {
-        js_now: () => now, js_elapsed: elapsed, js_debug: (at, n) => { if (at) { if (!shot) return; const [x, y, , k, r, g, b, v] = p.core.text(at, n).split(',').slice(-8).map(Number); tlog.push(k * 1e13 + (x + 300 | 0) * 1e10 + (y + 300 | 0) * 1e7 + r * 65536 * 2 / 10 + g * 256 + b + (v ? .5 : 0)); } else if (plog.length < 2e6) plog.push(n); }, js_trace: n => { if (plog.length < 2e6) plog.push(n); },
+    const p = await Player.load(module, files, canvas, {audio: false, rehearse, Core: native && NativeCore, host: {
+        native, js_now: () => now, js_elapsed: elapsed, js_debug: (at, n) => { if (at) { if (!shot) return; const [x, y, , k, r, g, b, v] = p.core.text(at, n).split(',').slice(-8).map(Number); tlog.push(k * 1e13 + (x + 300 | 0) * 1e10 + (y + 300 | 0) * 1e7 + r * 65536 * 2 / 10 + g * 256 + b + (v ? .5 : 0)); } else if (plog.length < 2e6) plog.push(n); }, js_trace: n => { if (plog.length < 2e6) plog.push(n); },
         js_date: k => { const d = new VDate(); return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getDay() + 1, d.getHours(), d.getMinutes(), d.getSeconds()][k]; }
     }});
     recorder?.start(p);
@@ -199,6 +200,6 @@ window.runTtw = async (id, {frames, budget, verify, shot, warm, rehearse, record
     if (shot) { p.renderer.invalidate(); p.draw(); res.shot = canvas.toDataURL(); }
     res.tlog = tlog.slice(0, 3000000);
     if (shot) res.plog = plog.join();
-    return {...res, hits: rt.memo_hits(), memo: p.core.text(rt.memo_report()), rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, error: p.error && String(p.error.stack || p.error).slice(0, 500)};
+    return {...res, hits: rt.memo_hits(), memo: p.core.text(rt.memo_report()), rehearsed, skins: p.renderer.skins.map(s => [s.w, s.h, Math.fround(s.cx), Math.fround(s.cy)]), compile: p.core.times.codegen + p.core.times.engine, times2: p.core.times, native: native && (p.core.native || p.core.nativeError), error: p.error && String(p.error.stack || p.error).slice(0, 500)};
 };
 window.ready = true;

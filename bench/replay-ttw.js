@@ -1,6 +1,7 @@
 // FastWarp の計測台 (engine/tools/conform/replay-page.js) に ttw をつなぐ。
 // 時間の計り方・時計・乱数・入力の順番・状態のハッシュは、全てあちらのものをそのまま使う
 import {Player} from '../web/player.js';
+import {NativeCore} from '../web/native.js';
 import {Renderer} from '../web/render.js';
 
 // ペン画面へ描く命令 (WebGL) の時間。あちらの計測台は、FastWarp のペンの描画をスクリプトの時間に入れない
@@ -30,7 +31,7 @@ const seeded = s => {
 };
 
 window.ref = {
-    async load (id, {rehearse = 0} = {}) {
+    async load (id, {rehearse = 0, native} = {}) {
         const at = `/corpus/${id}/`, json = new Uint8Array(await (await fetch(at + 'project.json')).arrayBuffer());
         const files = new Map([['project.json', json]]), names = new Set();
         for (const t of JSON.parse(new TextDecoder().decode(json)).targets) for (const a of [...t.costumes, ...t.sounds]) names.add(a.md5ext || `${a.assetId}.${a.dataFormat}`);
@@ -38,8 +39,8 @@ window.ref = {
         const rest = [...names];
         await Promise.all(Array.from({length: 64}, async () => { for (let n; n = rest.pop();) { const r = await fetch(`${at}assets/${n}`); if (r.ok) files.set(n, new Uint8Array(await r.arrayBuffer())); } }));
         const module = await WebAssembly.compileStreaming(fetch('/ttw/dist/ttw.wasm'));
-        const p = this.player = await Player.load(module, files, document.querySelector('canvas'), {audio: false, rehearse, host: {
-            js_now: () => Date.now()
+        const p = this.player = await Player.load(module, files, document.querySelector('canvas'), {audio: false, rehearse, Core: native && NativeCore, host: {
+            native, js_now: () => Date.now()
         }});
         await p.rehearsal;
         return {};

@@ -4,14 +4,19 @@
 // --verify: 毎回状態を比較 (時間は参考値)。省略時: 時間だけ測る。
 // --base ファイル: TurboWarp の時間は前の計測結果から取り、ttw だけを測る。--out 名前: 結果の保存先 (bench/out/名前.json)。--every n: n 件おきに選ぶ。
 // --keep: 検証で TurboWarp 側の結果を bench/out/ref/ に残し、次からはそれと比べる。
+// --native: デスクトップ用の native 版を、Electron の contextIsolation の画面で動かす (TurboWarp も同じ画面で動く)。--level 0〜3: 最適化の段。
+// --electron: web 版を Electron で動かす (native と同じ V8・同じ字形で比べるとき)。--part i/n: n 等分した i 番目だけ (native は窓が1つなので、並べるにはこれで分ける)。
 import fs from 'node:fs';
-import {arg, ids as projectIds, launch, serve, titles} from './common.mjs';
+import {arg, ids as projectIds, launch as launchWeb, launchNative, serve, titles} from './common.mjs';
 
 const verify = arg('verify', false), shot = arg('shot', false), frames = arg('frames', 120), budget = arg('budget', 15000), jobs = arg('jobs', 1), warm = arg('warm', false), rehearse = arg('rehearse', 0), base0 = arg('base', ''), every = arg('every', 1), keep = arg('keep', false), name = arg('out', verify ? 'verify' : 'time');
-const ids = projectIds().filter((_, i) => i % every === 0);
+const [part, parts] = arg('part', '0/1').split('/').map(Number), ids = projectIds().filter((_, i) => i % every === 0).filter((_, i) => i % parts === part);
 const known = base0 ? new Map(JSON.parse(fs.readFileSync(base0)).map(x => [x.id, x])) : null;
 const {base, close} = await serve();
 
+const native = arg('native', false) && {ticks: true, wait: true, level: arg('level', 1)}, electron = native || arg('electron', false), launch = electron ? launchNative : launchWeb;
+// Electron の画面は1つなので、並べるときは窓ごと増やす
+if (electron && jobs > 1) throw new Error('Electron では --jobs は使えない。--part i/n で分ける');
 let browser = await launch();
 // この作品は60フレーム台で TurboWarp の1フレームが数分になる
 const LIMIT = {1236379243: 60};
@@ -45,11 +50,11 @@ const run = async (fn, id, opt) => {
 };
 
 const reference = async id => {
-    const opt = {frames: Math.min(frames, LIMIT[id] || frames), budget, verify, shot}, f = `bench/out/ref/${id}-${opt.frames}-${budget}.json`;
+    const opt = {frames: Math.min(frames, LIMIT[id] || frames), budget, verify, shot}, dir = electron ? 'bench/out/ref-electron' : 'bench/out/ref', f = `${dir}/${id}-${opt.frames}-${budget}.json`;
     if (!keep || !verify || shot) return run('runReference', id, opt);
     if (fs.existsSync(f)) return JSON.parse(fs.readFileSync(f));
     const a = await run('runReference', id, opt);
-    if (!a.error) { fs.mkdirSync('bench/out/ref', {recursive: true}); fs.writeFileSync(f, JSON.stringify(a)); }
+    if (!a.error) { fs.mkdirSync(dir, {recursive: true}); fs.writeFileSync(f, JSON.stringify(a)); }
     return a;
 };
 
@@ -68,7 +73,8 @@ const compare = (a, b, names) => {
             for (const k in vars) if (!/^uid\d+$/.test(k)) if (!w[k] || vars[k][0] !== w[k][0]) d.push(`${n}:${names[k] || k} TW=${vars[k][1]} ttw=${w[k]?.[1]}`);
         });
         if (x.trace !== y.trace) d.push('ペン列');
-        const q = a.rounds.findIndex((r, i) => r !== b.rounds[i]);
+        // native は時計を自分で数えるので、周回数はここからは見えない
+        const q = native ? -1 : a.rounds.findIndex((r, i) => r !== b.rounds[i]);
         if (d.length) return `${q >= 0 ? `周回f${q + 1}:${a.rounds[q]}/${b.rounds[q]} ` : ''}${pre}f${f}: ${d.length}件 ${d.slice(0, 4).join(' / ')}`;
     }
     return pre || null;
@@ -81,8 +87,9 @@ await Promise.all(Array.from({length: jobs}, async () => {
         const id = queue.shift();
         const k = known?.get(id);
         const a = k ? {frames: k.frames, total: k.tw, compile: k.twCompile, parse: k.twParse, error: k.refError} : await reference(id);
-        const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot, warm, rehearse});
-        const r = {id, title: titles[id], ttwTimes: b.times, frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, rehearsed: b.rehearsed, hits: b.hits, error: b.error, refError: a.error, logs: b.logs};
+        const b = await run('runTtw', id, {frames: a.frames || frames, budget: 60000, verify, shot, warm, rehearse, native});
+        const r = {id, title: titles[id], ttwTimes: b.times, frames: a.frames, tw: a.total, ttw: b.total, twCompile: a.compile, twParse: a.parse, ttwCompile: b.compile, times2: b.times2, native: b.native, rehearsed: b.rehearsed, hits: b.hits, error: b.error, refError: a.error, logs: b.logs};
+        if (native && !b.error && b.native !== true) r.error = `native で動いていない: ${b.native}`;
         if (!a.error && !b.error && verify) r.diff = compare(a, b, a.names);
         if (shot) for (const [n, x] of [['tw', a], ['ttw', b]]) if (x.shot) fs.writeFileSync(`bench/out/${id}-${n}.png`, Buffer.from(x.shot.split(',')[1], 'base64'));
         if (a.pen && b.pen) {
@@ -108,3 +115,4 @@ fs.writeFileSync(`bench/out/${name}.json`, JSON.stringify(results, null, 1));
 if (verify) console.log(`一致 ${results.filter(r => !r.error && !r.refError && !r.diff).length} / 差異 ${results.filter(r => r.diff).length} / エラー ${results.filter(r => r.error).length} / 比較不能 ${results.filter(r => r.refError).length}`);
 await browser.close();
 close();
+if (electron) process.exit();
