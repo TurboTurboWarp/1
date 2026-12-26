@@ -12,6 +12,23 @@ pub struct List {
 
 fn lay(n: usize) -> Layout { unsafe { Layout::from_size_align_unchecked(n * 8, 8) } }
 
+/// p から n 個を1つ後ろへずらす。memory.copy は呼び出しが重いので、少なければ自分で動かす
+unsafe fn up(p: *mut V, n: usize) {
+    use std::arch::wasm32::*;
+    if n > 48 { return std::ptr::copy(p, p.add(1), n) }
+    let mut i = n;
+    while i >= 2 { i -= 2; let x = v128_load(p.add(i) as *const v128); v128_store(p.add(i + 1) as *mut v128, x) }
+    if i > 0 { *p.add(1) = *p }
+}
+/// p から n 個を1つ前へずらす
+unsafe fn down(p: *mut V, n: usize) {
+    use std::arch::wasm32::*;
+    if n > 48 { return std::ptr::copy(p, p.sub(1), n) }
+    let mut i = 0;
+    while i + 2 <= n { let x = v128_load(p.add(i) as *const v128); v128_store(p.add(i).sub(1) as *mut v128, x); i += 2 }
+    if i < n { *p.add(i).sub(1) = *p.add(i) }
+}
+
 impl List {
     pub const EMPTY: List = List { ptr: 8, len: 0, cap: 0, base: 8 };
     pub fn from_vec(v: Vec<V>) -> List {
@@ -56,26 +73,44 @@ impl List {
         unsafe { *((self.ptr as *mut V).add(self.len as usize)) = v }
         self.len += 1;
     }
+    /// 前後のうち、短い側をずらす
     pub fn insert(&mut self, i: usize, v: V) {
-        if i == 0 && self.ptr > self.base {
+        let n = self.len as usize;
+        if i <= n / 2 && (self.ptr > self.base || n >= 32 && self.front_room()) {
             self.ptr -= 8; self.cap += 1; self.len += 1;
-            self.items_mut()[0] = v;
-            return;
+            unsafe { down((self.ptr as *mut V).add(1), i) }
+        } else {
+            self.push(v);
+            unsafe { up((self.ptr as *mut V).add(i), n - i) }
         }
-        self.push(v);
-        let s = self.items_mut();
-        let n = s.len();
-        s.copy_within(i..n - 1, i + 1);
-        s[i] = v;
+        unsafe { *(self.ptr as *mut V).add(i) = v }
     }
     pub fn remove(&mut self, i: usize) {
-        if i == 0 {
+        let n = self.len as usize;
+        if i <= n / 2 {
+            unsafe { up(self.ptr as *mut V, i) }
             self.ptr += 8; self.cap -= 1; self.len -= 1;
             if self.len == 0 { self.cap += (self.ptr - self.base) / 8; self.ptr = self.base }
             return;
         }
-        self.items_mut().copy_within(i + 1.., i);
+        unsafe { down((self.ptr as *mut V).add(i + 1), n - i - 1) }
         self.len -= 1;
+    }
+    /// 先頭の側に空きを作る。前の方への挿入が続くとき、毎回全体をずらさずに済む
+    #[cold]
+    fn front_room(&mut self) -> bool {
+        let n = self.len as usize;
+        let room = n / 2;
+        let cap = room + n + n / 4;
+        unsafe {
+            let p = alloc(lay(cap)) as u32;
+            if p == 0 { return false }
+            std::ptr::copy_nonoverlapping(self.ptr as *const V, (p as *mut V).add(room), n);
+            let t = self.total();
+            if t > 0 { dealloc(self.base as *mut u8, lay(t)) }
+            self.base = p; self.ptr = p + room as u32 * 8; self.cap = (cap - room) as u32;
+        }
+        true
     }
     /// listIndex: 0 始まりの添字
     pub fn index(&self, i: V, len: u32) -> Option<usize> {
@@ -85,6 +120,7 @@ impl List {
             match view(i, &mut t) {
                 Chars::L(b"last") => return if len > 0 { Some(len as usize - 1) } else { None },
                 Chars::L(b"random") | Chars::L(b"any") => {
+                    crate::memo::taint();
                     return if len > 0 { Some((crate::rt::random() * len as f64) as usize) } else { None }
                 }
                 _ => {}

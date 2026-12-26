@@ -482,7 +482,10 @@ impl G<'_, '_> {
     fn fstore(&mut self, off: u32) { self.mem(0x39, 3, off) }
     fn iload(&mut self, off: u32) { self.mem(0x28, 2, off) }
     fn istore(&mut self, off: u32) { self.mem(0x36, 2, off) }
-    fn call(&mut self, r: u32) { self.u(0x10, r) }
+    fn call(&mut self, r: u32) {
+        self.u(0x10, r);
+        if self.memo.any && crate::memo::impure(r) { let at = &raw const crate::memo::TAINT as u32; self.ic(0); self.ic(1); self.istore(at) }
+    }
     fn trunc(&mut self) { self.op(0xFC); self.op(2) }
     fn open(&mut self, op: u8, ty: u8) { self.op(op); self.op(ty); self.depth += 1 }
     fn end(&mut self) { self.op(o::END); self.depth -= 1 }
@@ -1448,7 +1451,7 @@ impl G<'_, '_> {
             self.flush(Some(p));
             for (i, &l) in ls.iter().enumerate() { self.ic(0); self.get(l); let at = self.env.args + 8 * i as u32; self.fstore(at) }
             let r = self.li();
-            self.ic(id as i32); self.call(rid!("memo_begin")); self.tee(r);
+            self.memo_begin(id); self.tee(r);
             self.ic(1); self.op(o::I_NE);
             self.open(o::IF, VOID);
             self.get_target();
@@ -1530,12 +1533,20 @@ impl G<'_, '_> {
             for c in stmt_blocks(s) { self.lists_in(c, w) }
         }
     }
+    /// クローンが動かしているときは再利用しない
+    fn memo_begin(&mut self, id: u32) {
+        let t = self.ir.funcs[self.f].target as usize;
+        let own = self.ir.targets[t].cloneable;
+        if own { self.get_target(); let at = self.env.targets[t]; self.ic(at as i32); self.op(0x46); self.open(o::IF, I32) }
+        self.ic(id as i32); self.call(rid!("memo_begin"));
+        if own { self.op(o::ELSE); self.ic(0); self.end() }
+    }
     /// ループを1つ、前回と同じ入力なら結果を書き戻して済ませる
     fn memo_loop(&mut self, i: u32, s: S) {
         let (id, params) = self.memo.loops[&i].clone();
         for (k, &p) in params.iter().enumerate() { self.ic(0); self.param(p); let at = self.env.args + 8 * k as u32; self.fstore(at) }
         let r = self.li();
-        self.ic(id as i32); self.call(rid!("memo_begin")); self.tee(r);
+        self.memo_begin(id); self.tee(r);
         self.ic(1); self.op(o::I_NE);
         self.branch(|g| {
             g.touch_lists(i, s);
@@ -2030,7 +2041,7 @@ pub fn generate(ir: &Ir, an: &Analysis, env: &Env, table: u32) -> Output {
     let mut text: Vec<u8> = Vec::with_capacity(1 << 16);
     leb(&mut code, (nf + npred) as u32);
     let mut slots = vec![0; nf];
-    let memo = crate::memo::choose(ir, an.has_random, &an.sy, &env.targets);
+    let memo = crate::memo::choose(ir, &an.sy, &env.targets);
     let mut g = G {
         ir, env, an, f: 0, c: Vec::with_capacity(4096), locals: Vec::new(), base: 0, free_f: Vec::new(), free_i: Vec::new(), saved: Vec::new(), prom: Vec::new(), depth: 0,
         coro: false, ss: u32::MAX, seg_starts: Vec::new(), labels: Vec::new(), fix_br: Vec::new(), fix_const: Vec::new(), st: 0, nslots: 0, cont: Vec::new(), table,
