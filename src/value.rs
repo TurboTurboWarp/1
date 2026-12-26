@@ -474,8 +474,23 @@ fn lo16(c: u16) -> Option<u16> {
         0..=0xFF => Some(lo8(c as u8) as u16),
         // 記号・かな・漢字・ハングルなど、大文字と小文字の区別が無いもの
         0x2000..=0x20FF | 0x2200..=0x23FF | 0x2500..=0x2BFF | 0x2E80..=0xA63F | 0xAC00..=0xD7FF | 0xE000..=0xFAFF => Some(c),
-        _ => None,
+        // 前後の文字で決まるもの (語末の Σ)、2文字になるもの (İ)、2つで1文字のもの
+        0x130 | 0x3A3 | 0xD800..=0xDFFF => None,
+        _ => Some(lo_page(c)),
     }
+}
+/// 大文字と小文字の区別が無い文字か (lo16 で変わらないだけでなく、変えるとこれになる文字も無い)
+fn caseless(c: u16) -> bool { matches!(c, 0x2000..=0x20FF | 0x2200..=0x23FF | 0x2500..=0x2BFF | 0x2E80..=0xA63F | 0xAC00..=0xD7FF | 0xE000..=0xFAFF) }
+/// 小文字の表。256文字ずつ、初めて使うときに作る
+static mut LOW: [Option<Box<[u16; 256]>>; 256] = [const { None }; 256];
+#[inline(never)]
+fn lo_page(c: u16) -> u16 {
+    let p = unsafe { &mut (*(&raw mut LOW))[c as usize >> 8] };
+    p.get_or_insert_with(|| Box::new(std::array::from_fn(|i| {
+        let c = c & 0xFF00 | i as u16;
+        let mut l = char::from_u32(c as u32).into_iter().flat_map(|c| c.to_lowercase());
+        match (l.next(), l.next()) { (Some(a), None) if (a as u32) < 0x10000 => a as u32 as u16, _ => c }
+    })))[c as usize & 255]
 }
 fn simple(c: Chars) -> bool { match c { L(_) => true, W(s) => s.iter().all(|&c| lo16(c).is_some()) } }
 /// 小文字にした i 番目。simple なものにだけ使う
@@ -545,7 +560,7 @@ pub fn same(a: V, b: V) -> bool {
 #[inline(always)]
 fn has_char(a: V, b: V) -> Option<bool> {
     let c = if tag(b) == T_INL { if (b >> 8) as u8 != 0 { return None } lo8(b as u8) as u16 }
-        else if tag(b) == T_HEAP { unsafe { let o = ptr_of(b); if (*o).len != 1 || (*o).kind != WIDE { return None } let c = *(data(o) as *const u16); if lo16(c) != Some(c) { return None } c } }
+        else if tag(b) == T_HEAP { unsafe { let o = ptr_of(b); if (*o).len != 1 || (*o).kind != WIDE { return None } let c = *(data(o) as *const u16); if !caseless(c) { return None } c } }
         else { return None };
     if tag(a) == T_INL {
         let mut x = a & 0xFFFF_FFFF_FFFF;
