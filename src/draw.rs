@@ -10,12 +10,17 @@ pub struct Skin {
     pub iw: i32, pub ih: i32, pub px: u32,
     /// 描画リストに入れたことのある解像度 (mip の指数) の集合
     shown: u32,
+    /// 絵を読み込むたびに変わる番号 / 形を変える効果がないときの凸包と、それを求めたときの番号
+    pub ver: u32, hull: Hull, hull_ver: u32,
+    /// 中身のある画素の範囲 [左, 右, 上, 下] と、それを求めたときの番号
+    ink: [i32; 4], ink_ver: u32,
 }
+pub type Hull = std::rc::Rc<Vec<(f64, f64)>>;
 impl Skin {
     /// 使われる解像度を覚える (当たり判定用の絵は、これまでの最大の解像度で読む)
     #[inline]
     pub fn need(&mut self, k: f64) { if self.svg { self.want = most(self.want, k) } }
-    pub fn empty() -> Skin { Skin { w: 0.0, h: 0.0, cx: 0.0, cy: 0.0, svg: false, max_scale: 1.0, cur_scale: 0.0, want: 0.0, iw: 0, ih: 0, px: 0, shown: 0 } }
+    pub fn empty() -> Skin { Skin { w: 0.0, h: 0.0, cx: 0.0, cy: 0.0, svg: false, max_scale: 1.0, cur_scale: 0.0, want: 0.0, iw: 0, ih: 0, px: 0, shown: 0, ver: 0, hull: Hull::default(), hull_ver: 0, ink: [0; 4], ink_ver: 0 } }
     /// この解像度で描画リストに入るのは初めてか
     pub fn first(&mut self, mip: f64) -> bool {
         if !self.svg { return false }
@@ -40,10 +45,10 @@ pub struct Draw {
     pub ext: [f64; 4], // pos からの相対 AABB [左,右,下,上] (近似。フェンスの早期判定用)
     pub ext_ok: bool,
     pub rot: (f64, f32, f32), // 直前の向きと cos, sin
-    pub hull: Vec<(f64, f64)>, pub hull_dirty: bool,
+    pub hull: Hull, pub hull_dirty: bool,
 }
 impl Draw {
-    pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, moved: true, inv_dirty: true, off: [0.0; 2], half: [0.0; 2], plain: false, mip: 0.0, big: 0.0, ext: [0.0; 4], ext_ok: false, rot: (f64::NAN, 0.0, 0.0), hull: Vec::new(), hull_dirty: true } }
+    pub fn new() -> Draw { Draw { pos: [0.0; 2], dir: 90.0, scale: [100.0; 2], m: [0.0; 6], inv: [0.0; 6], dirty: true, moved: true, inv_dirty: true, off: [0.0; 2], half: [0.0; 2], plain: false, mip: 0.0, big: 0.0, ext: [0.0; 4], ext_ok: false, rot: (f64::NAN, 0.0, 0.0), hull: Hull::default(), hull_dirty: true } }
     pub fn changed(&mut self) { self.dirty = true; self.inv_dirty = true }
     pub fn reshaped(&mut self) { self.changed(); self.ext_ok = false }
 }
@@ -58,8 +63,6 @@ pub struct Rect { pub l: f64, pub r: f64, pub b: f64, pub t: f64 }
 impl Rect {
     pub fn snap(self) -> Rect { Rect { l: self.l.floor(), r: self.r.ceil(), b: self.b.floor(), t: self.t.ceil() } }
     pub fn hits(&self, o: &Rect) -> bool { self.l <= o.r && o.l <= self.r && self.t >= o.b && o.t >= self.b }
-    pub fn and(self, o: Rect) -> Rect { Rect { l: self.l.max(o.l), r: self.r.min(o.r), b: self.b.max(o.b), t: self.t.min(o.t) } }
-    pub fn or(self, o: Rect) -> Rect { Rect { l: self.l.min(o.l), r: self.r.max(o.r), b: self.b.min(o.b), t: self.t.max(o.t) } }
     /// 画面内に切り詰める (フェンス無効なら画面外の判定も許す)
     pub fn clamp_stage(self) -> Rect {
         let c = &rt().cfg;
@@ -184,7 +187,7 @@ fn warp_point(e: &[f64; 7], bits: u32, s: &Skin, p: &mut [f32; 2]) {
 }
 
 /// 当たり判定に使う一つの描画対象
-pub struct Item { d: *mut Draw, s: *mut Skin, e: [f64; 7], bits: u32, nearest: bool, pre: bool }
+pub struct Item { m: [f64; 6], s: *mut Skin, e: [f64; 7], bits: u32, nearest: bool, pre: bool }
 
 pub fn load_silhouette(id: u32, s: &mut Skin) {
     if s.want == 0.0 { s.want = 1.0 }
@@ -195,7 +198,9 @@ pub fn load_silhouette(id: u32, s: &mut Skin) {
         s.px = js_load_skin(id, s.want, dim.as_mut_ptr() as u32);
         s.iw = dim[0] as i32; s.ih = dim[1] as i32;
     }
+    s.ver += 1;
     s.cur_scale = s.want;
+    disturb_all();
 }
 
 pub fn skin_id(t: &Target) -> u32 { rt().sprites[t.sprite as usize].costumes[t.costume as usize].skin }
@@ -207,14 +212,14 @@ pub fn prepare(t: &mut Target) -> Item {
     s.need(t.draw.mip);
     load_silhouette(id, s);
     let near = !s.svg || (bits & 30 == 0 && t.draw.plain);
-    Item { d: &mut t.draw, s, e: t.effects, bits, nearest: near, pre: false }
+    Item { m: t.draw.inv.map(|x| x as f64), s, e: t.effects, bits, nearest: near, pre: false }
 }
 /// 描くときの解像度を覚える。先に place で位置を合わせておく
 pub fn note_drawn(t: &mut Target) { let s = skin_of(t); transform(&mut t.draw, s); s.need(t.draw.mip) }
 
 impl Item {
     fn local(&self, x: f64, y: f64) -> [f32; 2] {
-        let m = unsafe { (*self.d).inv }.map(|x| x as f64);
+        let m = &self.m;
         let mut p = [(0.5 - (x * m[0] + y * m[2] + m[4])) as f32, ((x * m[1] + y * m[3] + m[5]) + 0.5) as f32];
         for q in &mut p { if (*q as f64).abs() < 1e-6 { *q = 0.0 } }
         if self.bits != 0 && p.iter().all(|&q| q >= 0.0 && q < 1.0) { warp_point(&self.e, self.bits, unsafe { &*self.s }, &mut p) }
@@ -240,7 +245,12 @@ impl Item {
         let ix = ((p[0] as f64 * (s.iw - 1) as f64).floor() as i32).min(s.iw - 1).max(0);
         let iy = ((p[1] as f64 * (s.ih - 1) as f64).floor() as i32).min(s.ih - 1).max(0);
         let c = unsafe { *((s.px + ((iy * s.iw + ix) * 4) as u32) as *const [u8; 4]) };
-        if self.pre { return c }
+        if self.pre || c[3] == 255 && self.bits & mask == 0 { return c }
+        if c[3] == 0 { return [0; 4] }
+        self.tint(c, mask)
+    }
+    /// 絵の画素 → 効果をかけた、不透明度を掛けた後の色
+    fn tint(&self, c: [u8; 4], mask: u32) -> [u8; 4] {
         let a = c[3] as f64 / 255.0;
         let mut c = [u8c(c[0] as f64 * a), u8c(c[1] as f64 * a), u8c(c[2] as f64 * a), c[3]];
         let bits = self.bits & mask;
@@ -308,10 +318,14 @@ fn hull_rect(t: &mut Target, slice: Option<f64>) -> Rect {
 }
 pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
     if t.draw.hull_dirty || t.draw.hull.is_empty() {
-        t.draw.hull.clear();
+        disturb(t);
+        t.draw.hull = Hull::default();
         let s = skin_of(t);
         if t.visible != 0 && s.w > 0.0 && s.h > 0.0 {
             let it = prepare(t);
+            // 形を変える効果がなければ、凸包は絵だけで決まる
+            let own = it.bits & 30 == 0;
+            if own && s.hull_ver == s.ver && s.ver != 0 { t.draw.hull = s.hull.clone() } else {
             let probe = |x: f64, y: f64| {
                 let mut p = [(x / s.w) as f32, (y / s.h) as f32];
                 warp_point(&it.e, it.bits, s, &mut p);
@@ -331,7 +345,9 @@ pub fn exact_bounds(t: &mut Target, bubble: bool) -> Rect {
                 right.push(q);
             }
             left.extend(right.into_iter().rev());
-            t.draw.hull = left;
+            t.draw.hull = Hull::new(left);
+            if own { s.hull = t.draw.hull.clone(); s.hull_ver = s.ver }
+            }
         }
         t.draw.hull_dirty = false;
     }
@@ -356,46 +372,241 @@ pub fn touching_point(t: &mut Target, x: f64, y: f64) -> bool {
     if !fast_bounds(t).snap().hits(&Rect { l: x, r: x, b: y, t: y }) { return false }
     prepare(t).touch(x, y)
 }
+
+/// 範囲内の画素ごとの、絵の中での位置。傾いていなければ、横は x だけ、縦は y だけで決まる
+struct Grid { flat: bool, tx: Vec<i32>, ty: Vec<i32> }
+/// 絵の外
+const OUT: i32 = i32::MIN;
+impl Item {
+    /// 絵の中での位置から画素の番号へ。color: 色を読むとき (範囲外の扱いが違う)
+    #[inline(always)]
+    fn texel(q: f32, n: i32, color: bool) -> i32 {
+        if color { if q < 0.0 || q > 1.0 { OUT } else { ((q as f64 * (n - 1) as f64).floor() as i32).min(n - 1).max(0) } }
+        else { (q as f64 * (n - 1) as f64).floor() as i32 }
+    }
+    #[inline(always)]
+    fn u(&self, x: f64, y: f64) -> f32 { let m = &self.m; let q = (0.5 - (x * m[0] + y * m[2] + m[4])) as f32; if (q as f64).abs() < 1e-6 { 0.0 } else { q } }
+    #[inline(always)]
+    fn v(&self, x: f64, y: f64) -> f32 { let m = &self.m; let q = ((x * m[1] + y * m[3] + m[5]) + 0.5) as f32; if (q as f64).abs() < 1e-6 { 0.0 } else { q } }
+    /// 位置から画素への式はどの段も単調なので、範囲の両端で同じなら、その間でもずっと同じ
+    fn grid(&self, a: &Rect, color: bool) -> Grid {
+        let mut g = Grid { flat: false, tx: Vec::new(), ty: Vec::new() };
+        if self.bits & 30 != 0 { return g }
+        let (nx, ny) = ((a.r - a.l) as i32 + 1, (a.t - a.b) as i32 + 1);
+        if nx <= 0 || ny <= 0 || nx > 4096 || ny > 4096 || !(self.m[2].abs() < 1e-6 && self.m[1].abs() < 1e-6) { return g }
+        let s = unsafe { &*self.s };
+        g.tx.reserve(nx as usize); g.ty.reserve(ny as usize);
+        for i in 0..nx {
+            let x = a.l + i as f64;
+            let (p, q) = (Self::texel(self.u(x, a.b), s.iw, color), Self::texel(self.u(x, a.t), s.iw, color));
+            if p != q { return g }
+            g.tx.push(p);
+        }
+        for i in 0..ny {
+            let y = a.b + i as f64;
+            let (p, q) = (Self::texel(self.v(a.l, y), s.ih, color), Self::texel(self.v(a.r, y), s.ih, color));
+            if p != q { return g }
+            g.ty.push(p);
+        }
+        g.flat = true;
+        g
+    }
+    /// 触れ得る画素を必ず含む、画面での範囲
+    fn reach(&self, d: &Draw) -> Rect {
+        const ALL: Rect = Rect { l: f64::NEG_INFINITY, r: f64::INFINITY, b: f64::NEG_INFINITY, t: f64::INFINITY };
+        let s = unsafe { &mut *self.s };
+        if self.bits & 30 != 0 || s.px == 0 || s.iw < 2 || s.ih < 2 { return ALL }
+        if s.ink_ver != s.ver || s.ver == 0 {
+            let (mut l, mut r, mut t, mut b) = (s.iw, -1, s.ih, -1);
+            let px = unsafe { std::slice::from_raw_parts(s.px as *const [u8; 4], (s.iw * s.ih) as usize) };
+            for (y, row) in px.chunks_exact(s.iw as usize).enumerate() {
+                let Some(i) = row.iter().position(|p| p[3] > 0) else { continue };
+                let j = row.iter().rposition(|p| p[3] > 0).unwrap();
+                l = l.min(i as i32); r = r.max(j as i32); t = t.min(y as i32); b = y as i32;
+            }
+            s.ink = [l, r, t, b]; s.ink_ver = s.ver;
+        }
+        let [l, r, t, b] = s.ink;
+        if r < 0 { return Rect { l: 0.0, r: -1.0, b: 0.0, t: -1.0 } }
+        // 絵の中での位置 (0〜1)。隣の画素まで見るので広めに取る
+        let k = |i: i32, n: i32| i as f64 / (n - 1) as f64;
+        let (u0, u1, v0, v1) = (k(l - 2, s.iw), k(r + 2, s.iw), k(t - 2, s.ih), k(b + 2, s.ih));
+        let m = d.m.map(|x| x as f64);
+        let mut o = Rect { l: f64::INFINITY, r: f64::NEG_INFINITY, b: f64::INFINITY, t: f64::NEG_INFINITY };
+        for (u, v) in [(u0, v0), (u0, v1), (u1, v0), (u1, v1)] {
+            let (p, q) = (0.5 - u, v - 0.5);
+            let (x, y) = (p * m[0] + q * m[2] + m[4], p * m[1] + q * m[3] + m[5]);
+            o.l = least(x, o.l); o.r = most(x, o.r); o.b = least(y, o.b); o.t = most(y, o.t);
+        }
+        let o = Rect { l: o.l.floor() - 1.0, r: o.r.ceil() + 1.0, b: o.b.floor() - 1.0, t: o.t.ceil() + 1.0 };
+        // 大きさが 0 に近いなど、逆算が当てにならないもの
+        if o.l == o.l && o.r == o.r && o.b == o.b && o.t == o.t && self.m.iter().all(|x| x.is_finite() && x.abs() < 1e6) { o } else { ALL }
+    }
+    #[inline(always)]
+    fn touch_at(&self, x: i32, y: i32) -> bool { self.alpha(x, y) || (!self.nearest && (self.alpha(x + 1, y) || self.alpha(x, y + 1) || self.alpha(x + 1, y + 1))) }
+    /// その画素に触れるか。(i, j) は範囲の左下から数えた番号
+    #[inline(always)]
+    fn hit(&self, g: &Grid, i: usize, j: usize, x: f64, y: f64) -> bool { if g.flat { unsafe { self.touch_at(*g.tx.get_unchecked(i), *g.ty.get_unchecked(j)) } } else { self.touch(x, y) } }
+    #[inline(always)]
+    fn color_at(&self, g: &Grid, i: usize, j: usize, x: f64, y: f64, mask: u32) -> [u8; 4] {
+        if !g.flat { return self.color(x, y, mask) }
+        let (ix, iy) = unsafe { (*g.tx.get_unchecked(i), *g.ty.get_unchecked(j)) };
+        let s = unsafe { &*self.s };
+        if ix == OUT || iy == OUT || s.px == 0 { return [0; 4] }
+        let c = unsafe { *((s.px + ((iy * s.iw + ix) * 4) as u32) as *const [u8; 4]) };
+        if self.pre || c[3] == 255 && self.bits & mask == 0 { return c }
+        if c[3] == 0 { return [0; 4] }
+        self.tint(c, mask)
+    }
+}
+
+/// 当たり判定の結果の控え。判定に使うもの (位置・絵・効果・ペン画面) が全て前と同じなら、答えも同じ
+struct Asked { key: Vec<u64>, hit: bool }
+static mut ASKED: Vec<Asked> = Vec::new();
+static mut KEY: Vec<u64> = Vec::new();
+/// これより狭い範囲は、控えや前計算を使わずにそのまま調べる方が速い
+const SMALL: f64 = 64.0;
+fn note(k: &mut Vec<u64>, it: &Item) {
+    let s = unsafe { &*it.s };
+    k.push(it.s as usize as u64 | (it.nearest as u64) << 32 | (it.bits as u64) << 40);
+    k.push(s.ver as u64 | (s.px as u64) << 32);
+    k.extend(it.m.iter().map(|x| x.to_bits()));
+    if it.bits != 0 { k.extend(it.e.iter().map(|x| x.to_bits())) }
+}
+fn note_rect(k: &mut Vec<u64>, r: &Rect) { k.extend([r.l, r.r, r.b, r.t].map(f64::to_bits)) }
+/// 控えにあればその答え。なければ f で求めて控える
+fn ask(k: &mut Vec<u64>, f: impl FnOnce() -> bool) -> bool {
+    let h = k.iter().fold(0u64, |h, &x| (h.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95));
+    let all = unsafe { &mut *(&raw mut ASKED) };
+    if all.is_empty() { all.resize_with(256, || Asked { key: Vec::new(), hit: false }) }
+    let e = &mut all[(h >> 56) as usize];
+    if e.key == *k { return e.hit }
+    let hit = f();
+    e.key.clone_from(k);
+    e.hit = hit;
+    hit
+}
+
+/// 相手の範囲と効果だけを先に確かめる。TurboWarp と同じく、見えていれば判定用の絵は読んでおく
+fn ready(o: &mut Target) {
+    let (id, s) = (skin_id(o), skin_of(o));
+    transform(place(o), s);
+    s.need(o.draw.mip);
+    load_silhouette(id, s);
+}
+/// 調べる相手1つ。snap: 画面での範囲
+struct Seen { rect: Rect, it: Item, who: *mut Target }
+type Found = Vec<*mut Seen>;
+static mut FOUND: Found = Vec::new();
+/// 範囲 b に掛かる相手を選び、調べる範囲を返す
+#[inline(always)]
+fn select(b: &Rect, s: &mut Seen, area: &mut Option<Rect>, found: &mut Found) {
+    if !b.hits(&s.rect) { return }
+    let i = Rect { l: most(b.l, s.rect.l), r: least(b.r, s.rect.r), b: most(b.b, s.rect.b), t: least(b.t, s.rect.t) };
+    *area = Some(match *area { None => i, Some(a) => Rect { l: least(a.l, i.l), r: most(a.r, i.r), b: least(a.b, i.b), t: most(a.t, i.t) } });
+    found.push(s);
+}
+/// 触れ得る所だけに狭める
+fn narrow(a: Rect, o: &Rect) -> Rect { Rect { l: most(a.l, o.l), r: least(a.r, o.r), b: most(a.b, o.b), t: least(a.t, o.t) } }
+fn count(a: &Rect) -> f64 { (a.r - a.l + 1.0) * (a.t - a.b + 1.0) }
+
 pub fn touching_sprites(t: &mut Target, others: &[*mut Target]) -> bool {
     if t.visible == 0 { return false }
     let Some(b) = touching_bounds(t) else { return false };
     let me = t as *mut Target;
     let mut area: Option<Rect> = None;
-    let mut items = Vec::new();
+    static mut ITEMS: Vec<Seen> = Vec::new();
+    let (items, found) = unsafe { (&mut *(&raw mut ITEMS), &mut *(&raw mut FOUND)) };
+    items.clear(); found.clear();
+    items.reserve(others.len());
     for &o in others.iter().rev() {
         let o = unsafe { &mut *o };
         if o as *mut Target == me || o.visible == 0 { continue }
-        let it = prepare(o);
-        let r = fast_bounds(o).snap();
-        if b.hits(&r) { let i = b.and(r); area = Some(area.map_or(i, |a| a.or(i))); items.push(it) }
+        ready(o);
+        let rect = fast_bounds(o).snap();
+        if b.hits(&rect) { items.push(Seen { rect, it: prepare(o), who: o }); select(&b, items.last_mut().unwrap(), &mut area, found) }
     }
     let Some(a) = area else { return false };
     let it = prepare(t);
-    let mut x = a.l;
-    while x <= a.r {
+    if count(&a) <= SMALL {
         let mut y = a.b;
         while y <= a.t {
-            if it.touch(x, y) && items.iter().any(|o| o.touch(x, y)) { return true }
+            let mut x = a.l;
+            while x <= a.r { if it.touch(x, y) && items.iter().any(|o| o.it.touch(x, y)) { return true } x += 1.0 }
             y += 1.0;
         }
-        x += 1.0;
+        return false
     }
-    false
+    let own = it.reach(&t.draw);
+    let k = unsafe { &mut *(&raw mut KEY) };
+    k.clear(); k.push(1);
+    note(k, &it); note_rect(k, &a);
+    for i in items.iter() { note(k, &i.it) }
+    ask(k, || items.iter().any(|o| {
+        // どちらかの絵の外なら、必ず触れない
+        let a = narrow(narrow(a, &own), &o.it.reach(unsafe { &(*o.who).draw }));
+        if !(a.l <= a.r && a.b <= a.t) { return false }
+        let (g, h) = (it.grid(&a, false), o.it.grid(&a, false));
+        let (nx, ny) = ((a.r - a.l) as usize + 1, (a.t - a.b) as usize + 1);
+        (0..ny).any(|j| { let y = a.b + j as f64; (0..nx).any(|i| { let x = a.l + i as f64; it.hit(&g, i, j, x, y) && o.it.hit(&h, i, j, x, y) }) })
+    }))
 }
-pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool {
-    let Some(b) = touching_bounds(t) else { return false };
-    let me = t as *mut Target;
+
+/// 本人以外の見えているもの。続けて動いて調べるのは同じスプライトのことが多いので、ほかが変わるまで使い回す
+struct Scene { items: Vec<Seen>, stage: Option<Seen>, pen: Option<Seen> }
+static mut SCENE: Scene = Scene { items: Vec::new(), stage: None, pen: None };
+/// SCENE が誰から見たものか (0: 作り直す)
+static mut SCENE_OF: usize = 0;
+/// t の見た目か位置が変わる
+#[inline(always)]
+pub fn disturb(t: *const Target) { unsafe { if SCENE_OF != t as usize { SCENE_OF = 0 } } }
+pub fn disturb_all() { unsafe { SCENE_OF = 0 } }
+#[inline(never)]
+fn look(sc: &mut Scene, me: *mut Target) {
     let r = rt();
-    let mut items = Vec::new();
-    let mut area: Option<Rect> = None;
-    let mut add = |rect: Rect, it: Item| { let rect = rect.snap(); if b.hits(&rect) { let i = b.and(rect); area = Some(area.map_or(i, |a| a.or(i))); items.push(it) } };
+    // 絵を読み直すと SCENE_OF は 0 に戻るので、印は最後に付ける
+    sc.items.clear();
     for &d in r.draw_order.iter().rev() {
         if d & 1 == 1 { continue }
         let o = unsafe { &mut *(d as *mut Target) };
         if o as *mut Target == me || o.visible == 0 { continue }
-        let it = prepare(o);
-        add(fast_bounds(o), it);
+        ready(o);
+        let rect = fast_bounds(o).snap();
+        sc.items.push(Seen { rect, it: prepare(o), who: o });
     }
+    let stage = unsafe { &mut *r.stage };
+    sc.stage = if stage as *mut Target != me { ready(stage); Some(Seen { rect: fast_bounds(stage).snap(), it: prepare(stage), who: stage }) } else { None };
+    inverse(&mut r.pen_draw, &r.pen_skin);
+    sc.pen = Some(Seen { rect: Rect { l: -r.cfg.hw, r: r.cfg.hw, b: -r.cfg.hh, t: r.cfg.hh }.snap(), it: Item { m: r.pen_draw.inv.map(|x| x as f64), s: &mut r.pen_skin, e: [0.0; 7], bits: 0, nearest: true, pre: true }, who: std::ptr::null_mut() });
+    unsafe { SCENE_OF = me as usize }
+}
+#[inline(always)]
+fn alike(a: [u8; 3], b: [u8; 3]) -> bool { a[0] & 0xF8 == b[0] & 0xF8 && a[1] & 0xF8 == b[1] & 0xF8 && a[2] & 0xF0 == b[2] & 0xF0 }
+/// 重なりの上から順に色を混ぜる
+#[inline(always)]
+fn mixed(n: usize, color: impl Fn(usize) -> [u8; 4]) -> [u8; 3] {
+    let mut out = [0u8; 3];
+    let mut blend = 1.0;
+    for i in 0..n {
+        let q = color(i);
+        if q == [0; 4] { continue }
+        if q[3] == 255 && blend == 1.0 && out == [0; 3] { return [q[0], q[1], q[2]] }
+        for i in 0..3 { out[i] = u8c(out[i] as f64 + q[i] as f64 * blend) }
+        blend *= 1.0 - q[3] as f64 / 255.0;
+        if blend == 0.0 { break }
+    }
+    if blend != 0.0 { for i in 0..3 { out[i] = u8c(out[i] as f64 + 255.0 * blend) } }
+    out
+}
+pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool {
+    let Some(b) = touching_bounds(t) else { return false };
+    let r = rt();
+    let (sc, found) = unsafe { (&mut *(&raw mut SCENE), &mut *(&raw mut FOUND)) };
+    if unsafe { SCENE_OF } != t as *mut Target as usize { look(sc, t) }
+    let mut area: Option<Rect> = None;
+    found.clear();
+    for s in sc.items.iter_mut() { select(&b, s, &mut area, found) }
+    let mut ink = 0;
     if r.flags.pen_used {
         if r.flags.pen_dirty {
             r.pen.flush();
@@ -403,39 +614,49 @@ pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool
             if r.pen_read != Some(r.pen.version) { unsafe { js_pen_read(r.pen_skin.px) } r.pen_read = Some(r.pen.version) }
             r.flags.pen_dirty = false; r.pen.rest();
         }
-        inverse(&mut r.pen_draw, &r.pen_skin);
-        add(Rect { l: -r.cfg.hw, r: r.cfg.hw, b: -r.cfg.hh, t: r.cfg.hh }, Item { d: &mut r.pen_draw, s: &mut r.pen_skin, e: [0.0; 7], bits: 0, nearest: true, pre: true });
+        ink = 1 + r.pen_read.unwrap_or(0) as u64;
+        select(&b, sc.pen.as_mut().unwrap(), &mut area, found);
     }
-    let stage = unsafe { &mut *r.stage };
-    if stage as *mut Target != me { let it = prepare(stage); add(fast_bounds(stage), it) }
-    let matches = |a: [u8; 3], b: [u8; 3]| a[0] & 0xF8 == b[0] & 0xF8 && a[1] & 0xF8 == b[1] & 0xF8 && a[2] & 0xF0 == b[2] & 0xF0;
-    let a = if matches(c, [255; 3]) { b } else { match area { Some(a) => a, None => return false } };
+    if let Some(s) = &mut sc.stage { select(&b, s, &mut area, found) }
+    let a = if alike(c, [255; 3]) { b } else { match area { Some(a) => a, None => return false } };
     let it = prepare(t);
-    let mut y = a.b;
-    while y <= a.t {
-        let mut x = a.l;
-        while x <= a.r {
-            let hit = match mask {
-                Some(m) => { let q = it.color(x, y, !64); q[3] > 0 && (0..3).all(|i| q[i] & 0xFC == m[i] & 0xFC) }
-                None => it.touch(x, y),
-            };
-            if hit {
-                let mut out = [0u8; 3];
-                let mut blend = 1.0;
-                for o in &items {
-                    if blend == 0.0 { break }
-                    let q = o.color(x, y, !0);
-                    for i in 0..3 { out[i] = u8c(out[i] as f64 + q[i] as f64 * blend) }
-                    blend *= 1.0 - q[3] as f64 / 255.0;
-                }
-                for i in 0..3 { out[i] = u8c(out[i] as f64 + 255.0 * blend) }
-                if matches(out, c) { return true }
+    let items: &[&mut Seen] = unsafe { std::mem::transmute(&found[..]) };
+    let own = |q: [u8; 4], m: [u8; 3]| q[3] > 0 && (0..3).all(|i| q[i] & 0xFC == m[i] & 0xFC);
+    if count(&a) <= SMALL {
+        let mut y = a.b;
+        while y <= a.t {
+            let mut x = a.l;
+            while x <= a.r {
+                if match mask { Some(m) => own(it.color(x, y, !64), m), None => it.touch(x, y) } && alike(mixed(items.len(), |n| items[n].it.color(x, y, !0)), c) { return true }
+                x += 1.0;
             }
-            x += 1.0;
+            y += 1.0;
         }
-        y += 1.0;
+        return false
     }
-    false
+    let k = unsafe { &mut *(&raw mut KEY) };
+    k.clear();
+    let pack = |c: [u8; 3]| (c[0] as u64) << 16 | (c[1] as u64) << 8 | c[2] as u64;
+    k.push(2 | pack(c) << 8 | mask.map_or(0, |m| 1 << 63 | pack(m) << 32)); k.push(ink);
+    note(k, &it); note_rect(k, &a);
+    for i in items { note(k, &i.it) }
+    ask(k, || {
+        // 自分の絵の外では、必ず触れない
+        let a = narrow(a, &it.reach(&t.draw));
+        if !(a.l <= a.r && a.b <= a.t) { return false }
+        let g = it.grid(&a, mask.is_some());
+        let gs: Vec<Grid> = items.iter().map(|o| o.it.grid(&a, true)).collect();
+        let (nx, ny) = ((a.r - a.l) as usize + 1, (a.t - a.b) as usize + 1);
+        for j in 0..ny {
+            let y = a.b + j as f64;
+            for i in 0..nx {
+                let x = a.l + i as f64;
+                let hit = match mask { Some(m) => own(it.color_at(&g, i, j, x, y, !64), m), None => it.hit(&g, i, j, x, y) };
+                if hit && alike(mixed(items.len(), |n| items[n].it.color_at(&gs[n], i, j, x, y, !0)), c) { return true }
+            }
+        }
+        false
+    })
 }
 
 /// フェンス処理

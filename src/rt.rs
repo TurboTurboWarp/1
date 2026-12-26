@@ -343,6 +343,7 @@ pub extern "C" fn push(_table: u32, func: u32) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn step() {
+    disturb_all();
     let r = rt();
     unsafe { SHADOW_PTR = &raw const SHADOW as u32 }
     let now = unsafe { js_now() };
@@ -441,6 +442,7 @@ fn dispose(t: *mut Target) {
     stop_for(t, None);
     r.exec.retain(|&x| x != t);
     r.draw_order.retain(|&x| x != t as usize);
+    disturb_all();
     if unsafe { (*t).visible != 0 } { r.flags.redraw = true }
     r.sprites[unsafe { (*t).sprite } as usize].clones.retain(|&x| x != t);
     r.dead.push(t);
@@ -490,6 +492,7 @@ extern "C" fn clone(t: u32, v: V) {
     r.targets.push(p);
     r.exec.push(p);
     r.draw_order.push(p as usize);
+    disturb_all();
     // コピー元のすぐ後ろへ
     if let Some(i) = r.draw_order.iter().position(|&x| x == src as usize) { r.draw_order.pop(); r.draw_order.insert(i, p as usize) }
     let pos = r.exec.iter().position(|&x| x == src).map_or(-1, |i| i as i64);
@@ -511,6 +514,7 @@ fn move_draw(t: *mut Target, d: f64, rel: bool) {
     if rel && d == 0.0 { return }
     let Some(i) = r.draw_order.iter().position(|&x| x == t as usize) else { return };
     r.draw_order.remove(i);
+    disturb_all();
     let n = (if rel { i as f64 + d } else { d }).max(0.0).min(r.draw_order.len() as f64);
     r.draw_order.insert(n as usize, t as usize);
 }
@@ -990,6 +994,7 @@ fn set_xy(t: &mut Target, x: f64, y: f64) {
     // 線を引けば更新要求も立つ
     if t.pen.down { r.pen.line(&t.pen, t.xy(), to) } else if t.visible != 0 { r.flags.redraw = true }
     unsafe { v128_store(&mut t.x as *mut f64 as *mut v128, to) }
+    disturb(t);
 }
 #[inline(never)]
 fn set_xy_odd(t: &mut Target, x: f64, y: f64) {
@@ -1013,6 +1018,7 @@ pub fn take_flags() -> (bool, bool) { let r = rt(); let f = (r.flags.redraw, r.f
 pub fn add_flags(redraw: bool, pen: bool) { let r = rt(); r.flags.redraw |= redraw; if pen { r.flags.pen_used = true; r.flags.pen_dirty = true; r.flags.pen_touched = true } }
 /// 位置・向き・大きさなどを直接書き換えた後、描画用の値を作り直す
 pub fn rederive(t: &mut Target) {
+    disturb(t);
     t.draw.hull_dirty = true;
     update_scale(t);
     t.draw.reshaped();
@@ -1020,10 +1026,11 @@ pub fn rederive(t: &mut Target) {
 fn update_scale(t: &mut Target) {
     let (d, sx) = match t.style { 0 => (t.dir, t.size), 1 => (90.0, if t.dir < 0.0 { -t.size } else { t.size }), _ => (90.0, t.size) };
     let s = [sx as f32, t.size as f32];
-    if t.draw.dir != d || t.draw.scale != s { t.draw.dir = d; t.draw.scale = s; t.draw.reshaped() }
+    if t.draw.dir != d || t.draw.scale != s { t.draw.dir = d; t.draw.scale = s; t.draw.reshaped(); disturb(t) }
 }
-fn visual(t: &mut Target) { if t.visible != 0 { rt().flags.redraw = true; if t.talking { place_bubble(t) } } }
+fn visual(t: &mut Target) { disturb(t); if t.visible != 0 { rt().flags.redraw = true; if t.talking { place_bubble(t) } } }
 pub fn update_all(t: &mut Target) {
+    disturb(t);
     t.draw.hull_dirty = true;
     update_scale(t);
     t.draw.reshaped();
@@ -1035,7 +1042,7 @@ fn costume(t: &mut Target, i: f64) {
     if !i.is_finite() { i = 0.0 }
     let n = rt().sprites[t.sprite as usize].costumes.len();
     let c = wrap(i, 0.0, n as f64 - 1.0) as i32;
-    if c != t.costume { t.costume = c; t.draw.hull_dirty = true; t.draw.reshaped() }
+    if c != t.costume { t.costume = c; t.draw.hull_dirty = true; t.draw.reshaped(); disturb(t) }
     visual(t);
 }
 fn is_white(v: V) -> bool { let s = to_string(v); s.chars().all(|c| c.is_whitespace() || c == '\u{feff}') }
@@ -1158,7 +1165,7 @@ ex! {
     set_visible(t: T, on: i32) {
         let t = tg(t);
         if t.stage { return }
-        if t.visible != on as u32 { t.visible = on as u32; t.draw.hull_dirty = true }
+        if t.visible != on as u32 { t.visible = on as u32; t.draw.hull_dirty = true; disturb(t) }
         if on != 0 { rt().flags.redraw = true }
         if t.visible != 0 && t.bubble.text != EMPTY { show_bubble(t) } else { hide_bubble(t) }
     }
@@ -1475,5 +1482,6 @@ extern "C" fn seed(a: u32, b: u32, c: u32, d: u32) { rt().rng = [a, b, c, d]; if
 #[no_mangle]
 extern "C" fn set_skin(id: u32, w: f64, h: f64, cx: f64, cy: f64, svg: u32, max: f64) {
     let s = &mut rt().skins[id as usize];
+    disturb_all();
     s.w = w; s.h = h; s.cx = cx as f32; s.cy = cy as f32; s.svg = svg != 0; s.max_scale = max;
 }
