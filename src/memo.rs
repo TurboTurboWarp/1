@@ -242,7 +242,7 @@ pub fn choose(ir: &Ir, sy: &[bool], targets: &[u32]) -> Plan {
             stamps: marks.iter().map(|m| Stamp { of: word(m.0), on: word(m.1) }).collect(),
             target: targets[target as usize], nparams, key, out, attr: d.attr, input: d.input,
             others: d.others.iter().map(|&t| targets[t as usize]).collect(),
-            recs: Vec::new(), old: None, on: false, hits: 0, frame: 0, nth: 0, last: 0, again: false, miss: 0, room: 0, credit: 0.0, name, why: [0; 10], us: 0.0, cost: 0.0,
+            recs: Vec::new(), old: None, on: false, hits: 0, frame: 0, nth: 0, last: 0, again: false, miss: 0, dear: 1.0, room: 0, credit: 0.0, name, why: [0; 10], us: 0.0, cost: 0.0,
         });
         ms.len() as u32 - 1
     };
@@ -371,8 +371,8 @@ pub struct Memo {
     frame: u32, nth: u32, last: u32, room: usize,
     /// 前の呼び出しは、順番の違う控えに当たった
     again: bool,
-    /// 借りがあるまま、続けて外れた回数
-    miss: u32,
+    /// 続けて外れた回数と、控えの値段の倍率。当たらないまま控え直すたびに倍になり、当たれば戻る
+    miss: u32, dear: f64,
     /// 控えるのに使ってよい時間の残り (µs)。本体が動くたびに、その 2% ずつ増える
     credit: f64,
     /// 調査用: 手続きの番号と、当たらなかった理由の回数 (入力, 引数, 自分の状態, 他の状態, 変数, 割に合わない, 使えない)
@@ -595,13 +595,16 @@ fn begin(m: &mut Memo, id: u32) -> i32 {
     if m.again { order.swap(0, 1) }
     m.again = false;
     m.old = None;
+    // 比べて外れるだけでもかかる手間 (µs)
+    let mut tried = 0.0;
     for (n, i) in order.into_iter().enumerate() {
         if n == 1 && i == order[0] { break }
         let Some(Some(r)) = m.recs.get(i) else { continue };
+        tried += 0.03;
         let Some(k) = r.differs(m, args, t, input) else {
             m.last = i as u32;
             m.again = i != slot;
-            m.hits += 1; m.miss = 0;
+            m.hits += 1; m.miss = 0; m.dear = (m.dear * 0.25).max(1.0);
             if unsafe { !CHECK } { replay(m, i, t); return 1 }
             for (c, x) in m.key.iter().zip(r.key.spans(&m.key)) {
                 if let Err((id, _, Some(w))) = x { unsafe { if !same_words(&r.key.words[w], list(*c).items()) {
@@ -623,16 +626,20 @@ fn begin(m: &mut Memo, id: u32) -> i32 {
         m.why[7] = bad;
     }
     let room = if m.us == 0.0 { 1 << 17 } else { (m.us * 1000.0) as usize + 512 };
-    // 比べて外れるだけでも手間はかかる
-    m.credit = (m.credit + m.us.max(0.05) * 0.02 - 0.03).min(m.cost.max(1.0) * 50.0);
+    // 控えてよいかは、外れた手間を引く前の残りで決める (引いた後で決めると、軽い手続きは二度と控えられない)
+    m.credit += m.us.max(0.05) * 0.02;
+    let poor = m.credit < 0.0;
+    m.credit -= tried;
+    m.miss += 1;
     // 検査で当たったときは、必ず控え直して比べる
-    if m.old.is_none() && (m.credit < 0.0 || m.nth >= SLOTS || m.room > ROOM && slot >= m.recs.len()) {
-        m.miss += 1;
-        if m.credit < 0.0 && m.miss > 16 { m.recs.clear(); m.room = 0 }
+    if m.old.is_none() && (poor || m.nth >= SLOTS || m.room > ROOM && slot >= m.recs.len()) {
+        if poor && m.miss > 16 { m.recs.clear(); m.room = 0 }
         else if m.nth < SLOTS { if let Some(r) = m.recs.get_mut(slot) { m.room -= r.take().map_or(0, |r| r.size()); } }
         return 0
     }
     let Some(marks) = m.stamps.iter().map(|s| s.marks().map(|x| (unsafe { list(s.on) }.len, x, Vec::new()))).collect::<Option<Vec<_>>>() else { m.why[8] += 1; m.credit = -m.us.max(0.5) * 0.5; return 0 };
+    // どの控えにも当たる機会があったのに、当たっていない
+    if m.miss as usize > 2 * m.recs.len() + 2 { m.miss = 0; m.dear = (m.dear * 2.0).min(64.0) }
     while m.recs.len() <= slot { m.recs.push(None) }
     let mut rec = m.recs[slot].take().inspect(|r| m.room -= r.size()).unwrap_or_default();
     rec.key.take(&m.key, room);
@@ -673,7 +680,7 @@ extern "C" fn memo_end(id: u32) {
         m.why[9] += 1; m.old = None;
         // 控え始めてから諦めるまでにも手間はかかっている
         let least = 0.3 + (m.key.len() + m.out.len()) as f64 * 0.002;
-        m.credit -= (m.cost.max(least) + m.us * 0.01) * 2.0;
+        m.credit -= (m.cost.max(least) + m.us * 0.01) * 2.0 * m.dear;
         let (redraw, used) = rt::take_flags();
         rt::add_flags(redraw || o.redraw, used || o.used);
         return
@@ -703,8 +710,8 @@ extern "C" fn memo_end(id: u32) {
     let words = (m.key.len() + m.out.len()) as f64 + r.pen.data.len() as f64 / 4.0 + r.marks.iter().map(|k| k.0 as f64 / 4.0 + k.2.len() as f64).sum::<f64>();
     let words = words + r.key.words.len() as f64 + r.out.words.len() as f64;
     m.cost = words * 0.001 + 0.3;
-    if m.cost > m.us.max(us) + 0.5 { m.why[5] += 1; m.credit -= m.cost.min(m.us * 5.0 + 0.5); return }
-    m.credit -= m.cost;
+    if m.cost > m.us.max(us) + 0.5 { m.why[5] += 1; m.credit -= m.cost.min(m.us * 5.0 + 0.5) * m.dear; return }
+    m.credit -= m.cost * m.dear;
     m.room += o.rec.size();
     m.recs[o.slot] = Some(o.rec);
     m.last = o.slot as u32;
