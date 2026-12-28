@@ -77,7 +77,7 @@ export class Player {
                 const s = this.audio.createBufferSource(), g = this.audio.createGain(), q = this.audio.createStereoPanner();
                 s.buffer = buf; s.connect(g).connect(q).connect(this.audio.destination);
                 const h = {s, g, q, target, id};
-                for (const o of this.playing) if (o.id === id && o.target === target) o.s.stop();
+                for (const o of this.playing) if (o.id === id) o.s.stop();
                 this.playing.add(h);
                 s.onended = () => this.playing.delete(h);
                 this.tune(h, volume, pitch, pan);
@@ -85,7 +85,8 @@ export class Player {
                 return buf.duration / s.playbackRate.value;
             },
             js_sound: (cmd, target, volume, pitch, pan) => {
-                for (const h of this.playing) if (!cmd) h.s.stop(); else if (h.target === target) this.tune(h, volume, pitch, pan);
+                // cmd 0: 全て止める / 1: 音量などを変える / 2: volume 番の音だけ止める
+                for (const h of this.playing) if (!cmd) h.s.stop(); else if (h.target !== target) continue; else if (cmd === 1) this.tune(h, volume, pitch, pan); else if (h.id === volume) h.s.stop();
             },
             js_note: (kind, n, secs, volume) => {
                 if (!this.audio) return;

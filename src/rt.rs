@@ -34,6 +34,9 @@ extern "C" {
 
 pub struct Costume { pub key: V, pub name: String, pub skin: u32 }
 pub struct Sound { pub key: V, pub id: u32 }
+/// 鳴っている音。同じスプライトの音はクローンと共有で、1つの音は一度に1つしか鳴らない (until: 終わる時刻、wait: 終わるまで鳴らしたか)
+#[derive(Clone, Copy)]
+pub struct Play { target: u32, until: f64, rate: f64, wait: bool }
 pub struct Script { pub func: u32, pub kind: HatKind, pub msg: u32, pub pred: u32, pub edge: u32 }
 pub struct Sprite {
     pub name: String, pub costumes: Vec<Costume>, pub sounds: Vec<Sound>, pub scripts: Vec<Script>,
@@ -125,6 +128,7 @@ pub struct Rt {
     /// 当たり判定用のポインタ位置。最初の移動までは画面左上
     point: Option<(f64, f64)>, tempo: f64, usage: u32,
     ask: Vec<(V, Th, *mut Target, bool)>,
+    plays: Vec<Play>,
     pub flags: Flags, pub pen_skin: Skin, pub pen_draw: Draw, pub pen: crate::pen::Out,
     /// 当たり判定用に読み出してあるペン画面の版
     pub pen_read: Option<u32>,
@@ -213,7 +217,7 @@ pub fn init() {
             targets: Vec::new(), exec: Vec::new(), stage: std::ptr::null_mut(), sprites: Vec::new(), skins: Vec::new(), draw_order: Vec::new(),
             threads: Rc::new(RefCell::new(Vec::new())), active: None, dead: Vec::new(), slots: Vec::new(), table: 0, msgs: Vec::new(), vars: Vec::new(),
             over: false, turbo: false, msecs: 0.0, timer: 0.0, clones: 0, counter: 0.0, stuck: 0, next_id: 1,
-            answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), point: None, tempo: 60.0, usage: 0, ask: Vec::new(),
+            answer: EMPTY, username: EMPTY, last_key: EMPTY, keys: Vec::new(), mouse: (0.0, 0.0, false), point: None, tempo: 60.0, usage: 0, ask: Vec::new(), plays: Vec::new(),
             flags: Flags::default(), pen_skin, pen_draw: Draw::new(), pen: crate::pen::Out::new(), pen_read: None, cfg: Cfg { hw: 240.0, hh: 180.0, fencing: true, misc: true, hq: false, clones: 300.0, fps: 30.0 }, hash: 0, trace: false, out: Vec::new(), rng: [1, 2, 3, 4], short: false, by_hand: false, passes: None, done: 0, looks: false, clicks: false,
         });
     }
@@ -330,6 +334,15 @@ fn stop_for(t: *mut Target, except: Option<&Th>) {
         let first = r.ask[0].2 == t;
         r.ask.retain(|a| a.2 != t);
         if first { say_raw(t, EMPTY, false); next_question() }
+    }
+    // 「終わるまで鳴らす」で鳴らしていた音も止める
+    let id = unsafe { (*t).id };
+    for i in 0..r.plays.len() {
+        let p = &mut r.plays[i];
+        if p.target != id || !p.wait { continue }
+        p.wait = false;
+        unsafe { js_sound(2, id, i as f64, 0.0, 0.0) }
+        sound_ends(i as u32, 0.0);
     }
 }
 
@@ -531,6 +544,7 @@ pub extern "C" fn stop_all() {
     for i in 0..r.targets.len() { hide_bubble(r.targets[i]); unsafe { (*r.targets[i]).bubble.text = EMPTY } }
     r.ask.clear();
     unsafe { js_ask(0, 0, 0); js_sound(0, 0, 0.0, 0.0, 0.0) }
+    r.plays.clear();
     let ts = r.targets.clone();
     let mut keep = Vec::new();
     for t in ts {
@@ -993,11 +1007,11 @@ ex! {
         if r.ask.len() == 1 { next_question() }
         1
     }
-    play(t: T, v: V) { play_sound(tg(t), v); }
+    play(t: T, v: V) { play_sound(tg(t), v, false); }
     play_wait(t: T, v: V) -> i32 {
-        let d = play_sound(tg(t), v);
-        if d <= 0.0 { return 0 }
-        promise(unsafe { js_now() } + d * 1000.0, 3)
+        let Some((id, until)) = play_sound(tg(t), v, true) else { return 0 };
+        cur().usage = id;
+        promise(until, 3)
     }
     set_volume(t: T, v: f64) -> i32 { let s = tg(t); let v = v.max(0.0).min(100.0); if s.volume.to_bits() != v.to_bits() { s.volume = v; unsafe { BUSY = 1 } sync_sound(s) } misc_wait() }
     change_volume(t: T, v: f64) -> i32 { let n = tg(t).volume + v; set_volume(t, n) }
@@ -1011,7 +1025,7 @@ ex! {
     clear_sound_effects(t: T) { let s = tg(t); s.pitch = 0.0; s.pan = 0.0; sync_sound(s) }
     stop_sounds() {
         unsafe { js_sound(0, 0, 0.0, 0.0, 0.0) }
-        for h in rt().threads.borrow().iter() { let t = th(h); if t.st == St::Promise && t.kind == 3 { t.deadline = 0.0 } }
+        for id in 0..rt().plays.len() { sound_ends(id as u32, 0.0) }
     }
     play_drum(n: f64, b: f64, warp: i32) -> i32 { note(0, n, b, warp != 0) }
     play_note(n: f64, b: f64, warp: i32) -> i32 { let b2 = b.max(0.0).min(100.0); if b2 == 0.0 { return 0 } note(1, n.max(0.0).min(130.0), b, warp != 0) }
@@ -1029,20 +1043,47 @@ fn glide_start(t: T, s: f64, to: (f64, f64), rand: bool, warp: bool) -> i32 {
     if s <= 0.0 { set_xy(tg(t), to.0, to.1); return 0 }
     poll_with(Wait::Glide { start: unsafe { js_now() }, dur: s, from: (tg(t).x, tg(t).y), to, rand }, warp)
 }
-fn play_sound(s: &mut Target, v: V) -> f64 {
+/// 音 id の終わりが until に変わった。「終わるまで鳴らす」で待っているスクリプトにも伝える
+fn sound_ends(id: u32, until: f64) {
+    let r = rt();
+    if let Some(p) = r.plays.get_mut(id as usize) { p.until = until }
+    for h in r.threads.borrow().iter() { let t = th(h); if t.st == St::Promise && t.kind == 3 && t.usage == id { t.deadline = until } }
+}
+/// 鳴らした音の番号と、終わる時刻
+fn play_sound(s: &mut Target, v: V, wait: bool) -> Option<(u32, f64)> {
     let l = &rt().sprites[s.sprite as usize].sounds;
-    if l.is_empty() { return 0.0 }
+    if l.is_empty() { return None }
     let named = if is_str(v) { l.iter().position(|x| same(x.key, v)) } else { None };
     let i = match named {
         Some(i) => i,
         None => {
             let d: String = to_string(v).trim_start().chars().enumerate().take_while(|(i, c)| c.is_ascii_digit() || (*i == 0 && *c == '-')).map(|x| x.1).collect();
-            match d.parse::<f64>() { Ok(k) => (k - 1.0).rem_euclid(l.len() as f64) as usize, Err(_) => return 0.0 }
+            match d.parse::<f64>() { Ok(k) => (k - 1.0).rem_euclid(l.len() as f64) as usize, Err(_) => return None }
         }
     };
-    unsafe { js_play(l[i].id, s.id, s.volume, s.pitch, s.pan) }
+    let id = l[i].id;
+    let d = unsafe { js_play(id, s.id, s.volume, s.pitch, s.pan) };
+    if d <= 0.0 { return None }
+    // 同じ音を鳴らし直すと、前の音はそこで終わる
+    sound_ends(id, 0.0);
+    let (r, until) = (rt(), unsafe { js_now() } + d * 1000.0);
+    if r.plays.len() <= id as usize { r.plays.resize(id as usize + 1, Play { target: 0, until: 0.0, rate: 1.0, wait: false }) }
+    r.plays[id as usize] = Play { target: s.id, until, rate: sound_rate(s.pitch), wait };
+    Some((id, until))
 }
-fn sync_sound(s: &Target) { unsafe { js_sound(1, s.id, s.volume, s.pitch, s.pan) } }
+fn sound_rate(pitch: f64) -> f64 { (pitch / 120.0).exp2() }
+fn sync_sound(s: &Target) {
+    unsafe { js_sound(1, s.id, s.volume, s.pitch, s.pan) }
+    // 高さが変わると、残りの長さも変わる
+    let (now, rate) = (unsafe { js_now() }, sound_rate(s.pitch));
+    for id in 0..rt().plays.len() {
+        let p = &mut rt().plays[id];
+        if p.target != s.id || p.until <= now || p.rate == rate { continue }
+        let until = now + (p.until - now) * p.rate / rate;
+        p.rate = rate;
+        sound_ends(id as u32, until);
+    }
+}
 
 fn next_question() {
     let r = rt();
