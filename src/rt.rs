@@ -585,7 +585,9 @@ extern "C" fn clone(t: u32, v: V) {
     c.pen = unsafe { (*sp.clones[0]).pen.clone() };
     sp.clones.push(p);
     c.x = s.x; c.y = s.y; c.dir = s.dir; c.draggable = s.draggable; c.visible = s.visible; c.size = s.size; c.costume = s.costume; c.style = s.style;
-    c.effects = s.effects; c.edge = s.edge.clone(); c.volume = s.volume_for_clone(); c.pitch = 0.0;
+    c.effects = s.effects; c.edge = s.edge.clone(); c.volume = s.volume_for_clone();
+    // 音の効果は、ペンと同じく元のスプライトから引き継ぐ
+    (c.pitch, c.pan) = unsafe { ((*sp.clones[0]).pitch, (*sp.clones[0]).pan) };
     for &(off, list, _) in &sp.vars {
         unsafe {
             if list {
