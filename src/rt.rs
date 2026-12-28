@@ -102,7 +102,7 @@ pub enum St { Run, Promise, Yield, YieldTick, Done }
 pub enum Wait { None, Threads(Vec<Th>), Glide { start: f64, dur: f64, from: (f64, f64), to: (f64, f64), rand: bool }, Timer(f64) }
 pub struct Thread {
     pub target: *mut Target, pub func: u32, pub st: St, pub killed: bool, pub listed: bool,
-    pub stack: Vec<u64>, pub fp: usize, pub wait: Wait, pub deadline: f64, pub kind: u8, pub usage: u32,
+    pub stack: Vec<u64>, pub fp: usize, pub wait: Wait, pub spin: bool, pub deadline: f64, pub kind: u8, pub usage: u32,
 }
 impl Thread {
     /// 今の手続きの番号と、その中で次に動かす所
@@ -246,7 +246,7 @@ fn push_thread(t: *mut Target, func: u32) -> Th {
     let n = r.slots[func as usize] as usize;
     let mut stack = vec![0u64; n.max(8)];
     stack[0] = func as u64;
-    let h: Th = Rc::new(UnsafeCell::new(Thread { target: t, func, st: St::Run, killed: false, listed: true, stack, fp: 0, wait: Wait::None, deadline: 0.0, kind: 0, usage: 0 }));
+    let h: Th = Rc::new(UnsafeCell::new(Thread { target: t, func, st: St::Run, killed: false, listed: true, stack, fp: 0, wait: Wait::None, spin: false, deadline: 0.0, kind: 0, usage: 0 }));
     h
 }
 fn map_set(t: *mut Target, func: u32, h: &Th) {
@@ -933,49 +933,55 @@ fn msg_id(v: V) -> Option<u32> {
     let i = unsafe { (*(&raw mut MSG_MEMO)).get(v, || { let s = to_string(v).to_uppercase(); rt().msgs.iter().position(|m| *m == s).map_or(u32::MAX, |i| i as u32) }) };
     if i == u32::MAX { None } else { Some(i) }
 }
-fn poll_with(w: Wait) -> i32 { cur().wait = w; 1 }
+/// ワープ中 (spin) は、終わるか 500ms 経つまで、その場で待ち続ける
+fn poll_with(w: Wait, spin: bool) -> i32 { let c = cur(); c.wait = w; c.spin = spin; if spin { poll(c.target as u32) } else { 1 } }
 /// 音量などの設定は、制限ありなら次のステップまで待つ
 fn misc_wait() -> i32 { if rt().cfg.misc { promise(0.0, 0) } else { rt().flags.redraw = true; 0 } }
 fn promise(deadline: f64, kind: u8) -> i32 { let c = cur(); c.st = St::Promise; c.deadline = deadline; c.kind = kind; 1 }
+fn poll_once(t: T) -> i32 {
+    let c = cur();
+    let r = match &c.wait {
+        Wait::None => 0,
+        Wait::Threads(l) => wait_threads(l),
+        Wait::Timer(e) => (unsafe { js_now() } < *e) as i32,
+        &Wait::Glide { start, dur, from, to, rand } => {
+            if rand { random(); random(); }
+            let e = unsafe { js_now() } - start;
+            if e < dur * 1000.0 {
+                let k = e / (dur * 1000.0);
+                set_xy(tg(t), from.0 + k * (to.0 - from.0), from.1 + k * (to.1 - from.1));
+                1
+            } else { set_xy(tg(t), to.0, to.1); 0 }
+        }
+    };
+    if r == 0 || !matches!(c.wait, Wait::Threads(_)) { unsafe { BUSY = 1 } }
+    if r == 0 { c.wait = Wait::None }
+    r
+}
 ex! {
     poll(t: T) -> i32 {
-        let c = cur();
-        let r = match &c.wait {
-            Wait::None => 0,
-            Wait::Threads(l) => wait_threads(l),
-            Wait::Timer(e) => (unsafe { js_now() } < *e) as i32,
-            &Wait::Glide { start, dur, from, to, rand } => {
-                if rand { random(); random(); }
-                let e = unsafe { js_now() } - start;
-                if e < dur * 1000.0 {
-                    let k = e / (dur * 1000.0);
-                    set_xy(tg(t), from.0 + k * (to.0 - from.0), from.1 + k * (to.1 - from.1));
-                    1
-                } else { set_xy(tg(t), to.0, to.1); 0 }
-            }
-        };
-        if r == 0 || !matches!(c.wait, Wait::Threads(_)) { unsafe { BUSY = 1 } }
-        if r == 0 { c.wait = Wait::None }
-        r
+        let r = poll_once(t);
+        if r == 0 || !cur().spin { return r }
+        loop { if poll_once(t) == 0 { return 0 } if is_stuck() != 0 { return 1 } }
     }
     broadcast(v: V) { if let Some(m) = msg_id(v) { start_msg(m); } }
     broadcast_wait(v: V) -> i32 {
         let Some(m) = msg_id(v) else { return 0 };
         let l = start_msg(m);
         let w = wait_threads(&l);
-        if w == 1 { cur().wait = Wait::Threads(l) }
+        if w == 1 { poll_with(Wait::Threads(l), false); }
         w
     }
     backdrop_wait(v: V) -> i32 {
         let l = backdrop(v);
         let w = wait_threads(&l);
-        if w == 1 { cur().wait = Wait::Threads(l) }
+        if w == 1 { poll_with(Wait::Threads(l), false); }
         w
     }
-    glide(t: T, s: f64, x: f64, y: f64) -> i32 { glide_start(t, s, (x, y), false) }
-    glide_to(t: T, s: f64, v: V) -> i32 {
+    glide(t: T, s: f64, x: f64, y: f64, warp: i32) -> i32 { glide_start(t, s, (x, y), false, warp != 0) }
+    glide_to(t: T, s: f64, v: V, warp: i32) -> i32 {
         let Some(p) = target_xy(v) else { return 0 };
-        glide_start(t, s, p, to_string(v) == "_random_")
+        glide_start(t, s, p, to_string(v) == "_random_", warp != 0)
     }
     say_secs(t: T, v: V, s: f64) -> i32 { bubble_for(t, v, s, false) }
     think_secs(t: T, v: V, s: f64) -> i32 { bubble_for(t, v, s, true) }
@@ -1007,21 +1013,21 @@ ex! {
         unsafe { js_sound(0, 0, 0.0, 0.0, 0.0) }
         for h in rt().threads.borrow().iter() { let t = th(h); if t.st == St::Promise && t.kind == 3 { t.deadline = 0.0 } }
     }
-    play_drum(n: f64, b: f64) -> i32 { note(0, n, b) }
-    play_note(n: f64, b: f64) -> i32 { let b2 = b.max(0.0).min(100.0); if b2 == 0.0 { return 0 } note(1, n.max(0.0).min(130.0), b) }
-    rest(b: f64) -> i32 { note(2, 0.0, b) }
+    play_drum(n: f64, b: f64, warp: i32) -> i32 { note(0, n, b, warp != 0) }
+    play_note(n: f64, b: f64, warp: i32) -> i32 { let b2 = b.max(0.0).min(100.0); if b2 == 0.0 { return 0 } note(1, n.max(0.0).min(130.0), b, warp != 0) }
+    rest(b: f64, warp: i32) -> i32 { note(2, 0.0, b, warp != 0) }
     instrument(n: f64) { let t = cur().target; tg(t as u32).inst = n }
     set_tempo(n: f64, add: i32) { let r = rt(); r.tempo = (if add != 0 { r.tempo + n } else { n }).max(20.0).min(500.0) }
 }
-fn note(k: u32, n: f64, b: f64) -> i32 {
+fn note(k: u32, n: f64, b: f64, warp: bool) -> i32 {
     let s = tg(cur().target as u32);
     let secs = 60.0 / rt().tempo * b.max(0.0).min(100.0);
     if k < 2 { unsafe { js_note(k, n, secs, s.volume, s.inst) } }
-    poll_with(Wait::Timer(unsafe { js_now() } + secs * 1000.0))
+    poll_with(Wait::Timer(unsafe { js_now() } + secs * 1000.0), warp)
 }
-fn glide_start(t: T, s: f64, to: (f64, f64), rand: bool) -> i32 {
+fn glide_start(t: T, s: f64, to: (f64, f64), rand: bool, warp: bool) -> i32 {
     if s <= 0.0 { set_xy(tg(t), to.0, to.1); return 0 }
-    poll_with(Wait::Glide { start: unsafe { js_now() }, dur: s, from: (tg(t).x, tg(t).y), to, rand })
+    poll_with(Wait::Glide { start: unsafe { js_now() }, dur: s, from: (tg(t).x, tg(t).y), to, rand }, warp)
 }
 fn play_sound(s: &mut Target, v: V) -> f64 {
     let l = &rt().sprites[s.sprite as usize].sounds;
