@@ -59,7 +59,7 @@ pub fn pack(ir: &Ir, an: &Analysis, env: &Env, plan: &crate::memo::Plan, table: 
                 let (inl, ascii) = (tag(v) == T_INL, l.is_ascii());
                 let mask = if inl && ascii { l.bytes().enumerate().fold(0u64, |m, (i, c)| if c.is_ascii_alphabetic() { m | 0x20 << (i * 8) } else { m }) } else { 0 };
                 two(&mut consts, mask);
-                let fl = [to_bool(v), is_str(v), is_num(v), tag(v) == T_HEAP, l == "infinity" || l == "-infinity" || l == "nan", inl && ascii && !l.contains('k'), l == "true" || l == "false", tag(v) == T_HEAP && ascii, s.contains('.'), to_num(v).fract() != 0.0];
+                let fl = [to_bool(v), is_str(v), is_num(v), tag(v) == T_HEAP, l == "infinity" || l == "-infinity" || l == "nan", inl && ascii && !l.contains('k'), l == "true" || l == "false", tag(v) == T_HEAP && ascii && length(v) > 6, s.contains('.'), to_num(v).fract() != 0.0];
                 let ink = crate::rt::fast::const_ink(v).unwrap_or((0, 0));
                 let kind = ["color", "saturation", "brightness", "transparency"].iter().position(|&k| k == to_string(v)).unwrap_or(4) as u32;
                 consts.extend([fl.iter().enumerate().fold(0, |n, (k, &b)| n | (b as u32) << k), length(v) as u32, l.len() as u32, ink.0, ink.1, kind]);

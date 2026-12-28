@@ -1330,7 +1330,7 @@ impl G<'_, '_> {
                             if mask != 0 { self.op(0x42); sleb(&mut self.c, mask as i64); self.op(0x84) }
                             self.op(0x42); sleb(&mut self.c, (v | mask) as i64); return self.op(0x51);
                         }
-                        if tag(v) == T_HEAP && l.is_ascii() { return self.eq_long(z, v, l.len()) }
+                        if tag(v) == T_HEAP && l.is_ascii() && length(v) > 6 { return self.eq_long(z, v, l.len()) }
                         if tz & NUM == 0 { self.boxed(z); self.boxed(c); return self.call(rid!("eq_s")) }
                         // 数値なら必ず偽
                         let t = self.lf();
