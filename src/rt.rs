@@ -1093,9 +1093,12 @@ extern "C" fn on_key(p: u32, n: u32, down: u32) {
 extern "C" fn on_mouse(x: f64, y: f64, down: u32, inside: u32) {
     let r = rt();
     let was = r.mouse.2;
-    if r.mouse != (x, y, down != 0) { unsafe { memo::INPUT += 1 } }
+    // 「マウスのポインターに触れた」は、ステージの外に出たままの位置で調べる
+    let at = Some((x, y));
+    let (x, y) = (x.min(r.cfg.hw).max(-r.cfg.hw), y.min(r.cfg.hh).max(-r.cfg.hh));
+    if r.mouse != (x, y, down != 0) || r.point != at { unsafe { memo::INPUT += 1 } }
     r.mouse = (x, y, down != 0);
-    r.point = Some((x, y));
+    r.point = at;
     for i in 0..r.targets.len() {
         let t = tg(r.targets[i] as u32);
         if t.dragging && !r.by_hand { if down == 0 { t.dragging = false } else { drag(t, x, y) } }
