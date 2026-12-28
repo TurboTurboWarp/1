@@ -1720,7 +1720,8 @@ fn list(time: Option<f64>) -> u32 {
         let t = tg(d as u32 & !1);
         if d & 1 == 1 {
             let b = &t.bubble;
-            plain(2.0, t.id as f32, 0.0, b.x + b.w / 2.0, b.y - b.h / 2.0, b.w, b.h, &mut o);
+            let at = |v| if r.cfg.hq { v } else { crate::math::round(v) };
+            plain(2.0, t.id as f32, 1.0, at(b.x) + b.w / 2.0, at(b.y) - b.h / 2.0, b.w, b.h, &mut o);
         } else if t.visible != 0 {
             match (time, t.from) { (Some(k), Some(a)) => emit_between(t, a, k, &mut o), _ => { place(t); note_drawn(t); emit(t, &mut o) } }
         }
