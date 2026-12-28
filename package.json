@@ -2,6 +2,7 @@
   "name": "ttw",
   "version": "0.1.0",
   "description": "Scratch プロジェクトを WebAssembly にコンパイルして動かす実行系",
+  "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
   "files": [
