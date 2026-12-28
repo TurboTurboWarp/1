@@ -966,6 +966,19 @@ export class Renderer {
         return false;
     }
     /**
+     * SVG は、向きが直角の倍数で、画面での大きさがちょうど元の大きさのときだけ最近傍で読む。ペン画面は、縮めるときだけ滑らかに読む。
+     * 描画リストには等倍の画面での答えが入っているので、画面の拡大率に合わせて直す
+     */
+    aim (f32, at, count, scale) {
+        const same = v => Math.abs(v * scale - 1) < .01, none = v => Math.abs(v) < 1e-6;
+        for (let j = at; count--; j += ITEM) {
+            if (f32[j] === 1) { f32[j + 3] = scale * 1.0001 < this.penK ? 0 : 1; continue; }
+            if (f32[j] || !this._skins[f32[j + 1]]?.svg) continue;
+            const a = f32[j + 4], b = f32[j + 5], c = f32[j + 6], d = f32[j + 7], w = f32[j + 17], h = f32[j + 18];
+            f32[j + 3] = !(f32[j + 2] & 30) && (none(b / w) && none(c / h) || none(a / w) && none(d / h)) && same(Math.hypot(a, b) / w) && same(Math.hypot(c, d) / h) ? 1 : 0;
+        }
+    }
+    /**
      * 描画リスト (src/rt.rs の list) を描く。前回と同じ絵になるなら何もしない
      * @returns {boolean} 描いたか
      */
@@ -974,6 +987,7 @@ export class Renderer {
         if (this.asks.length || this.look?.sync) this.inspect();
         const {width, height} = this.canvas, size = this.size, top = this.cover(f32, ptr >>> 2, count, width / this.W), at = (ptr >>> 2) + top * ITEM;
         count -= top;
+        if (width !== this.W) this.aim(f32, at, count, width / this.W);
         if (this.kinds.length < count) { this.last = new Float32Array(ITEM * count * 2); this.kinds = new Uint8Array(count * 2); this.stale = true; }
         const last = this.last, kinds = this.kinds;
         let same = !this.stale && count === this.count && width === size[0] && height === size[1], fx = count ? f32[at + 2] : 0, pen = false;
