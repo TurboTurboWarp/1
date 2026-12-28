@@ -31,7 +31,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("say", "tv", ' ', 0), ("think", "tv", ' ', 0), ("set_visible", "tb", ' ', 0), ("next_costume", "t", ' ', 0), ("next_backdrop", "", ' ', 0),
     ("set_costume", "tv", ' ', 0), ("set_backdrop", "v", ' ', 0), ("set_size", "tn", ' ', 0), ("set_size_raw", "tm", ' ', 0),
     ("set_effect", "tnnb", ' ', 0), ("clear_effects", "t", ' ', 0), ("front_back", "tb", ' ', 0), ("layers", "tnb", ' ', 0),
-    ("move", "tn", ' ', 0), ("goto", "tnn", ' ', 0), ("goto_raw", "tmm", ' ', 0), ("goto_target", "tv", ' ', 0), ("set_dir", "tm", ' ', 0), ("point_towards", "tv", ' ', 0),
+    ("move", "tn", ' ', 0), ("goto", "tnn", ' ', 0), ("goto_raw", "tmm", ' ', 0), ("goto_target", "tv", ' ', 0), ("set_dir", "tn", ' ', 0), ("point_towards", "tv", ' ', 0),
     ("bounce", "t", ' ', 0), ("rotation_style", "tn", ' ', 0), ("reset_timer", "", ' ', 0), ("drag_mode", "tb", ' ', 0),
     ("pen_clear", "", ' ', 0), ("pen_stamp", "t", ' ', 0), ("pen_down", "t", ' ', 0), ("pen_up", "t", ' ', 0), ("pen_color", "tv", ' ', 0),
     ("pen_size", "tn", ' ', 0), ("pen_size_by", "tn", ' ', 0), ("pen_param", "tvnb", ' ', 0), ("pen_legacy", "tnn", ' ', 0),
