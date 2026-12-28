@@ -1275,6 +1275,9 @@ fn costume_named(sp: &mut Sprite, v: V) -> i32 {
 }
 fn pick(t: &mut Target, v: V, next: &str, prev: &str) -> bool {
     if is_num(v) { let n = f(v); costume(t, n - 1.0); return true }
+    // 真偽値も、まず名前として探す
+    let raw = v;
+    let v = to_str(v);
     let sp = &mut rt().sprites[t.sprite as usize];
     let i = if !stable(v) { costume_named(sp, v) } else {
         match sp.by_name.get(&v) { Some(&i) => i, None => { let i = costume_named(sp, v); sp.by_name.insert(v, i); i } }
@@ -1283,7 +1286,7 @@ fn pick(t: &mut Target, v: V, next: &str, prev: &str) -> bool {
     let n = to_string(v);
     if n == next { let c = t.costume as f64; costume(t, c + 1.0) }
     else if n == prev { let c = t.costume as f64; costume(t, c - 1.0) }
-    else { let k = to_num_nan(v); if k != k || (is_str(v) && is_white(v)) { return false } costume(t, k - 1.0) }
+    else { let k = to_num_nan(raw); if k != k || (is_str(raw) && is_white(raw)) { return false } costume(t, k - 1.0) }
     true
 }
 fn backdrop_hats() -> Vec<Th> {
