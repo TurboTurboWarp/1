@@ -123,7 +123,7 @@ export class Player {
     /** 画面の更新に合わせて進め始める。fps: 省略すると作品の設定 */
     play (fps = this.core.info.fps) { this.pacer.start(fps, {clock: this.core.info.clock}); }
     key (name, down) { this.rt.on_key(...this.core.send(name), down ? 1 : 0); }
-    mouse (x, y, down) { this.pointer = [x, y]; const w = this.width / 2, h = this.height / 2; this.rt.on_mouse(Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y)), down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }
+    mouse (x, y, down) { const w = this.width / 2, h = this.height / 2; this.pointer = [Math.max(-w, Math.min(w, x)), Math.max(-h, Math.min(h, y))]; this.rt.on_mouse(x, y, down ? 1 : 0, Math.abs(x) < w && Math.abs(y) < h ? 1 : 0); }
     /** 音とWebGLの資源を手放す */
     dispose () { this.pacer.dispose(); this.stop(); this.audio?.close(); this.renderer.gl.getExtension('WEBGL_lose_context')?.loseContext(); }
     answer (text) { this.rt.on_answer(...this.core.send(text)); }
