@@ -1,5 +1,8 @@
 // WebGL2 レンダラ。描画リストとペン頂点は wasm の線形メモリから直接読む。
 // 精度指定 (mediump) と式の形は scratch-render に合わせる。変えると画素値が±1ずれ、色の当たり判定が変わり得る
+import {wrap} from './wrap.js';
+
+const FONT = '14px Helvetica, sans-serif';
 const penVs = `#version 300 es
 precision mediump float;
 layout(location=0) in vec2 p; layout(location=1) in highp vec4 rgb; layout(location=2) in vec2 tl0; layout(location=3) in vec4 pts0; layout(location=4) in highp float a;
@@ -993,7 +996,7 @@ export class Renderer {
         if (pen) { if (this.defer && !direct) this.paint(); this.steady = changed && this.begun ? this.steady + 1 : 0; }
         this.begun = false;
         const gl = this.gl, scale = width / this.W;
-        const tex = (n, i) => (kinds[n] === 1 ? this.penTex : kinds[n] ? this.bubbles.get(last[i + 1])?.tex : this.skinTexture(last[i + 1], last[i + 19] * scale));
+        const tex = (n, i) => (kinds[n] === 1 ? this.penTex : kinds[n] ? this.balloon(last[i + 1], scale) : this.skinTexture(last[i + 1], last[i + 19] * scale));
         this.toScreen();
         gl.clearBufferfv(gl.COLOR, 0, WHITE);
         let area = 0;
@@ -1052,43 +1055,42 @@ export class Renderer {
     /** 溜めた命令を画面に描く。後でペン画面が要るかもしれないので、命令は残しておく */
     penDirect () { for (const c of this.queue) this.perform(c, -1); }
 
-    /** 吹き出しを作り [幅, 高さ] を返す */
+    /** 吹き出しを決め [幅, 高さ] を返す。形と寸法は scratch-render の TextBubbleSkin と同じ */
     bubble (id, text, think, right) {
-        const c = document.createElement('canvas').getContext('2d');
-        const font = '14px Helvetica, Arial, sans-serif';
-        c.font = font;
-        const lines = [];
-        for (const para of text.split('\n')) {
-            let line = '';
-            for (const word of para.split(/(?<=\s)|(?=[^\x00-\xff])/)) {
-                let w = word;
-                if (line && c.measureText(line + w).width > 170) { lines.push(line); line = ''; }
-                while (c.measureText(w).width > 170 && w.length > 1) {
-                    let n = w.length - 1;
-                    while (n > 1 && c.measureText(w.slice(0, n)).width > 170) n--;
-                    lines.push(w.slice(0, n)); w = w.slice(n);
-                }
-                line += w;
-            }
-            lines.push(line);
-        }
-        const tw = Math.max(50, ...lines.map(l => c.measureText(l).width)), w = Math.ceil(tw + 20), h = lines.length * 16 + 20;
-        const W2 = w + 4, H2 = h + 16, k = 2;
-        c.canvas.width = W2 * k; c.canvas.height = H2 * k;
-        c.scale(k, k); c.translate(2, 2);
+        const c = this.pad ||= document.createElement('canvas').getContext('2d');
+        c.font = FONT;
+        const width = s => c.measureText(s).width, lines = wrap(text.normalize(), 170, width);
+        const w = Math.max(50, ...lines.map(width)) + 20, h = lines.length * 16 + 20, old = this.bubbles.get(id);
+        if (old?.tex) this.gl.deleteTexture(old.tex);
+        this.bubbles.set(id, {lines, think, right, w, h, scale: 0, tex: null});
+        this.stale = true;
+        return [w + 4, h + 16];
+    }
+    /** 画面の拡大率に合わせた吹き出しの絵 */
+    balloon (id, scale) {
+        const b = this.bubbles.get(id);
+        if (!b || b.scale === scale) return b?.tex;
+        const {w, h} = b, c = document.createElement('canvas').getContext('2d');
+        c.canvas.width = Math.ceil((w + 4) * scale); c.canvas.height = Math.ceil((h + 16) * scale);
+        c.scale(scale, scale); c.translate(2, 2);
         c.save();
-        if (!right) { c.translate(w, 0); c.scale(-1, 1); }
-        c.lineWidth = 4; c.strokeStyle = 'rgba(0,0,0,.15)'; c.fillStyle = '#fff'; c.lineJoin = 'round';
-        c.beginPath(); c.roundRect(0, 0, w, h, 16);
-        if (think) { c.moveTo(30, h + 3); c.arc(24, h + 3, 5, 0, 7); c.moveTo(16, h + 9); c.arc(13, h + 9, 3, 0, 7); } else { c.moveTo(16, h); c.quadraticCurveTo(16, h + 8, 8, h + 11); c.quadraticCurveTo(26, h + 10, 32, h); }
+        if (b.right) { c.scale(-1, 1); c.translate(-w, 0); }
+        c.beginPath(); c.moveTo(16, h);
+        c.arcTo(0, h, 0, h - 16, 16); c.arcTo(0, 0, w, 0, 16); c.arcTo(w, 0, w, h, 16); c.arcTo(w, h, w - 16, h, 16);
+        c.save(); c.translate(w - 16, h);
+        if (b.think) {
+            c.arc(-16, 0, 4, 0, Math.PI); c.closePath();
+            c.moveTo(-7, 7.25); c.arc(-9.25, 7.25, 2.25, 0, Math.PI * 2);
+            c.moveTo(0, 9.5); c.arc(-1.5, 9.5, 1.5, 0, Math.PI * 2);
+        } else { c.bezierCurveTo(0, 4, 4, 8, 4, 10); c.arcTo(4, 12, 2, 12, 2); c.bezierCurveTo(-1, 12, -11, 8, -16, 0); c.closePath(); }
+        c.restore();
+        c.fillStyle = '#fff'; c.strokeStyle = 'rgba(0,0,0,.15)'; c.lineWidth = 4;
         c.stroke(); c.fill();
         c.restore();
-        c.font = font; c.fillStyle = '#575E75'; c.textBaseline = 'middle';
-        lines.forEach((l, i) => c.fillText(l, 10, 10 + 8 + i * 16));
-        const old = this.bubbles.get(id);
-        if (old) this.gl.deleteTexture(old.tex);
-        this.bubbles.set(id, {tex: this.texture(c.canvas)});
-        this.stale = true;
-        return [W2, H2];
+        c.font = FONT; c.fillStyle = '#575E75';
+        b.lines.forEach((l, i) => c.fillText(l, 10, 10 + i * 16 + 12.6));
+        if (b.tex) this.gl.deleteTexture(b.tex);
+        b.scale = scale;
+        return b.tex = this.texture(c.canvas);
     }
 }
