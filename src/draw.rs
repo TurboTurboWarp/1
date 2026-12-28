@@ -682,6 +682,8 @@ fn fence_slow(t: &mut Target, mut x: f64, mut y: f64) -> (f64, f64) {
     let (px, py) = (t.draw.pos[0] as f64, t.draw.pos[1] as f64);
     t.draw.ext = [r.l - px, r.r - px, r.b - py, r.t - py];
     t.draw.ext_ok = px.abs() < 1e6 && py.abs() < 1e6;
+    // 位置が NaN のスプライトは囲わない
+    if px != px || py != py { return (x, y) }
     let (dx, dy) = (x - px, y - py);
     let inset = ((r.r - r.l).abs().min((r.t - r.b).abs()) / 2.0).floor();
     let (w, h) = (rt().cfg.hw, rt().cfg.hh);

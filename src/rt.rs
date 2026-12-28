@@ -1545,13 +1545,14 @@ fn ink_fix(c: [f64; 3], a: f64) -> u32 {
 }
 fn to_hsv(c: [f64; 3]) -> [f64; 3] {
     let [r, g, b] = c.map(|x| x / 255.0);
-    let (x, v) = (r.min(g).min(b), r.max(g).max(b));
+    let (x, v) = (js_min(js_min(r, g), b), js_max(js_max(r, g), b));
     if x == v { return [0.0, 0.0, v] }
     let (f, i) = if r == x { (g - b, 3.0) } else if g == x { (b - r, 5.0) } else { (r - g, 1.0) };
     let h = (i - f / (v - x)) * 60.0;
     [if h == 360.0 { 0.0 } else { h }, (v - x) / v, v]
 }
 fn to_rgb(mut h: f64, s: f64, v: f64) -> [f64; 3] {
+    if !h.is_finite() { return [f64::NAN; 3] }
     if h < 0.0 || h >= 360.0 { h = crate::math::fmod(h, 360.0); if h < 0.0 { h += 360.0 } }
     let (s, v) = (s.min(1.0).max(0.0), v.min(1.0).max(0.0));
     let i = (h / 60.0).floor();

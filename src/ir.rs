@@ -639,8 +639,8 @@ impl<'a> B<'a, '_> {
             }
             "motion_movesteps" => { let x = i!("STEPS"); self.srt(rid!("move") as u16, &[x]) }
             "motion_gotoxy" => { let (x, y) = (i!("X"), i!("Y")); self.srt(rid!("goto") as u16, &[x, y]) }
-            "motion_setx" => { let x = i!("X"); let y = self.e(E::Attr(Attr::RawY)); self.srt(rid!("goto_raw") as u16, &[x, y]) }
-            "motion_sety" => { let y = i!("Y"); let x = self.e(E::Attr(Attr::RawX)); self.srt(rid!("goto_raw") as u16, &[x, y]) }
+            "motion_setx" => { let x = i!("X"); let y = self.e(E::Attr(Attr::RawY)); self.srt(rid!("goto") as u16, &[x, y]) }
+            "motion_sety" => { let y = i!("Y"); let x = self.e(E::Attr(Attr::RawX)); self.srt(rid!("goto") as u16, &[x, y]) }
             "motion_changexby" => { let x = i!("DX"); let a = self.e(E::Attr(Attr::RawX)); let s = self.bin(Bin::Add, a, x); let y = self.e(E::Attr(Attr::RawY)); self.srt(rid!("goto_raw") as u16, &[s, y]) }
             "motion_changeyby" => { let x = i!("DY"); let a = self.e(E::Attr(Attr::RawY)); let s = self.bin(Bin::Add, a, x); let y = self.e(E::Attr(Attr::RawX)); self.srt(rid!("goto_raw") as u16, &[y, s]) }
             "motion_goto" => { let x = i!("TO"); self.srt(rid!("goto_target") as u16, &[x]) }
