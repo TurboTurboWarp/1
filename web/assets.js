@@ -1,11 +1,13 @@
 // 画像・音声の読み込み
 let svgLib, svgFrom;
-/** SVGの正規化ライブラリの取得方法を決める。from: () => {loadSvgString, serializeSvgToString} (Promise でもよい) */
+/** SVGの正規化ライブラリの取得方法を決める。from: () => {loadSvgString, serializeSvgToString, loadFonts?} (Promise でもよい) */
 export const useSvg = from => { svgFrom = from; svgLib = null; };
 /** SVGの正規化 (寸法の決定・フォント埋め込み) は TurboWarp と同じ scratch-svg-renderer を使う */
 const parseSvg = async text => {
     svgLib ||= svgFrom();
-    const {loadSvgString, serializeSvgToString} = await svgLib;
+    const {loadSvgString, serializeSvgToString, loadFonts} = await svgLib;
+    // Scratch のフォントは、読み込みを済ませておかないと絵に埋め込まれない
+    if (loadFonts && text.includes('font-family')) await loadFonts();
     const tag = loadSvgString(text);
     return {vb: tag.viewBox.baseVal, text: serializeSvgToString(tag, {})};
 };

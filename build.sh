@@ -5,4 +5,4 @@ cd "$(dirname "$0")"
 cargo build --release
 mkdir -p dist
 cp target/wasm32-unknown-unknown/release/ttw.wasm dist/ttw.wasm
-[ -f dist/svg.js ] || node tools/build-svg.mjs
+[ dist/svg.js -nt tools/build-svg.mjs ] || node tools/build-svg.mjs

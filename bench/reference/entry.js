@@ -4,4 +4,5 @@ const RenderWebGL = require('scratch-render');
 const st = require('@turbowarp/scratch-storage');
 const ScratchStorage = st.ScratchStorage || st.default || st;
 const {BitmapAdapter} = require('@turbowarp/scratch-svg-renderer');
-window.Reference = {VirtualMachine, RenderWebGL, ScratchStorage, BitmapAdapter};
+const {loadFonts} = require('@turbowarp/scratch-render-fonts');
+window.Reference = {VirtualMachine, RenderWebGL, ScratchStorage, BitmapAdapter, loadFonts};

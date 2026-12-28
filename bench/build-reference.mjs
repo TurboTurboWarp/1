@@ -24,5 +24,5 @@ const loaders = {
 await esbuild.build({
     entryPoints: ['bench/reference/entry.js'], bundle: true, outfile: 'bench/out/reference.js', minify: true,
     plugins: [loaders], define: {'process.env.NODE_ENV': '"production"', global: 'window'}, logLevel: 'warning',
-    alias: {buffer: 'buffer', events: 'events'}, loader: {'.vert': 'text', '.frag': 'text', '.mp3': 'binary', '.wav': 'binary', '.woff2': 'binary', '.ttf': 'binary'}
+    alias: {buffer: 'buffer', events: 'events'}, loader: {'.vert': 'text', '.frag': 'text', '.mp3': 'binary', '.wav': 'binary', '.woff2': 'dataurl', '.ttf': 'binary'}
 });
