@@ -1569,10 +1569,17 @@ fn bubble_for(t: T, v: V, s: f64, think: bool) -> i32 {
     cur().usage = tg(t).bubble.usage;
     1
 }
+/// 整数でない n の toFixed(2)。ちょうど真ん中 (n.xx5) は、0 から遠い方へ丸める
+fn two_places(n: f64) -> String {
+    let k = n.abs() * 8.0;
+    if k.fract() != 0.0 || k % 2.0 == 0.0 { return format!("{n:.2}") }
+    let c = (k * 12.5).ceil() as u64;
+    format!("{}{}.{:02}", if n < 0.0 { "-" } else { "" }, c / 100, c % 100)
+}
 fn say_raw(t: *mut Target, v: V, think: bool) {
     let t = tg(t as u32);
     let mut text = v;
-    if is_num(v) && f(v).abs() >= 0.01 && f(v).fract() != 0.0 { text = string(&format!("{:.2}", f(v))) }
+    if is_num(v) && f(v).abs() >= 0.01 && f(v).is_finite() && f(v).fract() != 0.0 { text = string(&two_places(f(v))) }
     if length(text) > 330 { let mut tm = Tmp::new(); let c = view(text, &mut tm); text = wide(&(0..330).map(|i| c.at(i)).collect::<Vec<_>>()) }
     let r = rt();
     r.usage += 1;
