@@ -190,6 +190,22 @@ pub fn normalize_all(ir: &mut Ir) {
         for v in &mut m[..nv] { if *v | k != *v { *v |= k; ch = true } }
         if !ch { break }
     }
+    // 吹き出しは、数値なら小数を2桁に丸め、文字列なら書いてある通りに出す。そこへ流れる小数の定数は文字列に戻す
+    let mut text: Vec<Eid> = Vec::new();
+    for fun in &ir.funcs {
+        for s in &ir.st[fun.st.0 as usize..fun.st.1 as usize] {
+            match *s {
+                S::Rt(r, a) | S::Promise(r, a) if is!(r, "say" | "think" | "say_secs" | "think_secs") => text.push(at(a, 0)),
+                S::Set(v, e) | S::Add(v, e) | S::Ins(v, _, e) | S::Rep(v, _, e) if m[v as usize] & 4 != 0 => text.push(e),
+                S::Call(p, a) => for i in 0..a.1 { if m[base[p as usize] + i as usize] & 4 != 0 { text.push(at(a, i)) } },
+                _ => {}
+            }
+        }
+        for e in &ir.ex[fun.ex.0 as usize..fun.ex.1 as usize] {
+            if let E::Call(p, a) = *e { for i in 0..a.1 { if m[base[p as usize] + i as usize] & 4 != 0 { text.push(at(a, i)) } } }
+        }
+    }
+    for e in text { if let E::Const(v) = &mut ir.ex[e as usize] { if is_num(*v) && f(*v).fract() != 0.0 { *v = immortal(to_str(*v)) } } }
     let odd = |v: V| (v == latin(b"last") || v == latin(b"all"), v == latin(b"random") || v == latin(b"any"));
     for (v, k) in ir.vars.iter_mut().zip(m) {
         let (key, frac) = (k & 1 != 0, k & 4 == 0);
