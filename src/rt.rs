@@ -46,16 +46,18 @@ pub struct Sprite {
     pub names: Vec<i32>,
 }
 #[derive(Clone)]
-pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, /// 線に付ける [太さ, -, 色 (8ビットずつの RGB), 不透明度]。まとめて読むので、書くときもまとめて書く
+pub struct Pen { pub down: bool, pub hue: f64, pub sat: f64, pub bri: f64, pub tra: f64, pub shade: f64, /// 線に付ける [描く太さ, -, 色 (8ビットずつの RGB), 不透明度]。まとめて読むので、書くときもまとめて書く
     pub ink: [f32; 4], pub size: f64, pub edge: f64,
     /// 0 でなければ、hue, sat, bri, shade はまだこの色 (1<<31 | RGB) から求めていない
     pub col: u32 }
 impl Pen {
-    /// 太さ1と3の線は、画素の真ん中を通す (edge: ずらす量)
+    /// 太さ1と3の線は、画素の真ん中を通す (edge: ずらす量)。
+    /// 高品質ペンや制限を外した作品では太さを0にでき、scratch-render はそれを太さ1で描く (値は0のまま)
     fn resize(&mut self, n: f64) {
         self.size = pen_clamp(n);
-        unsafe { let p = self.ink.as_mut_ptr() as *mut v128; v128_store(p, f32x4_replace_lane::<0>(v128_load(p), self.size as f32)) }
-        self.edge = if self.size == 1.0 || self.size == 3.0 { 0.5 } else { 0.0 }
+        let w = if self.size == 0.0 { 1.0 } else { self.size };
+        unsafe { let p = self.ink.as_mut_ptr() as *mut v128; v128_store(p, f32x4_replace_lane::<0>(v128_load(p), w as f32)) }
+        self.edge = if w == 1.0 || w == 3.0 { 0.5 } else { 0.0 }
     }
     /// hue, sat, bri, shade を求める
     #[inline]
