@@ -872,7 +872,9 @@ pub fn eq(a: V, b: V) -> bool {
 pub enum Needle { Num(f64), Inl(V), Str(V), Slow }
 pub fn needle(v: V) -> Needle {
     let n = cmp_num(v);
-    if n.is_finite() && tag(v) != T_BOOL { return Needle::Num(n) }
+    // 真偽値は 1・"1"・"true" のどれとも、無限大は "1e400" のような文字列とも等しい
+    if tag(v) == T_BOOL || n.is_infinite() { return Needle::Slow }
+    if n == n { return Needle::Num(n) }
     if tag(v) != T_INL { return Needle::Str(v) }
     let k = lower_inl(v);
     // 数値の NaN や真偽値、特殊な広い文字と一致し得るものは1件ずつ調べる
