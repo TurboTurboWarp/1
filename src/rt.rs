@@ -856,10 +856,10 @@ extern "C" fn xlt(a: V, b: V) -> i32 { lt(a, b) as i32 }
 #[export_name = "join"]
 extern "C" fn xjoin(a: V, b: V) -> V { join(a, b) }
 #[export_name = "letter"]
-extern "C" fn xletter(i: f64, s: V) -> V { letter(crate::math::to_i32(i), s) }
+extern "C" fn xletter(i: f64, s: V) -> V { letter(i as i32, s) }
 #[no_mangle]
 extern "C" fn letter2(i: f64, a: V, b: V) -> V {
-    let i = crate::math::to_i32(i);
+    let i = i as i32;
     let n = length(a) as i32;
     if i <= n { letter(i, a) } else { letter(i - n, b) }
 }

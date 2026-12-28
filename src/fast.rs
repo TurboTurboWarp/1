@@ -91,7 +91,7 @@ ex! {
     fast_tonum(v: V) -> f64 { read(v) }
     fast_length(v: V) -> f64 { (if tag(v) == T_INL { (64 - ((v << 16) >> 16).leading_zeros() + 7) / 8 } else { far_length(v) }) as f64 }
     fast_letter(i: f64, s: V) -> V {
-        let i = crate::math::to_i32(i);
+        let i = i as i32;
         if tag(s) != T_INL { return far_letter(i, s) }
         let k = (i as u32).wrapping_sub(1);
         if k < 6 { EMPTY | (s >> (k * 8)) & 255 } else { EMPTY }

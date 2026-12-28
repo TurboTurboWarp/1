@@ -126,7 +126,7 @@ impl List {
                 _ => {}
             }
         }
-        let n = crate::math::to_i32(to_num(i));
+        let n = to_num(i) as i32;
         if n < 1 || n as u32 > len { None } else { Some(n as usize - 1) }
     }
     pub fn find(&self, item: V) -> i32 {
