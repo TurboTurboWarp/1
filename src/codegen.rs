@@ -25,7 +25,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("key_down", "v", 'b', 0), ("touching", "tv", 'b', 0), ("touching_color", "tv", 'b', 0), ("color_touching", "tvv", 'b', 0),
     ("tempo", "", 'n', 0), ("sensing_of", "vv", 'v', ANY),
     ("show_var", "nb", ' ', 0), ("stop_others", "t", ' ', 0), ("clone", "tv", ' ', 0), ("clear_counter", "", ' ', 0), ("incr_counter", "", ' ', 0),
-    ("broadcast", "v", ' ', 0), ("broadcast_wait", "v", 'i', 0), ("backdrop_wait", "v", 'i', 0), ("glide", "tnnn", 'i', 0), ("glide_to", "tnv", 'i', 0),
+    ("broadcast", "v", ' ', 0), ("broadcast_wait", "v", 'i', 0), ("backdrop_wait", "v", 'i', 0), ("glide", "tnnnb", 'i', 0), ("glide_to", "tnvb", 'i', 0),
     ("say_secs", "tvn", 'i', 0), ("think_secs", "tvn", 'i', 0), ("ask", "tv", 'i', 0), ("play_wait", "tv", 'i', 0), ("play", "tv", ' ', 0),
     ("set_volume", "tn", 'i', 0), ("change_volume", "tn", 'i', 0), ("sound_effect", "tnnb", 'i', 0), ("clear_sound_effects", "t", ' ', 0), ("stop_sounds", "", ' ', 0),
     ("say", "tv", ' ', 0), ("think", "tv", ' ', 0), ("set_visible", "tb", ' ', 0), ("next_costume", "t", ' ', 0), ("next_backdrop", "", ' ', 0),
@@ -35,7 +35,7 @@ pub const RT: &[(&str, &str, char, u8)] = &[
     ("bounce", "t", ' ', 0), ("rotation_style", "tn", ' ', 0), ("reset_timer", "", ' ', 0), ("drag_mode", "tb", ' ', 0),
     ("pen_clear", "", ' ', 0), ("pen_stamp", "t", ' ', 0), ("pen_down", "t", ' ', 0), ("pen_up", "t", ' ', 0), ("pen_color", "tv", ' ', 0),
     ("pen_size", "tn", ' ', 0), ("pen_size_by", "tn", ' ', 0), ("pen_param", "tvnb", ' ', 0), ("pen_legacy", "tnn", ' ', 0),
-    ("play_drum", "nn", 'i', 0), ("play_note", "nn", 'i', 0), ("rest", "n", 'i', 0), ("instrument", "n", ' ', 0), ("set_tempo", "nb", ' ', 0),
+    ("play_drum", "nnb", 'i', 0), ("play_note", "nnb", 'i', 0), ("rest", "nb", 'i', 0), ("instrument", "n", ' ', 0), ("set_tempo", "nb", ' ', 0),
 ];
 pub const fn id(n: &str) -> u32 {
     let mut i = 0;

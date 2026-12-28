@@ -606,8 +606,8 @@ impl<'a> B<'a, '_> {
             "event_broadcast" => { let x = i!("BROADCAST_INPUT"); self.srt(rid!("broadcast") as u16, &[x]) }
             "event_broadcastandwait" => { let x = i!("BROADCAST_INPUT"); let a = self.args(&[x]); S::Poll(rid!("broadcast_wait") as u16, a) }
             "looks_switchbackdroptoandwait" => { let x = ik!("BACKDROP"); let a = self.args(&[x]); S::Poll(rid!("backdrop_wait") as u16, a) }
-            "motion_glidesecstoxy" => { let (x, y, z) = (i!("SECS"), i!("X"), i!("Y")); let a = self.args(&[x, y, z]); S::Poll(rid!("glide") as u16, a) }
-            "motion_glideto" => { let (x, y) = (i!("SECS"), i!("TO")); let a = self.args(&[x, y]); S::Poll(rid!("glide_to") as u16, a) }
+            "motion_glidesecstoxy" => { let (x, y, z) = (i!("SECS"), i!("X"), i!("Y")); let w = self.c(boolean(self.warp)); let a = self.args(&[x, y, z, w]); S::Poll(rid!("glide") as u16, a) }
+            "motion_glideto" => { let (x, y) = (i!("SECS"), i!("TO")); let w = self.c(boolean(self.warp)); let a = self.args(&[x, y, w]); S::Poll(rid!("glide_to") as u16, a) }
             "looks_sayforsecs" => { let (x, y) = (ik!("MESSAGE"), i!("SECS")); let a = self.args(&[x, y]); S::Promise(rid!("say_secs") as u16, a) }
             "looks_thinkforsecs" => { let (x, y) = (ik!("MESSAGE"), i!("SECS")); let a = self.args(&[x, y]); S::Promise(rid!("think_secs") as u16, a) }
             "sensing_askandwait" => { let x = ik!("QUESTION"); let a = self.args(&[x]); S::Promise(rid!("ask") as u16, a) }
@@ -692,9 +692,9 @@ impl<'a> B<'a, '_> {
             "pen_changePenHueBy" => { let x = i!("HUE"); let k = self.c(num(1.0)); self.srt(rid!("pen_legacy") as u16, &[k, x]) }
             "pen_setPenShadeToNumber" => { let x = i!("SHADE"); let k = self.c(num(2.0)); self.srt(rid!("pen_legacy") as u16, &[k, x]) }
             "pen_changePenShadeBy" => { let x = i!("SHADE"); let k = self.c(num(3.0)); self.srt(rid!("pen_legacy") as u16, &[k, x]) }
-            "music_playDrumForBeats" | "music_midiPlayDrumForBeats" => { let (x, y) = (i!("DRUM"), i!("BEATS")); let a = self.args(&[x, y]); S::Poll(rid!("play_drum") as u16, a) }
-            "music_playNoteForBeats" => { let (x, y) = (i!("NOTE"), i!("BEATS")); let a = self.args(&[x, y]); S::Poll(rid!("play_note") as u16, a) }
-            "music_restForBeats" => { let x = i!("BEATS"); let a = self.args(&[x]); S::Poll(rid!("rest") as u16, a) }
+            "music_playDrumForBeats" | "music_midiPlayDrumForBeats" => { let (x, y) = (i!("DRUM"), i!("BEATS")); let w = self.c(boolean(self.warp)); let a = self.args(&[x, y, w]); S::Poll(rid!("play_drum") as u16, a) }
+            "music_playNoteForBeats" => { let (x, y) = (i!("NOTE"), i!("BEATS")); let w = self.c(boolean(self.warp)); let a = self.args(&[x, y, w]); S::Poll(rid!("play_note") as u16, a) }
+            "music_restForBeats" => { let x = i!("BEATS"); let w = self.c(boolean(self.warp)); let a = self.args(&[x, w]); S::Poll(rid!("rest") as u16, a) }
             "music_setInstrument" | "music_midiSetInstrument" => { let x = i!("INSTRUMENT"); self.srt(rid!("instrument") as u16, &[x]) }
             "music_setTempo" => { let x = i!("TEMPO"); let c = self.c(FALSE); self.srt(rid!("set_tempo") as u16, &[x, c]) }
             "music_changeTempo" => { let x = i!("TEMPO"); let c = self.c(TRUE); self.srt(rid!("set_tempo") as u16, &[x, c]) }
