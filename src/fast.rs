@@ -18,7 +18,7 @@ fn far_eq(a: V, b: V) -> i32 { eq_str(a, b) as i32 }
 fn far_length(v: V) -> u32 { length(v) }
 
 #[inline(always)]
-fn ink(p: &mut Pen, c: u32, a: f32) { unsafe { v128_store(p.ink.as_mut_ptr() as *mut v128, u32x4((p.size as f32).to_bits(), 0, c, a.to_bits())) } }
+fn ink(p: &mut Pen, c: u32, a: f32) { unsafe { v128_store(p.ink.as_mut_ptr() as *mut v128, u32x4(p.ink[0].to_bits(), 0, c, a.to_bits())) } }
 
 /// 特別なことが無ければ動かす
 #[inline(always)]

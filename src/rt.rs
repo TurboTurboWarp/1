@@ -1529,7 +1529,7 @@ fn pen_update(p: &mut Pen) { let c = to_rgb(p.hue * 360.0 / 100.0, p.sat / 100.0
 fn pen_apply(p: &mut Pen, c: u32) {
     let a = 1.0 - p.tra / 100.0;
     let c = c | if a == 1.0 { 0 } else { ink_fix([c & 255, c >> 8 & 255, c >> 16].map(|x| x as f64), a) << 24 };
-    let ink = u32x4((p.size as f32).to_bits(), 0, c, (a as f32).to_bits());
+    let ink = u32x4(p.ink[0].to_bits(), 0, c, (a as f32).to_bits());
     unsafe { v128_store(p.ink.as_mut_ptr() as *mut v128, ink) }
 }
 /// 不透明度を掛けた色を、頂点シェーダーが f32 で求めたときの最下位ビットのずれ (1色 -3〜2 を6進で3桁)。
