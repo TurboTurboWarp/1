@@ -414,7 +414,8 @@ impl<'a> B<'a, '_> {
             "sensing_loudness" => self.rt(rid!("loudness") as u16, &[]),
             "sensing_loud" => self.c(FALSE),
             "sensing_online" => self.c(TRUE),
-            "sensing_userid" => self.c(num(0.0)),
+            // 何も返さないブロック。文字列としては "undefined"、数としては 0
+            "sensing_userid" | "motion_xscroll" | "motion_yscroll" => self.c(immortal(value::string("undefined"))),
             "control_get_counter" => self.rt(rid!("counter") as u16, &[]),
             "tw_getLastKeyPressed" => self.rt(rid!("last_key") as u16, &[]),
             "sensing_current" => {
@@ -802,7 +803,7 @@ pub fn build<'a>(json: &'a Json<'a>, var_base: u32) -> Option<Ir<'a>> {
                 HatKind::EdgeGreater => {
                     let v = bd.input(b, "VALUE");
                     let m = field(b, "WHENGREATERTHANMENU").0.to_lowercase();
-                    let x = if m == "timer" { bd.rt(rid!("timer") as u16, &[]) } else { bd.rt(rid!("loudness") as u16, &[]) };
+                    let x = match &*m { "timer" => bd.rt(rid!("timer") as u16, &[]), "loudness" => bd.rt(rid!("loudness") as u16, &[]), _ => continue };
                     let z = bd.c(num(0.0));
                     let v = bd.bin(Bin::Add, v, z);
                     Some(bd.bin(Bin::Lt, v, x))
