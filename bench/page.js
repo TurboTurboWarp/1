@@ -73,7 +73,8 @@ const loop = async (frames, budget, {step, draw, mouse, key, dump, trace, settle
 
 /** TurboWarp で作品を開く */
 export const openReference = async (files, canvas) => {
-    const {VirtualMachine, RenderWebGL, ScratchStorage, BitmapAdapter} = window.Reference;
+    const {VirtualMachine, RenderWebGL, ScratchStorage, BitmapAdapter, loadFonts} = window.Reference;
+    await loadFonts(); // TurboWarp の画面と同じく、フォントを先に読み込む
     const vm = new VirtualMachine();
     const storage = new ScratchStorage();
     storage.addHelper({load: (type, assetId, format) => {
