@@ -87,7 +87,7 @@ export class Monitors {
             if (m.box.hidden) m.box.hidden = false;
             if (m.list) { this.rows(m, rt, text); continue; }
             let v = m.read ? m.read() : text(rt.var_text(m.i));
-            if (/^-?\d+\.\d{7,}$/.test(v)) v = String(+(+v).toFixed(6));
+            if (/^-?\d+(\.\d{7,}|(\.\d+)?e-\d+)$/.test(v)) v = String(+(+v).toFixed(6));
             if (v !== m.last) { m.last = v; m.val.textContent = v; if (m.slider && document.activeElement !== m.slider) m.slider.value = v; }
         }
     }
