@@ -388,6 +388,8 @@ impl Item {
     fn u(&self, x: f64, y: f64) -> f32 { let m = &self.m; let q = (0.5 - (x * m[0] + y * m[2] + m[4])) as f32; if (q as f64).abs() < 1e-6 { 0.0 } else { q } }
     #[inline(always)]
     fn v(&self, x: f64, y: f64) -> f32 { let m = &self.m; let q = ((x * m[1] + y * m[3] + m[5]) + 0.5) as f32; if (q as f64).abs() < 1e-6 { 0.0 } else { q } }
+    /// 絵の四角の中か
+    fn within(&self, x: f64, y: f64) -> bool { let (u, v) = (self.u(x, y), self.v(x, y)); u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0 }
     /// 位置から画素への式はどの段も単調なので、範囲の両端で同じなら、その間でもずっと同じ
     fn grid(&self, a: &Rect, color: bool) -> Grid {
         let mut g = Grid { flat: false, tx: Vec::new(), ty: Vec::new() };
@@ -466,6 +468,8 @@ static mut ASKED: Vec<Asked> = Vec::new();
 static mut KEY: Vec<u64> = Vec::new();
 /// これより狭い範囲は、控えや前計算を使わずにそのまま調べる方が速い
 const SMALL: f64 = 64.0;
+/// scratch-render が「色に触れた」を CPU で調べる上限 (幅 × 高さ × (重なる絵の数 + 1))
+const GPU_FROM: f64 = 40000.0;
 fn note(k: &mut Vec<u64>, it: &Item) {
     let s = unsafe { &*it.s };
     k.push(it.s as usize as u64 | (it.nearest as u64) << 32 | (it.bits as u64) << 40);
@@ -641,8 +645,11 @@ pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool
     note(k, &it); note_rect(k, &a);
     for i in items { note(k, &i.it) }
     ask(k, || {
+        // Scratch は、広い範囲では途中の行から GPU で調べる。そこでは、絵の中の透明な画素が黒 (0, 0, 0) として「この色」に合う
+        let rows = GPU_FROM / ((a.r - a.l) * (items.len() + 1) as f64);
+        let gpu = if mask.map_or(false, |m| m.iter().all(|&v| v <= 2)) && a.t - a.b >= rows { a.b + rows } else { f64::INFINITY };
         // 自分の絵の外では、必ず触れない
-        let a = narrow(a, &it.reach(&t.draw));
+        let a = if gpu < f64::INFINITY { a } else { narrow(a, &it.reach(&t.draw)) };
         if !(a.l <= a.r && a.b <= a.t) { return false }
         let g = it.grid(&a, mask.is_some());
         let gs: Vec<Grid> = items.iter().map(|o| o.it.grid(&a, true)).collect();
@@ -651,7 +658,7 @@ pub fn touching_color(t: &mut Target, c: [u8; 3], mask: Option<[u8; 3]>) -> bool
             let y = a.b + j as f64;
             for i in 0..nx {
                 let x = a.l + i as f64;
-                let hit = match mask { Some(m) => own(it.color_at(&g, i, j, x, y, !64), m), None => it.hit(&g, i, j, x, y) };
+                let hit = match mask { Some(m) => { let q = it.color_at(&g, i, j, x, y, !64); own(q, m) || y >= gpu && q[3] == 0 && it.within(x, y) }, None => it.hit(&g, i, j, x, y) };
                 if hit && alike(mixed(items.len(), |n| items[n].it.color_at(&gs[n], i, j, x, y, !0)), c) { return true }
             }
         }
